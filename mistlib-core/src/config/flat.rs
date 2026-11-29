@@ -1,6 +1,6 @@
 use super::{
-    Config, ConnectionMode, DensityEncoding, IceServer, NodeListExchangeMode, SignalingConfig,
-    SpatialPartitionType,
+    Config, ConnectionMode, DensityEncoding, IceServer, NodeListExchangeMode, SctpCongestion,
+    SignalingConfig, SpatialPartitionType,
 };
 use crate::error::MistError;
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,7 @@ pub(super) struct FlatConfig {
     webrtc_defer_connection_watchdog_until_negotiated: Option<bool>,
     webrtc_buffer_early_ice_candidates: Option<bool>,
     webrtc_ice_quic: Option<bool>,
+    webrtc_sctp_congestion: Option<SctpCongestion>,
     max_connection_count: Option<u32>,
     connection_balancer_interval_seconds: Option<f32>,
     expire_seconds: Option<f32>,
@@ -57,6 +58,7 @@ impl FlatConfig {
             ),
             webrtc_buffer_early_ice_candidates: Some(c.webrtc.buffer_early_ice_candidates),
             webrtc_ice_quic: Some(c.webrtc.ice_quic),
+            webrtc_sctp_congestion: Some(c.webrtc.sctp_congestion),
             max_connection_count: Some(c.limits.max_connection_count),
             connection_balancer_interval_seconds: Some(c.intervals.connection_balancer),
             expire_seconds: Some(c.limits.expire_node_seconds),
@@ -110,6 +112,9 @@ impl FlatConfig {
         }
         if let Some(v) = self.webrtc_ice_quic {
             c.webrtc.ice_quic = v;
+        }
+        if let Some(v) = self.webrtc_sctp_congestion {
+            c.webrtc.sctp_congestion = v;
         }
         if let Some(v) = self.max_connection_count {
             c.limits.max_connection_count = v;

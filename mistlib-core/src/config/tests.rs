@@ -187,6 +187,39 @@ fn ice_quic_is_on_by_default_in_flat_and_full_config() {
 }
 
 #[test]
+fn webrtc_sctp_congestion_defaults_to_reno_and_parses_both_forms() {
+    use super::SctpCongestion;
+    let mut config = Config::new_default();
+    assert_eq!(config.webrtc.sctp_congestion, SctpCongestion::Reno);
+    config
+        .update_from_json(r#"{"webrtcSctpCongestion":"bbr3"}"#)
+        .unwrap();
+    assert_eq!(config.webrtc.sctp_congestion, SctpCongestion::Bbr3);
+    assert!(Config::new_default()
+        .update_from_json(r#"{"webrtcSctpCongestion":"cubic"}"#)
+        .is_err());
+
+    // Full Config JSON: absent means Reno (configs written before the field).
+    let mut full: serde_json::Value = serde_json::to_value(Config::new_default()).unwrap();
+    assert_eq!(full["webrtc"]["sctpCongestion"], serde_json::json!("reno"));
+    full["webrtc"]
+        .as_object_mut()
+        .unwrap()
+        .remove("sctpCongestion");
+    let mut config = Config::new_default();
+    config.update_from_json(&full.to_string()).unwrap();
+    assert_eq!(config.webrtc.sctp_congestion, SctpCongestion::Reno);
+    full["webrtc"]["sctpCongestion"] = serde_json::json!("bbr3");
+    config.update_from_json(&full.to_string()).unwrap();
+    assert_eq!(config.webrtc.sctp_congestion, SctpCongestion::Bbr3);
+
+    // The flat export round-trips it.
+    let mut reloaded = Config::new_default();
+    reloaded.update_from_json(&config.to_json_string()).unwrap();
+    assert_eq!(reloaded.webrtc.sctp_congestion, SctpCongestion::Bbr3);
+}
+
+#[test]
 fn browser_webrtc_connection_timeout_must_be_positive() {
     let mut config = Config::new_default();
     let err = config

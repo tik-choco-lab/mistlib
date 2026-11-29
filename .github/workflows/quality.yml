@@ -94,7 +94,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Pinned, not ubuntu-latest: the .so links against the runner's
+          # glibc symbol versions (ubuntu-latest moved to 26.04 / glibc 2.43,
+          # which older distributions cannot load). See the check below.
+          - os: ubuntu-24.04
             target: linux-x86_64
             rust-target: x86_64-unknown-linux-gnu
             binary: libmistlib.so
@@ -128,6 +131,16 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: qa
       - run: cargo build --release --locked -p mistlib-native --target ${{ matrix.rust-target }}
+      - name: Linux library loads on glibc 2.39 (Ubuntu 24.04) and later
+        if: matrix.target == 'linux-x86_64'
+        run: |
+          required=$(objdump -T target/${{ matrix.rust-target }}/release/${{ matrix.binary }} \
+            | grep -o 'GLIBC_[0-9][0-9.]*' | sort -uV | tail -1)
+          echo "highest glibc symbol version required: $required"
+          if [ "$(printf '%s\n' "$required" GLIBC_2.39 | sort -V | tail -1)" != GLIBC_2.39 ]; then
+            echo "::error::$required is newer than GLIBC_2.39; build on an older runner"
+            exit 1
+          fi
       - run: python qa/package.py native --binary target/${{ matrix.rust-target }}/release/${{ matrix.binary }} --target ${{ matrix.target }} --out dist
       - name: Load the packaged library, not a build-directory substitute
         env:

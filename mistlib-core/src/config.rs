@@ -107,6 +107,22 @@ pub struct WebRtcConfig {
     /// while the app only listens for WebRTC media (see CONFIG.md).
     #[serde(default = "default_ice_quic")]
     pub ice_quic: bool,
+    /// Native only: SCTP sender congestion control of the WebRTC
+    /// DataChannels (`"reno"` default, `"bbr3"`). Process-wide: webrtc-rs
+    /// exposes no per-PeerConnection SCTP hook, so it applies to every
+    /// WebRTC peer of the process, browsers included, from the next
+    /// PeerConnection on. WASM ignores it (the browser's SCTP is used).
+    #[serde(default)]
+    pub sctp_congestion: SctpCongestion,
+}
+
+/// See [`WebRtcConfig::sctp_congestion`].
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SctpCongestion {
+    #[default]
+    Reno,
+    Bbr3,
 }
 
 fn default_ice_quic() -> bool {
@@ -334,6 +350,7 @@ impl Config {
                     default_defer_connection_watchdog_until_negotiated(),
                 buffer_early_ice_candidates: default_buffer_early_ice_candidates(),
                 ice_quic: default_ice_quic(),
+                sctp_congestion: SctpCongestion::default(),
             },
             storage: StorageConfig::default(),
         }

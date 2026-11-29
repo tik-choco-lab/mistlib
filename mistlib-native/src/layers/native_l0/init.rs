@@ -47,6 +47,11 @@ pub(super) async fn build_session_context(room_id: String, local_id: NodeId) -> 
         signaler.clone() as Arc<dyn Signaler>,
         overlay_transport.clone(),
     ));
+    // Read by each new SCTP association; set before this room's PeerConnections.
+    sctp::association::set_default_congestion_control(match config.webrtc.sctp_congestion {
+        mistlib_core::config::SctpCongestion::Reno => sctp::association::CongestionControl::Reno,
+        mistlib_core::config::SctpCongestion::Bbr3 => sctp::association::CongestionControl::Bbr3,
+    });
     let webrtc_transport =
         build_webrtc_transport(&routed_signaler, &local_id, &config, room_id.clone());
     crate::transports::selector::set_ice_quic_enabled(config.webrtc.ice_quic);
