@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
 
-use super::link::Incoming;
+use super::link::{Incoming, MediaIncoming};
 use super::*;
 
 /// Generous: CI machines can be slow, and nothing here waits on a timer.
@@ -238,6 +238,57 @@ async fn reliable_unordered_delivers_every_message() {
     };
     let ((), seen) = tokio::join!(sender, receiver);
     assert_eq!(seen, (0..COUNT).collect());
+}
+
+#[tokio::test]
+async fn media_announcement_preempts_unordered_backlog() {
+    const COUNT: u32 = 8;
+    const SIZE: usize = 1024 * 1024;
+    let big = IceQuicConfig {
+        max_message_bytes: SIZE as u32,
+        ..config()
+    };
+    let (a, b) = pair_with(big.clone(), big).await;
+    let mut rx = b.take_receiver().unwrap();
+    let mut media = b.take_media_receiver().unwrap();
+    let before = b.stats().bytes_received;
+    let total = u64::from(COUNT) * SIZE as u64;
+    let announcement = Bytes::from_static(b"track announcement");
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        // Queue 8 MiB concurrently, below quinn's 10 MB send window but far
+        // above the initial congestion window. All sends must be accepted
+        // before the announcement is submitted. The single-thread runtime
+        // lets the burst enqueue without a separate network worker racing it.
+        futures::future::try_join_all(
+            (0..COUNT).map(|i| a.send(DeliveryMethod::ReliableUnordered, indexed(i, SIZE))),
+        )
+        .await
+        .unwrap();
+        assert!(b.stats().bytes_received - before < total, "no backlog");
+
+        a.send_media_announce(announcement.clone()).await.unwrap();
+        let item = media.recv().await;
+        assert!(matches!(item, Some(MediaIncoming::Announce(data)) if data == announcement));
+        assert!(
+            rx.len() < COUNT as usize,
+            "announcement starved behind storage"
+        );
+        // Check wire progress as well: independent receive tasks cannot
+        // manufacture a pass by delaying delivery to the message channel.
+        assert!(b.stats().bytes_received - before < total);
+
+        let mut seen = BTreeSet::new();
+        for _ in 0..COUNT {
+            let (method, data) = rx.recv().await.unwrap();
+            assert_eq!(method, DeliveryMethod::ReliableUnordered);
+            assert_eq!(data.len(), SIZE);
+            assert!(seen.insert(index(&data)));
+        }
+        assert_eq!(seen, (0..COUNT).collect());
+    })
+    .await
+    .expect("media announcement or storage delivery timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

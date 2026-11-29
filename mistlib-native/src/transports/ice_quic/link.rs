@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use webrtc::ice::agent::Agent;
 use webrtc::ice::state::ConnectionState as IceConnectionState;
 
-use super::{close_code, IceQuicError, IceQuicState};
+use super::{close_code, IceQuicError, IceQuicState, CONTROL_STREAM_PRIORITY};
 
 /// First byte of the bidirectional (ordered) stream.
 pub(super) const STREAM_ORDERED: u8 = 0x00;
@@ -189,7 +189,7 @@ impl IceQuicLink {
         // Connection end: record the state, then release ICE.
         let watcher = shared.clone();
         tokio::spawn(async move {
-            let error = watcher.conn.closed().await;
+            let error = super::diagnostics::watch_close(&watcher.conn).await;
             tracing::debug!(%error, "ICE+QUIC: connection closed");
             record_end(&watcher.state, terminal_state(&error));
             watcher.teardown().await;
@@ -265,6 +265,11 @@ impl IceQuicLink {
         let conn = self.shared.conn.clone();
         tokio::spawn(async move {
             let mut stream = conn.open_uni().await?;
+            // The receiver needs the announcement to decode incoming media;
+            // do not wait behind the FIFO backlog of unordered messages.
+            stream
+                .set_priority(CONTROL_STREAM_PRIORITY)
+                .map_err(|_| IceQuicError::Closed)?;
             stream
                 .write_all_chunks(&mut [Bytes::from_static(&[STREAM_MEDIA_ANNOUNCE]), data])
                 .await?;
@@ -425,6 +430,11 @@ impl IceQuicLink {
     /// `Disconnected` (normal close by either side) or `Failed`.
     pub(crate) fn state(&self) -> watch::Receiver<IceQuicState> {
         self.shared.state.subscribe()
+    }
+
+    /// Process-local identifier for correlating congestion samples with peers.
+    pub(super) fn connection_id(&self) -> usize {
+        self.shared.conn.stable_id()
     }
 
     /// Why the connection ended, once it has.

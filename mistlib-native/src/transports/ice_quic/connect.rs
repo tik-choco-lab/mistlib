@@ -21,7 +21,10 @@ use super::link::{LinkParts, STREAM_ORDERED};
 use super::pin::{fingerprint, Pin};
 use super::signal::{IceQuicAnswer, IceQuicOffer, IceQuicParams, PROTOCOL_VERSION};
 use super::socket::IceSocket;
-use super::{transport_config, IceQuicConfig, IceQuicError, IceQuicLink, IceQuicState, ALPN};
+use super::{
+    transport_config, IceQuicConfig, IceQuicError, IceQuicLink, IceQuicState, ALPN,
+    CONTROL_STREAM_PRIORITY,
+};
 
 /// TLS server name. Not verified (the certificate is pinned); `.invalid`
 /// so it can never be mistaken for a real host.
@@ -385,6 +388,11 @@ impl Gathered {
             quic = quic => quic?,
             () = silent => return Err(IceQuicError::QuicSilent(silence_timeout)),
         };
+        // Ordered control messages must not queue behind the many independent
+        // storage streams when same-priority streams are scheduled FIFO.
+        ordered_send
+            .set_priority(CONTROL_STREAM_PRIORITY)
+            .map_err(|_| IceQuicError::Closed)?;
         tracing::debug!(
             controlling,
             rtt = ?conn.rtt(),

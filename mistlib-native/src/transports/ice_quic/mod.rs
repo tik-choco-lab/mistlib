@@ -90,6 +90,8 @@
 //! ported from `tests/quicprobe/src/bbr3`. It needs the explicit pacing rate
 //! and per-packet callbacks of the patched quinn-proto in
 //! `third_party/quinn-proto`. quinn's CUBIC and BBRv1 remain selectable.
+//! For storage/WAN debugging, `RUST_LOG=mistlib::ice_quic::congestion=debug`
+//! enables a roughly one-second connection sample via the native log callback.
 //!
 //! # Planned wiring (SPEC-25 O2, not done here)
 //!
@@ -109,6 +111,7 @@
 
 mod bbr3;
 mod connect;
+mod diagnostics;
 mod link;
 pub(crate) mod peers;
 mod pin;
@@ -135,6 +138,9 @@ pub(crate) use signal::{IceQuicAnswer, IceQuicOffer, IceQuicParams, PROTOCOL_VER
 /// ALPN of the ICE+QUIC link. Changing the framing or the stream layout
 /// needs a new value (and a new [`PROTOCOL_VERSION`]).
 pub(crate) const ALPN: &[u8] = b"mistlib-iq1";
+
+/// Control streams take precedence over default-priority unordered messages.
+const CONTROL_STREAM_PRIORITY: i32 = 1;
 
 /// Default QUIC keep-alive (PING) interval.
 pub(crate) const DEFAULT_KEEP_ALIVE: Duration = Duration::from_millis(2_500);
@@ -336,6 +342,12 @@ fn transport_config(config: &IceQuicConfig) -> Result<Arc<quinn::TransportConfig
         // Exactly one bidirectional stream (the ordered channel), opened by
         // the client.
         .max_concurrent_bidi_streams(1u32.into())
+        // Each reliable-unordered message has its own stream. Round-robin
+        // across up to 100 partially written storage chunks can hide real
+        // delivery progress from the resolver for multiple seconds. Prefer
+        // completing earlier messages without imposing stream ordering on
+        // the receiver (loss on one stream does not block the others).
+        .send_fairness(false)
         .datagram_receive_buffer_size(Some(1024 * 1024))
         .datagram_send_buffer_size(1024 * 1024)
         // As measured in SPEC-24/25: 1200-byte packets, no PLPMTUD (the ICE

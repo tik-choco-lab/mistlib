@@ -22,7 +22,6 @@ use filter::{MaxBw, MinRtt};
 use sample::{Packet, Sample, Sampler};
 
 // Research identifier and introspection, kept with the ported controller.
-#[allow(dead_code)]
 pub const NAME: &str = "bbr3-ietf-06";
 const INITIAL_RTT: Duration = Duration::from_millis(333); // Quinn's initial estimate
 const UNBOUNDED: u64 = u64::MAX;
@@ -239,7 +238,6 @@ impl Bbr3 {
         }
     }
 
-    #[allow(dead_code)]
     pub fn stats(&self) -> Value {
         let bound = |v| (v != UNBOUNDED).then_some(v);
         json!({
@@ -248,6 +246,8 @@ impl Bbr3 {
             "bwHiBytesPerS": self.max_bw.get(), "bwLoBytesPerS": bound(self.bw_lo),
             "inflightHiBytes": bound(self.inflight_hi), "inflightLoBytes": bound(self.inflight_lo),
             "highLossProbes": self.high_loss_probes, "shortTermLossResponses": self.short_term_cuts,
+            "deliveredBytes": self.sampler.delivered, "lostBytes": self.sampler.lost,
+            "round": self.round,
         })
     }
 

@@ -406,7 +406,10 @@ pub unsafe extern "C" fn storage_get(
 
     let data = match crate::app::storage_get(&cid) {
         Ok(data) => data,
-        Err(_) => return 0,
+        Err(error) => {
+            tracing::warn!(%cid, %error, "storage_get failed");
+            return 0;
+        }
     };
 
     if data.len() > buffer_len {

@@ -14,7 +14,9 @@ import { mergeSeries, deriveMetrics } from './storage_metrics.mjs';
 
 export const ROOT = fileURLToPath(new URL('../', import.meta.url));
 export const profiles = JSON.parse(await readFile(new URL('./storage_profiles.json', import.meta.url)));
-export const pairs = ['chromium-chromium', 'firefox-firefox', 'chromium-firefox', 'native-browser', 'browser-native'];
+// Preserve the historical `all` matrix (including ordering and seeds).
+const defaultPairs = ['chromium-chromium', 'firefox-firefox', 'chromium-firefox', 'native-browser', 'browser-native'];
+export const pairs = [...defaultPairs, 'native-native'];
 
 export function deepMerge(base, override) {
   const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -56,9 +58,10 @@ export function cells(args) {
   assert(['forward', 'reverse', 'both'].includes(args.direction || 'both'), 'invalid direction');
   const repetition = Number(args.repetition || 1);
   assert(Number.isInteger(repetition) && repetition > 0, 'repetition must be positive');
+  const selectedPairs = !args.pair || args.pair === 'all' ? defaultPairs : selection(args.pair, pairs);
   for (let r = 0; r < repeat; r++) {
     let index = 0;
-    for (const pair of selection(args.pair || 'all', pairs)) {
+    for (const pair of selectedPairs) {
       const ends = pair.split('-').map(kind => kind === 'browser' ? (args.browser || 'chromium') : kind);
       const orders = pair.includes('native') ? ['forward'] : ['forward', 'reverse'];
       for (const order of orders.filter(order => !args.direction || args.direction === 'both' || args.direction === order)) {
@@ -80,14 +83,18 @@ function run(command, args, options = {}) {
   return execFileSync(command, args, { cwd: ROOT, stdio: ['ignore', 2, 2], ...options });
 }
 
-export async function prepare(args) {
-  try { await access(join(ROOT, 'qa/node_modules/playwright/package.json')); }
+export async function prepare(args, plan = cells(args)) {
+  const needsBrowser = plan.some(cell => cell.kinds.some(kind => kind !== 'native'));
+  try {
+    await access(join(ROOT, 'qa/node_modules/ws/package.json'));
+    if (needsBrowser) await access(join(ROOT, 'qa/node_modules/playwright/package.json'));
+  }
   catch { run('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: join(ROOT, 'qa') }); }
   if (!args['no-build'] && !args.artifacts) {
     const env = { ...process.env, MISTLIB_BUILD_COMMIT: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim() };
     delete env.MISTLIB_BUILD_DIRTY;
     run('cargo', ['build', '--release', '--locked', '-p', 'mistlib-native'], { env });
-    run('wasm-pack', ['build', 'mistlib-wasm', '--target', 'web', '--release', '--', '--locked'], { env });
+    if (needsBrowser) run('wasm-pack', ['build', 'mistlib-wasm', '--target', 'web', '--release', '--', '--locked'], { env });
   }
   const root = resolve(args.artifacts || ROOT);
   const library = process.platform === 'win32' ? 'mistlib.dll' : process.platform === 'darwin' ? 'libmistlib.dylib' : 'libmistlib.so';
@@ -99,7 +106,7 @@ export async function prepare(args) {
   }
   return {
     native: await find([join(root, 'target/release', library), join(root, library)]),
-    pkg: await find([join(root, 'mistlib-wasm/pkg'), join(root, 'pkg')]),
+    pkg: needsBrowser ? await find([join(root, 'mistlib-wasm/pkg'), join(root, 'pkg')]) : null,
   };
 }
 
@@ -146,7 +153,15 @@ function shape(profile) {
   shaped = true;
 }
 
-export async function main(argv = process.argv.slice(2)) {
+function gitIdentity() {
+  return {
+    rev: execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim(),
+    dirty: Boolean(execFileSync('git', ['status', '--porcelain'], { cwd: ROOT, encoding: 'utf8' }).trim()),
+  };
+}
+
+// Test doubles can exercise the attempt lifecycle without launching peers or sockets.
+export async function main(argv = process.argv.slice(2), dependencies = {}) {
   const { values: args } = parseArgs({ args: argv, options: {
     ...Object.fromEntries(['pair', 'profile', 'size', 'repeat', 'browser', 'out', 'timeout', 'config-override',
       'label', 'artifacts', 'seed', 'repetition', 'direction', 'max-seconds'].map(key => [key, { type: 'string' }])),
@@ -157,9 +172,10 @@ export async function main(argv = process.argv.slice(2)) {
   [--profile ${Object.keys(profiles).join('|')}|all] [--size 4MiB,32MiB] [--repeat N]
   [--browser chromium|firefox] [--no-build | --artifacts DIR] [--out FILE.jsonl]
   [--timeout auto|SECONDS] [--config-override '{"experimental":{}}'] [--label TEXT]
-  [--seed UINT32] [--max-seconds N] [--dry-run]
-Browser pairs run both directions with fresh stores; mixed pairs run the named direction.
-Defaults: all pairs, clean, 4MiB, one repetition. --out appends attempts.`);
+  [--seed UINT32] [--max-seconds N] [--direction forward|reverse|both] [--dry-run]
+Browser pairs run both directions with fresh stores; mixed and native-native pairs run the named direction.
+native-native is research-only and must be selected explicitly (no WASM artifact needed).
+Defaults: all five original pairs, clean, 4MiB, one repetition. --out appends attempts.`);
     return;
   }
   const plan = cells(args);
@@ -185,17 +201,16 @@ Defaults: all pairs, clean, 4MiB, one repetition. --out appends attempts.`);
     }
     return;
   }
-  const artifacts = await prepare(args);
+  const artifacts = await prepare(args, plan);
   if (args['prepare-only']) return;
-  const { startRelay } = await import('./relay.mjs');
-  const playwright = await import('playwright');
-  const identity = {
-    rev: execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim(),
-    dirty: Boolean(execFileSync('git', ['status', '--porcelain'], { cwd: ROOT, encoding: 'utf8' }).trim()),
-  };
+  const startRelay = dependencies.startRelay ?? (await import('./relay.mjs')).startRelay;
+  const playwright = artifacts.pkg ? await import('playwright') : null;
+  const identity = (dependencies.gitIdentity ?? gitIdentity)();
+  const createNativeClient = dependencies.nativeClient ?? nativeClient;
   const hash = async path => createHash('sha256').update(await readFile(path)).digest('hex');
-  const artifactHashes = { native: await hash(artifacts.native), wasm: await hash(join(artifacts.pkg, 'mistlib_wasm_bg.wasm')),
-    js: await hash(join(artifacts.pkg, 'mistlib_wasm.js')) };
+  const artifactHashes = { native: await hash(artifacts.native),
+    wasm: artifacts.pkg ? await hash(join(artifacts.pkg, 'mistlib_wasm_bg.wasm')) : null,
+    js: artifacts.pkg ? await hash(join(artifacts.pkg, 'mistlib_wasm.js')) : null };
   const out = resolve(args.out || join(ROOT, 'qa/results', `storage-${Date.now()}-${process.pid}.jsonl`));
   await mkdir(dirname(out), { recursive: true });
   console.error(`Storage research rows: ${out}`);
@@ -206,15 +221,17 @@ Defaults: all pairs, clean, 4MiB, one repetition. --out appends attempts.`);
   process.on('exit', cleanupShaping);
   let hosting;
   try {
-    hosting = await host(artifacts.pkg);
+    if (artifacts.pkg) hosting = await host(artifacts.pkg);
     for (const cell of plan) {
       if (abort.signal.aborted) break;
       const p = profiles[cell.profile], nonce = randomUUID();
+      const room = `storage-${nonce}`, ids = [`a-${nonce}`, `z-${nonce}`];
       const directory = join(out + '-logs', `${cell.repetition}-${cell.pair}-${cell.order}-${cell.profile}-${cell.size}-${nonce}`);
       await mkdir(directory, { recursive: true });
       const row = { schema: 1, id: nonce, ts: new Date().toISOString(), ...identity, label: args.label || '', configOverride: override,
-        ...cell, browser: cell.pair.includes('native') ? (args.browser || 'chromium') : null,
+        ...cell, browser: cell.pair.includes('browser') ? (args.browser || 'chromium') : null,
         tcArgs: p.tcArgs, artifactHashes, buildInfo: [], browserVersions: [],
+        linkTypes: { tx: [], rx: [] },
         timeoutMs: timeout ?? deadlineMs(cell.size, p), success: false, error: null,
         completionMs: null, getMs: null, verifyMs: null, verifiedBytes: null, goodputBps: 0,
         controlRttP50Ms: null, controlRttP95Ms: null, controlSamples: null, controlTimeouts: null, controlCensored: null,
@@ -230,13 +247,12 @@ Defaults: all pairs, clean, 4MiB, one repetition. --out appends attempts.`);
           shape(p);
           relay = await startRelay();
           checkAbort();
-          const room = `storage-${nonce}`, ids = [`a-${nonce}`, `z-${nonce}`];
           const config = deepMerge({ iceServers: [], aoiRange: 100, signaling: { mode: 'nostr', nostr: {
             relays: [relay.url], inviteSalt: 'storage-research', inviteCode: nonce,
           } } }, override);
           for (let i = 0; i < 2; i++) {
             const name = `${i}-${cell.kinds[i]}`;
-            const client = cell.kinds[i] === 'native' ? await nativeClient(artifacts.native, directory, name)
+            const client = cell.kinds[i] === 'native' ? await createNativeClient(artifacts.native, directory, name)
               : await browserClient(playwright[cell.kinds[i]], hosting.url, directory, name, { trace: false });
             clients.push(client);
             checkAbort();
@@ -294,6 +310,11 @@ Defaults: all pairs, clean, 4MiB, one repetition. --out appends attempts.`);
             const samples = await Promise.allSettled(clients.map(c => c.command({ op: 'telemetry-stop' }, 5000)));
             const tx = samples[0].status === 'fulfilled' ? samples[0].value : [];
             const rx = samples[1].status === 'fulfilled' ? samples[1].value : [];
+            // Observe actual links (including changes), never require a transport.
+            // Older artifacts and browser stats may not expose node.link.
+            const links = (points, peer) => [...new Set(points.flatMap(point =>
+              (point.nodes ?? []).filter(node => node.id === peer && typeof node.link === 'string').map(node => node.link)))];
+            row.linkTypes = { tx: links(tx, ids[1]), rx: links(rx, ids[0]) };
             series = mergeSeries(rx, tx, transferStarted, transferEnded);
             Object.assign(row, deriveMetrics(series, cell.size));
             if (!tx.length || tx.some(p => !p.storage)) row.metricsComplete = false;

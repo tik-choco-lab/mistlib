@@ -485,6 +485,13 @@ impl IceQuicPeers {
                 }
             }
         }
+        tracing::debug!(
+            target: "mistlib::ice_quic::congestion",
+            connection_id = link.connection_id(),
+            room = %self.room_id,
+            peer = %node.0,
+            "ICE+QUIC: congestion sample peer"
+        );
         // Writer: one task per peer keeps per-peer submission order.
         let writer_link = link.clone();
         tokio::spawn(async move {
