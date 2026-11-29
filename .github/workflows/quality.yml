@@ -118,7 +118,8 @@ jobs:
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
         with:
-          key: qa-${{ matrix.target }}
+          # Build-script outputs (C objects) must not be shared across runner images.
+          key: qa-${{ matrix.target }}-${{ matrix.os }}
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -131,12 +132,23 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: qa
       - run: cargo build --release --locked -p mistlib-native --target ${{ matrix.rust-target }}
+        env:
+          # Keep Linux C/C++ objects compatible with baseline x86-64 CPUs.
+          CFLAGS_x86_64_unknown_linux_gnu: -march=x86-64 -mtune=generic
+          CXXFLAGS_x86_64_unknown_linux_gnu: -march=x86-64 -mtune=generic
       - name: Linux library loads on glibc 2.39 (Ubuntu 24.04) and later
         if: matrix.target == 'linux-x86_64'
         run: |
           required=$(objdump -T target/${{ matrix.rust-target }}/release/${{ matrix.binary }} \
             | grep -o 'GLIBC_[0-9][0-9.]*' | sort -uV | tail -1)
           echo "highest glibc symbol version required: $required"
+          isoc23=$(objdump -T target/${{ matrix.rust-target }}/release/${{ matrix.binary }} \
+            | awk '/\*UND\*/ && $NF ~ /^__isoc23_/ {print $NF}' | sort -u)
+          if [ -n "$isoc23" ]; then
+            echo "::error::Unexpected C23 symbol imports (newer C toolchain):"
+            printf '%s\n' "$isoc23"
+            exit 1
+          fi
           if [ "$(printf '%s\n' "$required" GLIBC_2.39 | sort -V | tail -1)" != GLIBC_2.39 ]; then
             echo "::error::$required is newer than GLIBC_2.39; build on an older runner"
             exit 1
