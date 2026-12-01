@@ -1011,8 +1011,8 @@ pub struct WebRtcTransport {
     /// `WasmWebRtcTransport::local_tracks` (`published` bookkeeping) --
     /// see `mistlib-wasm/src/transport/webrtc.rs`.
     pub(crate) published_tracks: Arc<StdRwLock<HashMap<String, Arc<TrackLocalStaticRTP>>>>,
-    pub(crate) registered_tracks:
-        StdRwLock<HashMap<String, mistlib_core::transport::track_audience::TrackAudience>>,
+    pub(crate) registered_tracks: StdRwLock<HashMap<String, RegisteredTrack>>,
+    pub(crate) ice_quic_media: std::sync::OnceLock<std::sync::Weak<super::ice_quic::IceQuicPeers>>,
     pub(crate) media_changes: tokio::sync::Mutex<()>,
     /// Per-peer RTP senders created for published tracks, so
     /// `attach_published_tracks_to_peer` can skip a track already attached
@@ -1021,8 +1021,29 @@ pub struct WebRtcTransport {
     pub(crate) published_senders: Arc<tokio::sync::RwLock<PublishedSenders>>,
 }
 
+/// The token changes at publication boundaries and on actual audience edits.
+/// Holding a clone across an await prevents even same-Arc republish from aliasing.
+#[derive(Default)]
+pub(crate) struct RegisteredTrack {
+    pub(crate) audience: mistlib_core::transport::track_audience::TrackAudience,
+    pub(crate) generation: Arc<()>,
+}
+
 /// Per-peer map of published-track RTP senders, keyed by peer then track id.
-pub(crate) type PublishedSenders = HashMap<NodeId, HashMap<String, Arc<RTCRtpSender>>>;
+pub(crate) type PublishedSenders = HashMap<NodeId, HashMap<String, PublishedSender>>;
+
+pub(crate) struct PublishedSender {
+    sender: Arc<RTCRtpSender>,
+    feedback: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for PublishedSender {
+    fn drop(&mut self) {
+        if let Some(reader) = &self.feedback {
+            reader.abort();
+        }
+    }
+}
 
 /// One synchronous hand-off through an already reserved peer queue permit.
 pub(crate) type SendCommit<'a> =
@@ -1205,6 +1226,7 @@ impl WebRtcTransport {
             sweeper_cancel: Mutex::new(None),
             published_tracks: Arc::new(StdRwLock::new(HashMap::new())),
             registered_tracks: StdRwLock::new(HashMap::new()),
+            ice_quic_media: Default::default(),
             media_changes: tokio::sync::Mutex::new(()),
             published_senders: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         }

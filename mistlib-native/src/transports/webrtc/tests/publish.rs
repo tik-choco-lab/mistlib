@@ -425,6 +425,138 @@ async fn audience_change_before_the_peer_is_registered_is_caught_up() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn published_webrtc_video_surfaces_pli_and_fir() {
+    use super::disconnect::{make_connected_pair, wait_for_state};
+    use mistlib_core::{transport::Transport, types::ConnectionState};
+    use rtcp::payload_feedbacks::full_intra_request::{FirEntry, FullIntraRequest};
+    use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+    use rtcp::{receiver_report::ReceiverReport, reception_report::ReceptionReport};
+    use std::time::Duration;
+    use webrtc::track::track_local::TrackLocalWriter;
+
+    let _handlers = crate::transports::media_packet::FEEDBACK_TEST.lock().await;
+    let (publisher, viewer, publisher_id, viewer_id) = make_connected_pair();
+    publisher.set_ice_servers(vec![]);
+    viewer.set_ice_servers(vec![]);
+    let video = make_track("published-video");
+    let other = make_track("other-video");
+    let (tx, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+    viewer.set_media_track_handler(tx);
+    publisher.publish_local_track(video.clone()).await.unwrap();
+    publisher.publish_local_track(other.clone()).await.unwrap();
+    publisher.connect(&viewer_id).await.unwrap();
+    assert!(wait_for_state(&publisher, &viewer_id, ConnectionState::Connected, 10_000).await);
+    let timeout = Duration::from_secs(10);
+    let (event, other_event) = tokio::time::timeout(timeout, async {
+        let mut events = std::collections::HashMap::new();
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        let mut seq = 0u16;
+        loop {
+            tokio::select! {
+                event = incoming.recv() => {
+                    let event = event.unwrap();
+                    events.insert(event.track.id(), event);
+                    if events.len() == 2 {
+                        break (events.remove("published-video").unwrap(), events.remove("other-video").unwrap());
+                    }
+                },
+                _ = tick.tick() => {
+                    for track in [&video, &other] {
+                        track.write_rtp(&rtp::packet::Packet {
+                        header: rtp::header::Header { version: 2, marker: true, sequence_number: seq,
+                            timestamp: u32::from(seq) * 1800, ..Default::default() },
+                        payload: bytes::Bytes::from_static(&[0x65, 0x88]),
+                        }).await.unwrap();
+                    }
+                    seq += 1;
+                }
+            }
+        }
+    }).await.unwrap();
+    let (tx, mut feedback) = tokio::sync::mpsc::channel(8);
+    crate::register_media_feedback_handler(tx);
+    assert!(viewer
+        .request_keyframe(&publisher_id, "missing")
+        .await
+        .is_err());
+    viewer
+        .request_keyframe(&publisher_id, "published-video")
+        .await
+        .unwrap();
+    let expected = crate::MediaFeedbackEvent::KeyframeRequest {
+        room_id: publisher.get_room_id(),
+        remote_id: viewer_id.clone(),
+        track_id: "published-video".into(),
+        publication: None,
+    };
+    assert_eq!(
+        tokio::time::timeout(timeout, feedback.recv())
+            .await
+            .unwrap(),
+        Some(expected.clone())
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let other_report = || {
+        Box::new(ReceiverReport {
+            reports: vec![ReceptionReport {
+                ssrc: other_event.track.ssrc(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    };
+    event
+        .pc
+        .write_rtcp(&[
+            Box::new(PictureLossIndication {
+                sender_ssrc: 0,
+                media_ssrc: event.track.ssrc(),
+            }),
+            other_report(),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(timeout, feedback.recv())
+            .await
+            .unwrap(),
+        Some(expected.clone())
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), feedback.recv())
+            .await
+            .is_err()
+    );
+    event
+        .pc
+        .write_rtcp(&[
+            Box::new(FullIntraRequest {
+                sender_ssrc: 0,
+                media_ssrc: 0,
+                fir: vec![FirEntry {
+                    ssrc: event.track.ssrc(),
+                    sequence_number: 1,
+                }],
+            }),
+            other_report(),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(timeout, feedback.recv())
+            .await
+            .unwrap(),
+        Some(expected)
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), feedback.recv())
+            .await
+            .is_err()
+    );
+    publisher.disconnect(&viewer_id).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn renegotiated_tracks_reach_initial_offerer() {
     receive_renegotiated_tracks(true).await;
 }

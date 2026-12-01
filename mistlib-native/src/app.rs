@@ -197,7 +197,7 @@ pub fn set_local_track_audience_blocking(
 /// Writes one RTP packet of the published local track `track_id` in
 /// `room_id` to every peer in its audience: WebRTC peers through the track
 /// (same as `track.write_rtp`), and peers carried by the ICE+QUIC link
-/// (`webrtc.iceQuic`) as a QUIC DATAGRAM. Use this instead of writing to the
+/// (`webrtc.iceQuic`) as QUIC DATAGRAMs. Use this instead of writing to the
 /// `TrackLocalStaticRTP` directly so ICE+QUIC peers receive media too.
 pub async fn write_local_rtp(
     room_id: &str,
@@ -217,6 +217,44 @@ pub fn register_media_packet_handler(
     *crate::transports::media_packet::GLOBAL_MEDIA_PACKET_TX
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some(tx);
+}
+
+/// Requests a keyframe for an active remote video track. A legacy iq1 peer returns an error.
+pub async fn request_keyframe(
+    room_id: &str,
+    remote_node_id: &NodeId,
+    track_id: &str,
+) -> crate::Result<()> {
+    resolve_room_webrtc_transport(room_id)
+        .await?
+        .request_keyframe(remote_node_id, track_id)
+        .await
+}
+
+/// Blocking form of [`request_keyframe`] for callers outside a Tokio runtime.
+pub fn request_keyframe_blocking(
+    room_id: &str,
+    remote_node_id: &NodeId,
+    track_id: &str,
+) -> crate::Result<()> {
+    ENGINE
+        .runtime
+        .block_on(request_keyframe(room_id, remote_node_id, track_id))
+}
+
+/// Receives keyframe requests for published tracks across all rooms.
+/// Registering enables mistlib's RTCP reader on each published WebRTC video sender;
+/// do not independently read RTCP from those senders. Requests coalesce per
+/// room/peer/track for 250 ms; full queues drop events (counted in stats).
+pub fn register_media_feedback_handler(tx: mpsc::Sender<crate::MediaFeedbackEvent>) {
+    crate::transports::media_packet::FEEDBACK.send_replace(Some(tx));
+}
+
+/// Receives ends of remote iq1 publications across all rooms. A full queue
+/// drops events (counted in stats); apps should also use an inactivity timeout.
+/// Packet and end channels are not mutually ordered; see [`crate::MediaPacketEvent`].
+pub fn register_media_track_ended_handler(tx: mpsc::Sender<crate::MediaTrackEnded>) {
+    *crate::transports::media_packet::ENDED.lock().unwrap() = Some(tx);
 }
 
 /// Unpublishes and forgets `track_id` in `room_id`; its audience is cleared.

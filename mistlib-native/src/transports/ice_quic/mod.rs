@@ -59,7 +59,7 @@
 //!   delivered (RFC 1982 serial comparison), the analogue of the WebRTC
 //!   `ordered, maxRetransmits: 0` channel.
 //!
-//! Datagrams are never fragmented or promoted to a stream: a payload larger
+//! For the message API, datagrams are never fragmented or promoted to a stream: a payload larger
 //! than [`IceQuicLink::max_datagram_payload`], or a peer without DATAGRAM
 //! support, is an error returned to the caller ([`IceQuicError::TooLarge`],
 //! [`IceQuicError::DatagramUnsupported`]). Datagram sends do not wait: when
@@ -113,6 +113,7 @@ mod bbr3;
 mod connect;
 mod diagnostics;
 mod link;
+mod media;
 pub(crate) mod peers;
 mod pin;
 mod signal;
@@ -180,6 +181,7 @@ pub(crate) struct IceQuicConfig {
     /// (`map_ice_servers(&Config::webrtc.ice_servers)`). Empty = host
     /// candidates only.
     pub ice_servers: Vec<RTCIceServer>,
+    pub media_v2: bool,
     pub congestion: IceQuicCongestion,
     /// QUIC PING interval. `None` disables keep-alive (the link then fails
     /// after `idle_timeout` of application silence).
@@ -213,6 +215,7 @@ impl Default for IceQuicConfig {
     fn default() -> Self {
         Self {
             ice_servers: Vec::new(),
+            media_v2: true,
             congestion: IceQuicCongestion::default(),
             keep_alive: Some(DEFAULT_KEEP_ALIVE),
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
@@ -302,6 +305,8 @@ pub(crate) enum IceQuicError {
     },
     #[error("peer does not support QUIC DATAGRAM")]
     DatagramUnsupported,
+    #[error("media control queue full")]
+    MediaControlBusy,
     #[error("link closed")]
     Closed,
 }
@@ -323,6 +328,7 @@ pub(crate) mod close_code {
     pub(crate) const PROTOCOL_VIOLATION: u32 = 1;
     /// ICE reported failure under a live QUIC connection.
     pub(crate) const ICE_FAILED: u32 = 2;
+    pub(crate) const MEDIA_CONTROL_FAILED: u32 = 3;
 }
 
 /// The transport config shared by both roles.

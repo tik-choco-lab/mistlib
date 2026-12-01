@@ -1,7 +1,7 @@
 //! A connected ICE+QUIC link: send/receive per [`DeliveryMethod`], state,
 //! stats, close.
 
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -11,7 +11,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use webrtc::ice::agent::Agent;
 use webrtc::ice::state::ConnectionState as IceConnectionState;
 
+use super::media::{Control, Reassembly, CHUNK, MAX_RTP};
 use super::{close_code, IceQuicError, IceQuicState, CONTROL_STREAM_PRIORITY};
+use crate::transports::media_packet::TrackDescriptor;
 
 /// First byte of the bidirectional (ordered) stream.
 pub(super) const STREAM_ORDERED: u8 = 0x00;
@@ -25,6 +27,9 @@ const DATAGRAM_UNRELIABLE: u8 = 0x00;
 const DATAGRAM_UNRELIABLE_ORDERED: u8 = 0x01;
 /// Media datagram: `[0x02][track number][marshaled RTP packet]`.
 const DATAGRAM_MEDIA: u8 = 0x02;
+const STREAM_MEDIA_CONTROL: u8 = 0x03;
+const DATAGRAM_RTP: u8 = 0x03;
+const DATAGRAM_FRAGMENT: u8 = 0x04;
 /// Largest media announcement accepted.
 const MAX_MEDIA_ANNOUNCE: usize = 4096;
 /// Media items queued for the consumer; media datagrams beyond it are
@@ -46,11 +51,31 @@ pub(crate) type Incoming = (DeliveryMethod, Bytes);
 
 /// One received media item (RTP over QUIC DATAGRAM, KR 2.5).
 #[derive(Debug)]
-pub(crate) enum MediaIncoming {
+pub(super) enum MediaIncoming {
     /// A track announcement (opaque to the link).
     Announce(Bytes),
     /// A marshaled RTP packet of the announced track number `track`.
-    Packet { track: u8, rtp: Bytes },
+    Packet {
+        track: u32,
+        rtp: Bytes,
+    },
+    Control(Control),
+}
+
+/// Reserve the end frame's queue slot when announcing, so removal is synchronous
+/// with audience changes even when the control writer is under backpressure.
+pub(super) struct Publication {
+    pub no: u32,
+    pub(super) kind: String,
+    end: Option<(mpsc::OwnedPermit<Bytes>, Bytes)>,
+}
+
+impl Publication {
+    pub(super) fn end(self) {
+        if let Some((permit, frame)) = self.end {
+            permit.send(frame);
+        }
+    }
 }
 
 type OrderedJob = (Bytes, oneshot::Sender<Result<(), IceQuicError>>);
@@ -82,12 +107,15 @@ pub(super) struct LinkParts {
     pub ordered_send: quinn::SendStream,
     pub ordered_recv: quinn::RecvStream,
     pub max_message_bytes: usize,
+    pub media_v2: bool,
     pub state: watch::Sender<IceQuicState>,
     pub ice_state: watch::Receiver<IceConnectionState>,
 }
 
 /// Shared between the handle and the background tasks.
 struct Shared {
+    media_v2: bool,
+    control_received: AtomicBool,
     conn: quinn::Connection,
     endpoint: quinn::Endpoint,
     /// Taken by whichever teardown runs first.
@@ -159,6 +187,8 @@ pub(crate) struct IceQuicLink {
     shared: Arc<Shared>,
     ordered: mpsc::Sender<OrderedJob>,
     ordered_seq: AtomicU16,
+    packet_id: AtomicU32,
+    media_controls: mpsc::Sender<Bytes>,
     max_message_bytes: usize,
     incoming: StdMutex<Option<mpsc::Receiver<Incoming>>>,
     media: StdMutex<Option<mpsc::Receiver<MediaIncoming>>>,
@@ -173,11 +203,14 @@ impl IceQuicLink {
             ordered_send,
             ordered_recv,
             max_message_bytes,
+            media_v2,
             state,
             mut ice_state,
         } = parts;
         state.send_replace(IceQuicState::Connected);
         let shared = Arc::new(Shared {
+            media_v2,
+            control_received: AtomicBool::new(false),
             conn: conn.clone(),
             endpoint,
             agent: StdMutex::new(Some(agent)),
@@ -236,8 +269,12 @@ impl IceQuicLink {
         let (ordered, jobs) = mpsc::channel(ORDERED_QUEUE);
         tokio::spawn(write_ordered(ordered_send, jobs));
 
+        let (media_controls, controls) = mpsc::channel(2 * super::media::MAX_TRACKS + 1);
+        tokio::spawn(write_media_controls(shared.clone(), controls));
         Self {
             shared,
+            packet_id: AtomicU32::new(0),
+            media_controls,
             ordered,
             ordered_seq: AtomicU16::new(0),
             max_message_bytes,
@@ -248,42 +285,102 @@ impl IceQuicLink {
 
     /// The media receive side (announcements and RTP datagrams). Returns
     /// `None` after the first call.
-    pub(crate) fn take_media_receiver(&self) -> Option<mpsc::Receiver<MediaIncoming>> {
+    pub(super) fn take_media_receiver(&self) -> Option<mpsc::Receiver<MediaIncoming>> {
         self.media.lock().expect("media mutex poisoned").take()
     }
 
-    /// Send a media track announcement on its own unidirectional stream
-    /// (reliable; the peer needs it to interpret the track's datagrams).
-    pub(crate) async fn send_media_announce(&self, data: Bytes) -> Result<(), IceQuicError> {
+    pub(super) fn media_v2(&self) -> bool {
+        self.shared.media_v2
+    }
+
+    fn queue_media_control(&self, data: Vec<u8>) -> Result<(), IceQuicError> {
         if data.len() > MAX_MEDIA_ANNOUNCE {
             return Err(IceQuicError::TooLarge {
-                method: DeliveryMethod::ReliableUnordered,
+                method: DeliveryMethod::ReliableOrdered,
                 size: data.len(),
                 limit: MAX_MEDIA_ANNOUNCE,
             });
         }
-        let conn = self.shared.conn.clone();
-        tokio::spawn(async move {
-            let mut stream = conn.open_uni().await?;
-            // The receiver needs the announcement to decode incoming media;
-            // do not wait behind the FIFO backlog of unordered messages.
-            stream
-                .set_priority(CONTROL_STREAM_PRIORITY)
-                .map_err(|_| IceQuicError::Closed)?;
-            stream
-                .write_all_chunks(&mut [Bytes::from_static(&[STREAM_MEDIA_ANNOUNCE]), data])
-                .await?;
-            stream.finish().map_err(|_| IceQuicError::Closed)
-        })
-        .await
-        .map_err(|_| IceQuicError::Closed)?
+        self.media_controls
+            .try_send(data.into())
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Closed(_) => self.closed_error(),
+                mpsc::error::TrySendError::Full(_) => IceQuicError::MediaControlBusy,
+            })
     }
 
-    /// Send one marshaled RTP packet of track number `track` as a QUIC
-    /// DATAGRAM. Never waits; a packet larger than the datagram limit is an
-    /// error (RTP is packetized to fit the path MTU by its sender).
-    pub(crate) fn send_media(&self, track: u8, rtp: Bytes) -> Result<(), IceQuicError> {
-        self.send_datagram(DeliveryMethod::Unreliable, &[DATAGRAM_MEDIA, track], rtp)
+    pub(super) fn announce(&self, desc: TrackDescriptor) -> Result<Publication, IceQuicError> {
+        let no = desc.no;
+        let kind = desc.kind.clone();
+        let end = if self.media_v2() {
+            let permit = self
+                .media_controls
+                .clone()
+                .try_reserve_owned()
+                .map_err(|error| match error {
+                    mpsc::error::TrySendError::Closed(_) => self.closed_error(),
+                    mpsc::error::TrySendError::Full(_) => IceQuicError::MediaControlBusy,
+                })?;
+            let frame = serde_json::to_vec(&Control::End(no))
+                .map_err(|e| IceQuicError::Signal(e.to_string()))?;
+            self.control(&Control::Announce(desc))?;
+            Some((permit, frame.into()))
+        } else {
+            self.queue_media_control(
+                serde_json::to_vec(&desc).map_err(|e| IceQuicError::Signal(e.to_string()))?,
+            )?;
+            None
+        };
+        Ok(Publication { no, kind, end })
+    }
+
+    pub(super) fn control(&self, control: &Control) -> Result<(), IceQuicError> {
+        if !self.media_v2() {
+            return Err(IceQuicError::Signal("unnegotiated media control".into()));
+        }
+        self.queue_media_control(
+            serde_json::to_vec(control).map_err(|e| IceQuicError::Signal(e.to_string()))?,
+        )
+    }
+
+    pub(super) fn send_media(&self, track: u32, rtp: Bytes) -> Result<(), IceQuicError> {
+        let method = DeliveryMethod::Unreliable;
+        if !self.media_v2() {
+            let no = u8::try_from(track)
+                .map_err(|_| IceQuicError::Signal("invalid legacy track".into()))?;
+            return self.send_datagram(method, &[DATAGRAM_MEDIA, no], rtp);
+        }
+        let max = self
+            .shared
+            .conn
+            .max_datagram_size()
+            .ok_or(IceQuicError::DatagramUnsupported)?;
+        let mut header = [0u8; 11];
+        header[1..5].copy_from_slice(&track.to_be_bytes());
+        if rtp.len() <= max.saturating_sub(5) {
+            header[0] = DATAGRAM_RTP;
+            return self.send_datagram(method, &header[..5], rtp);
+        }
+        if rtp.len() > MAX_RTP {
+            return Err(IceQuicError::TooLarge {
+                method,
+                size: rtp.len(),
+                limit: MAX_RTP,
+            });
+        }
+        header[0] = DATAGRAM_FRAGMENT;
+        let packet = self.packet_id.fetch_add(1, Ordering::Relaxed);
+        header[5..9].copy_from_slice(&packet.to_be_bytes());
+        header[10] = rtp.len().div_ceil(CHUNK) as u8;
+        for (index, offset) in (0..rtp.len()).step_by(CHUNK).enumerate() {
+            header[9] = index as u8;
+            self.send_datagram(
+                method,
+                &header,
+                rtp.slice(offset..(offset + CHUNK).min(rtp.len())),
+            )?;
+        }
+        Ok(())
     }
 
     /// The receive side. Yields every message the peer sent, tagged with the
@@ -490,6 +587,51 @@ async fn write_ordered(mut stream: quinn::SendStream, mut jobs: mpsc::Receiver<O
     }
 }
 
+/// One writer preserves publication order and owns partial writes even if callers cancel.
+async fn write_media_controls(shared: Arc<Shared>, mut jobs: mpsc::Receiver<Bytes>) {
+    let write = async {
+        let mut ordered = None;
+        while let Some(data) = jobs.recv().await {
+            if shared.media_v2 {
+                if ordered.is_none() {
+                    let mut stream = shared.conn.open_uni().await?;
+                    stream
+                        .set_priority(CONTROL_STREAM_PRIORITY)
+                        .map_err(|_| IceQuicError::Closed)?;
+                    stream.write_all(&[STREAM_MEDIA_CONTROL]).await?;
+                    ordered = Some(stream);
+                }
+                let len = Bytes::copy_from_slice(&(data.len() as u16).to_be_bytes());
+                ordered
+                    .as_mut()
+                    .unwrap()
+                    .write_all_chunks(&mut [len, data])
+                    .await?;
+            } else {
+                let mut stream = shared.conn.open_uni().await?;
+                stream
+                    .set_priority(CONTROL_STREAM_PRIORITY)
+                    .map_err(|_| IceQuicError::Closed)?;
+                stream
+                    .write_all_chunks(&mut [Bytes::from_static(&[STREAM_MEDIA_ANNOUNCE]), data])
+                    .await?;
+                stream.finish().map_err(|_| IceQuicError::Closed)?;
+            }
+        }
+        Ok::<(), IceQuicError>(())
+    };
+    if let Err(error) = write.await {
+        if shared.conn.close_reason().is_none() {
+            tracing::warn!(%error, "ICE+QUIC: media control write failed");
+            shared.close(
+                close_code::MEDIA_CONTROL_FAILED,
+                IceQuicState::Failed,
+                b"media control",
+            );
+        }
+    }
+}
+
 async fn read_ordered(
     shared: Arc<Shared>,
     mut stream: quinn::RecvStream,
@@ -555,7 +697,36 @@ async fn read_message(
     let mut tag = [0];
     match stream.read_exact(&mut tag).await {
         Ok(()) if tag[0] == STREAM_MESSAGE => {}
-        Ok(()) if tag[0] == STREAM_MEDIA_ANNOUNCE => {
+        Ok(()) if tag[0] == STREAM_MEDIA_CONTROL && shared.media_v2 => {
+            if shared.control_received.swap(true, Ordering::Relaxed) {
+                return shared.protocol_violation("duplicate media control stream");
+            }
+            loop {
+                let mut len = [0; 2];
+                if stream.read_exact(&mut len).await.is_err() {
+                    break;
+                }
+                let len = usize::from(u16::from_be_bytes(len));
+                if len > MAX_MEDIA_ANNOUNCE {
+                    break;
+                }
+                let mut data = vec![0; len];
+                if stream.read_exact(&mut data).await.is_err() {
+                    break;
+                }
+                let Ok(control) = serde_json::from_slice(&data) else {
+                    break;
+                };
+                if media.send(MediaIncoming::Control(control)).await.is_err() {
+                    return;
+                }
+            }
+            if shared.conn.close_reason().is_none() {
+                shared.protocol_violation("invalid or closed media control stream");
+            }
+            return;
+        }
+        Ok(()) if tag[0] == STREAM_MEDIA_ANNOUNCE && !shared.media_v2 => {
             match stream.read_to_end(MAX_MEDIA_ANNOUNCE).await {
                 Ok(data) => {
                     let _ = media.send(MediaIncoming::Announce(Bytes::from(data))).await;
@@ -596,11 +767,41 @@ async fn read_datagrams(
 ) {
     // Newest UnreliableOrdered sequence delivered.
     let mut newest: Option<u16> = None;
-    while let Ok(datagram) = shared.conn.read_datagram().await {
+    let mut fragments = Reassembly::default();
+    loop {
+        fragments.expire(tokio::time::Instant::now());
+        let datagram = if let Some(deadline) = fragments.deadline() {
+            match tokio::time::timeout_at(deadline, shared.conn.read_datagram()).await {
+                Ok(item) => item,
+                Err(_) => {
+                    fragments.expire(tokio::time::Instant::now());
+                    continue;
+                }
+            }
+        } else {
+            shared.conn.read_datagram().await
+        };
+        let Ok(datagram) = datagram else { return };
         let message = match datagram.first() {
-            Some(&DATAGRAM_MEDIA) if datagram.len() >= 2 => {
+            Some(&DATAGRAM_FRAGMENT) if shared.media_v2 => {
+                if let Some((track, rtp)) =
+                    fragments.push(datagram.slice(1..), tokio::time::Instant::now())
+                {
+                    let _ = media.try_send(MediaIncoming::Packet { track, rtp });
+                }
+                continue;
+            }
+            Some(&DATAGRAM_RTP) if shared.media_v2 && datagram.len() >= 5 => {
+                let track = u32::from_be_bytes(datagram[1..5].try_into().unwrap());
+                let _ = media.try_send(MediaIncoming::Packet {
+                    track,
+                    rtp: datagram.slice(5..),
+                });
+                continue;
+            }
+            Some(&DATAGRAM_MEDIA) if !shared.media_v2 && datagram.len() >= 2 => {
                 let packet = MediaIncoming::Packet {
-                    track: datagram[1],
+                    track: u32::from(datagram[1]),
                     rtp: datagram.slice(2..),
                 };
                 // Never block the datagram reader on media.
@@ -624,6 +825,64 @@ async fn read_datagrams(
                 continue;
             }
         };
-        let _ = tx.send(message).await;
+        deliver_datagram(&tx, message, &mut fragments).await;
+    }
+}
+
+async fn deliver_datagram(
+    tx: &mpsc::Sender<Incoming>,
+    message: Incoming,
+    fragments: &mut Reassembly,
+) {
+    // Reserve once; while backpressured, independently expire partial media.
+    let reserve = tx.reserve();
+    tokio::pin!(reserve);
+    loop {
+        if let Some(deadline) = fragments.deadline() {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => {
+                    fragments.expire(tokio::time::Instant::now());
+                }
+                permit = &mut reserve => {
+                    if let Ok(permit) = permit {
+                        permit.send(message);
+                    }
+                    return;
+                }
+            }
+        } else {
+            if let Ok(permit) = reserve.await {
+                permit.send(message);
+            }
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod datagram_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn backpressured_datagram_delivery_expires_partial_media() {
+        use super::super::media::EXPIRY;
+        let (tx, mut rx) = mpsc::channel(1);
+        let message = (DeliveryMethod::Unreliable, Bytes::from_static(b"ordinary"));
+        tx.try_send(message.clone()).unwrap();
+        let mut fragment = vec![0; 10 + CHUNK];
+        fragment[9] = 2;
+        let mut fragments = Reassembly::default();
+        fragments.push(fragment.into(), tokio::time::Instant::now());
+        assert!(fragments.deadline().is_some());
+        tokio::join!(
+            deliver_datagram(&tx, message.clone(), &mut fragments),
+            async {
+                tokio::time::sleep(EXPIRY + Duration::from_millis(50)).await;
+                assert_eq!(rx.recv().await, Some(message.clone()));
+            }
+        );
+        assert!(fragments.deadline().is_none());
+        assert_eq!(rx.recv().await, Some(message));
     }
 }

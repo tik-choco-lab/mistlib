@@ -20,6 +20,9 @@ const MAX_CREDENTIAL_LEN: usize = 256;
 pub(crate) struct IceQuicParams {
     /// [`PROTOCOL_VERSION`]. A different value is rejected.
     pub version: String,
+    /// Both endpoints must advertise the extended media framing on this link.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub media_v2: bool,
     pub ice_ufrag: String,
     pub ice_pwd: String,
     /// Every local candidate, in `candidate:` attribute syntax without the

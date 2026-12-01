@@ -10,13 +10,21 @@ use webrtc::peer_connection::RTCPeerConnection;
 
 /// Requests a keyframe from the publisher of `media_ssrc` on `pc`.
 pub async fn send_pli(pc: &Arc<RTCPeerConnection>, media_ssrc: u32) {
+    if let Err(err) = try_send_pli(pc, media_ssrc).await {
+        tracing::warn!("send_pli failed for ssrc {media_ssrc}: {err}");
+    }
+}
+
+pub(crate) async fn try_send_pli(
+    pc: &RTCPeerConnection,
+    media_ssrc: u32,
+) -> webrtc::error::Result<()> {
     let pli: Box<dyn Packet + Send + Sync> = Box::new(PictureLossIndication {
         sender_ssrc: 0,
         media_ssrc,
     });
-    if let Err(err) = pc.write_rtcp(&[pli]).await {
-        tracing::warn!("send_pli failed for ssrc {media_ssrc}: {err}");
-    }
+    pc.write_rtcp(&[pli]).await?;
+    Ok(())
 }
 
 /// Requests retransmission of `missing` sequence numbers for `media_ssrc` on `pc`.

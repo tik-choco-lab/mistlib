@@ -25,5 +25,6 @@ mod sink;
 pub use broadcaster::TrackBroadcaster;
 pub use manager::StreamManager;
 pub use relay::relay_to_local_tracks;
+pub(crate) use rtcp::try_send_pli;
 pub use rtcp::{send_nack, send_pli};
 pub use sink::RtpSink;

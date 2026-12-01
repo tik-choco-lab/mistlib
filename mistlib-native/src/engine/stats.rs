@@ -159,6 +159,15 @@ impl super::MistEngine {
         match serde_json::to_string(&stats) {
             Ok(json) => {
                 let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+                value["iceQuicMediaSendDrops"] = crate::transports::media_packet::SEND_DROPS
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .into();
+                value["mediaFeedbackDrops"] = crate::transports::media_packet::FEEDBACK_DROPS
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .into();
+                value["mediaTrackEndedDrops"] = crate::transports::media_packet::ENDED_DROPS
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .into();
                 if let Some(nodes) = value["nodes"].as_array_mut() {
                     for node in nodes {
                         let on_ice_quic = node["id"]

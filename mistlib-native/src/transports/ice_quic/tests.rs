@@ -16,7 +16,7 @@ use super::*;
 /// Generous: CI machines can be slow, and nothing here waits on a timer.
 const STEP: Duration = Duration::from_secs(30);
 
-fn config() -> IceQuicConfig {
+pub(super) fn config() -> IceQuicConfig {
     IceQuicConfig {
         loopback_only: true,
         connect_timeout: Duration::from_secs(20),
@@ -38,7 +38,10 @@ async fn step<F: std::future::Future>(what: &str, future: F) -> F::Output {
 }
 
 /// (offerer link, answerer link).
-async fn pair_with(offerer: IceQuicConfig, answerer: IceQuicConfig) -> (IceQuicLink, IceQuicLink) {
+pub(super) async fn pair_with(
+    offerer: IceQuicConfig,
+    answerer: IceQuicConfig,
+) -> (IceQuicLink, IceQuicLink) {
     let offerer = step("offerer gather", IceQuicOfferer::gather(offerer))
         .await
         .unwrap();
@@ -86,6 +89,7 @@ fn index(data: &[u8]) -> u32 {
 fn signaling_payload_is_camel_case_and_validated() {
     let params = IceQuicParams {
         version: PROTOCOL_VERSION.into(),
+        media_v2: true,
         ice_ufrag: "ufrag".into(),
         ice_pwd: "password-password".into(),
         candidates: vec!["1 1 udp 2130706431 127.0.0.1 5000 typ host".into()],
@@ -103,6 +107,7 @@ fn signaling_payload_is_camel_case_and_validated() {
             "icePwd",
             "iceUfrag",
             "maxMessageBytes",
+            "mediaV2",
             "version",
         ]
     );
@@ -137,6 +142,69 @@ fn signaling_payload_is_camel_case_and_validated() {
             matches!(bad.validate(), Err(IceQuicError::Signal(_))),
             "{bad:?} must be rejected"
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_media_capability_keeps_both_roles_on_legacy_wire() {
+    use super::media::{Control, MediaTracks};
+    use crate::transports::media_packet::TrackDescriptor;
+
+    let legacy = IceQuicConfig {
+        media_v2: false,
+        ..config()
+    };
+    for (a, b) in [(config(), legacy.clone()), (legacy, config())] {
+        let (a, b) = pair_with(a, b).await;
+        for (sender, receiver) in [(&a, &b), (&b, &a)] {
+            assert!(!sender.media_v2());
+            let mut events = receiver.take_media_receiver().unwrap();
+            let mut tracks = MediaTracks::default();
+            let desc = TrackDescriptor {
+                no: 0,
+                id: "screen".into(),
+                stream_id: "screen".into(),
+                kind: "video".into(),
+                mime_type: "video/H264".into(),
+                clock_rate: 90000,
+                channels: 0,
+            };
+            let small = Bytes::from_static(b"legacy RTP");
+            assert!(tracks.send(sender, &desc, vec![0; 1400].into()).is_err());
+            assert!(sender.control(&Control::Keyframe(0)).is_err());
+            tracks.send(sender, &desc, small.clone()).unwrap();
+            let mut numbers = Vec::new();
+            for _ in 0..2 {
+                match step("legacy media", events.recv()).await.unwrap() {
+                    MediaIncoming::Announce(data) => {
+                        numbers.push(serde_json::from_slice::<TrackDescriptor>(&data).unwrap().no)
+                    }
+                    MediaIncoming::Packet { track, rtp } => {
+                        assert_eq!(rtp, small);
+                        numbers.push(track);
+                    }
+                    MediaIncoming::Control(_) => panic!("extension control sent to a legacy peer"),
+                }
+            }
+            assert_eq!(numbers, [0, 0]);
+            tracks.end("screen");
+            tracks.send(sender, &desc, small.clone()).unwrap();
+            for _ in 0..2 {
+                match step("legacy republish", events.recv()).await.unwrap() {
+                    MediaIncoming::Announce(data) => assert_eq!(
+                        serde_json::from_slice::<TrackDescriptor>(&data).unwrap().no,
+                        1
+                    ),
+                    MediaIncoming::Packet { track, rtp } => {
+                        assert_eq!(track, 1);
+                        assert_eq!(rtp, small);
+                    }
+                    MediaIncoming::Control(_) => panic!("legacy peer received track end"),
+                }
+            }
+            assert!(events.try_recv().is_err());
+            assert_eq!(*sender.state().borrow(), IceQuicState::Connected);
+        }
     }
 }
 
@@ -253,7 +321,15 @@ async fn media_announcement_preempts_unordered_backlog() {
     let mut media = b.take_media_receiver().unwrap();
     let before = b.stats().bytes_received;
     let total = u64::from(COUNT) * SIZE as u64;
-    let announcement = Bytes::from_static(b"track announcement");
+    let announcement = crate::transports::media_packet::TrackDescriptor {
+        no: 7,
+        id: "screen".into(),
+        stream_id: "desktop".into(),
+        kind: "video".into(),
+        mime_type: "video/H264".into(),
+        clock_rate: 90_000,
+        channels: 0,
+    };
 
     tokio::time::timeout(Duration::from_secs(8), async {
         // Queue 8 MiB concurrently, below quinn's 10 MB send window but far
@@ -267,9 +343,12 @@ async fn media_announcement_preempts_unordered_backlog() {
         .unwrap();
         assert!(b.stats().bytes_received - before < total, "no backlog");
 
-        a.send_media_announce(announcement.clone()).await.unwrap();
+        let _publication = a.announce(announcement.clone()).unwrap();
         let item = media.recv().await;
-        assert!(matches!(item, Some(MediaIncoming::Announce(data)) if data == announcement));
+        assert!(matches!(
+            item,
+            Some(MediaIncoming::Control(super::media::Control::Announce(desc))) if desc == announcement
+        ));
         assert!(
             rx.len() < COUNT as usize,
             "announcement starved behind storage"

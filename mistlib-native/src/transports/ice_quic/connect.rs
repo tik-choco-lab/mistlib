@@ -211,6 +211,7 @@ impl Gathered {
             .map_err(|error| IceQuicError::Setup(format!("certificate: {error}")))?;
         let local = IceQuicParams {
             version: PROTOCOL_VERSION.to_string(),
+            media_v2: config.media_v2,
             ice_ufrag,
             ice_pwd,
             candidates,
@@ -407,6 +408,7 @@ impl Gathered {
             conn,
             ordered_send,
             ordered_recv,
+            media_v2: local.media_v2 && remote.media_v2,
             max_message_bytes,
             state,
             ice_state,

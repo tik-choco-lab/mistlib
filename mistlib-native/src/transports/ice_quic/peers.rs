@@ -31,12 +31,12 @@ use mistlib_core::transport::{NetworkEvent, NetworkEventHandler, Transport};
 use mistlib_core::types::{ConnectionState, DeliveryMethod, NodeId};
 use tokio::sync::{mpsc, oneshot};
 
-use super::link::MediaIncoming;
+use super::media::MediaTracks;
 use super::{
     IceQuicAnswer, IceQuicAnswerer, IceQuicConfig, IceQuicError, IceQuicLink, IceQuicOffer,
     IceQuicOfferer, IceQuicState,
 };
-use crate::transports::media_packet::{self, MediaPacketEvent, TrackDescriptor};
+use crate::transports::media_packet::TrackDescriptor;
 use crate::transports::webrtc::{SendCommit, WebRtcTransport};
 
 /// How long a pair whose ICE+QUIC setup failed stays on WebRTC.
@@ -49,8 +49,6 @@ const OFFER_RESEND_AFTER: [Duration; 2] =
     [Duration::from_millis(1500), Duration::from_millis(3000)];
 /// Per-peer send queue depth (messages).
 const SEND_QUEUE: usize = 1024;
-/// Media datagrams kept per not-yet-announced track number.
-const EARLY_MEDIA_PACKETS: usize = 16;
 
 struct Queued {
     data: Bytes,
@@ -63,6 +61,7 @@ struct Peer {
     state: ConnectionState,
     tx: Option<mpsc::Sender<Queued>>,
     link: Option<Arc<IceQuicLink>>,
+    media: Mutex<MediaTracks>,
     /// Answerer side: the ICE ufrag of the offer this attempt answers, and
     /// the answer sent for it, so a resent offer gets the same answer.
     offer_ufrag: Option<String>,
@@ -71,7 +70,7 @@ struct Peer {
 
 pub(crate) struct IceQuicPeers {
     local: NodeId,
-    room_id: String,
+    pub(crate) room_id: String,
     signaler: Arc<dyn Signaler>,
     config: IceQuicConfig,
     webrtc: Weak<WebRtcTransport>,
@@ -81,13 +80,11 @@ pub(crate) struct IceQuicPeers {
     answers: Mutex<HashMap<NodeId, (u64, oneshot::Sender<IceQuicAnswer>)>>,
     pinned: Mutex<HashMap<NodeId, Instant>>,
     retained_tails: Mutex<HashMap<NodeId, oneshot::Receiver<()>>>,
-    /// Per peer: local track id -> announced track number.
-    media_out: Mutex<HashMap<NodeId, HashMap<String, u8>>>,
     active: Arc<AtomicUsize>,
     next_attempt: AtomicU64,
 }
 
-fn link_error(error: IceQuicError) -> MistError {
+pub(super) fn link_error(error: IceQuicError) -> MistError {
     match error {
         IceQuicError::TooLarge { size, limit, .. } => MistError::MessageTooLarge {
             size,
@@ -123,7 +120,6 @@ impl IceQuicPeers {
             answers: Mutex::new(HashMap::new()),
             pinned: Mutex::new(HashMap::new()),
             retained_tails: Mutex::new(HashMap::new()),
-            media_out: Mutex::new(HashMap::new()),
             active: Arc::new(AtomicUsize::new(0)),
             next_attempt: AtomicU64::new(1),
         })
@@ -219,6 +215,7 @@ impl IceQuicPeers {
             if let Some(link) = existing.link.clone() {
                 tokio::spawn(async move { link.close().await });
             }
+            existing.media.lock().unwrap().close(&self.room_id, node);
             let was_connected = existing.state == ConnectionState::Connected;
             peers.remove(node);
             self.active.fetch_sub(1, Ordering::Relaxed);
@@ -237,6 +234,7 @@ impl IceQuicPeers {
                 state: ConnectionState::Connecting,
                 tx: None,
                 link: None,
+                media: Mutex::default(),
                 offer_ufrag: None,
                 answer: None,
             },
@@ -523,61 +521,20 @@ impl IceQuicPeers {
         }
         // Media: RTP over DATAGRAM, labelled by the peer's announcements.
         if let Some(mut media) = link.take_media_receiver() {
-            let room_id = self.room_id.clone();
+            let owner = Arc::downgrade(self);
             let from = node.clone();
+            let modern = link.media_v2();
             tokio::spawn(async move {
-                let mut tracks: HashMap<u8, TrackDescriptor> = HashMap::new();
-                // Datagrams can overtake the track's announcement stream; keep
-                // a few per unknown track number and deliver them on announce.
-                let mut early: HashMap<u8, Vec<Bytes>> = HashMap::new();
-                let emit = |desc: &TrackDescriptor, rtp: Bytes| {
-                    let mut buf = rtp;
-                    let Ok(packet) =
-                        <webrtc::rtp::packet::Packet as webrtc::util::Unmarshal>::unmarshal(
-                            &mut buf,
-                        )
-                    else {
-                        return;
-                    };
-                    media_packet::dispatch(MediaPacketEvent {
-                        room_id: room_id.clone(),
-                        remote_id: from.clone(),
-                        track_id: desc.id.clone(),
-                        stream_id: desc.stream_id.clone(),
-                        kind: desc.kind.clone(),
-                        mime_type: desc.mime_type.clone(),
-                        clock_rate: desc.clock_rate,
-                        channels: desc.channels,
-                        packet,
-                    });
-                };
                 while let Some(item) = media.recv().await {
-                    match item {
-                        MediaIncoming::Announce(data) => {
-                            match serde_json::from_slice::<TrackDescriptor>(&data) {
-                                Ok(desc) => {
-                                    for rtp in early.remove(&desc.no).unwrap_or_default() {
-                                        emit(&desc, rtp);
-                                    }
-                                    tracks.insert(desc.no, desc);
-                                }
-                                Err(error) => tracing::debug!(
-                                    "[LinkSelector] invalid media announcement from {}: {}",
-                                    from.0,
-                                    error
-                                ),
-                            }
-                        }
-                        MediaIncoming::Packet { track, rtp } => match tracks.get(&track) {
-                            Some(desc) => emit(desc, rtp),
-                            None => {
-                                let pending = early.entry(track).or_default();
-                                if pending.len() < EARLY_MEDIA_PACKETS {
-                                    pending.push(rtp);
-                                }
-                            }
-                        },
-                    }
+                    let Some(owner) = owner.upgrade() else { break };
+                    let peers = owner.peers.read().unwrap();
+                    let Some(peer) = peers.get(&from).filter(|p| p.attempt == attempt) else {
+                        break;
+                    };
+                    peer.media
+                        .lock()
+                        .unwrap()
+                        .receive(&owner.room_id, &from, item, modern);
                 }
             });
         }
@@ -611,7 +568,10 @@ impl IceQuicPeers {
         let removed = {
             let mut peers = self.peers.write().unwrap_or_else(|e| e.into_inner());
             match peers.get(node) {
-                Some(peer) if peer.attempt == attempt => peers.remove(node),
+                Some(peer) if peer.attempt == attempt => {
+                    peer.media.lock().unwrap().close(&self.room_id, node);
+                    peers.remove(node)
+                }
                 _ => None,
             }
         };
@@ -619,10 +579,6 @@ impl IceQuicPeers {
             return false;
         };
         self.active.fetch_sub(1, Ordering::Relaxed);
-        self.media_out
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(node);
         if let Some(link) = peer.link {
             tokio::spawn(async move { link.close().await });
         }
@@ -870,58 +826,32 @@ impl IceQuicPeers {
 }
 
 impl IceQuicPeers {
-    /// Send one marshaled RTP packet of `desc` to `node` over its established
-    /// link, announcing the track to that peer first if needed. Silently
-    /// skips a peer without an established link.
-    pub(crate) async fn send_rtp(
-        &self,
-        node: &NodeId,
-        desc: &TrackDescriptor,
-        rtp: Bytes,
-    ) -> Result<()> {
-        let link = {
-            let peers = self.peers.read().unwrap_or_else(|e| e.into_inner());
-            match peers.get(node) {
-                Some(peer) if peer.state == ConnectionState::Connected => peer.link.clone(),
-                _ => None,
-            }
-        };
-        let Some(link) = link else {
-            return Ok(());
-        };
-        let (no, announce) = {
-            let mut out = self.media_out.lock().unwrap_or_else(|e| e.into_inner());
-            let tracks = out.entry(node.clone()).or_default();
-            match tracks.get(&desc.id) {
-                Some(no) => (*no, None),
-                None => {
-                    let no = u8::try_from(tracks.len()).map_err(|_| {
-                        MistError::Internal("too many media tracks for one peer".into())
-                    })?;
-                    tracks.insert(desc.id.clone(), no);
-                    let mut announced = desc.clone();
-                    announced.no = no;
-                    (no, Some(announced))
-                }
-            }
-        };
-        if let Some(announced) = announce {
-            let data = serde_json::to_vec(&announced)
-                .map_err(|e| MistError::Internal(format!("media announcement: {e}")))?;
-            if let Err(error) = link.send_media_announce(Bytes::from(data)).await {
-                // Forget it so the next packet retries the announcement.
-                if let Some(tracks) = self
-                    .media_out
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(node)
-                {
-                    tracks.remove(&desc.id);
-                }
-                return Err(link_error(error));
+    pub(crate) fn send_rtp(&self, node: &NodeId, desc: &TrackDescriptor, rtp: Bytes) -> Result<()> {
+        let peers = self.peers.read().unwrap();
+        let peer = peers
+            .get(node)
+            .ok_or_else(|| MistError::RouteNotFound(node.clone()))?;
+        let link = peer.link.as_ref().ok_or_else(closed_send)?;
+        let result = peer.media.lock().unwrap().send(link, desc, rtp);
+        result
+    }
+
+    pub(crate) fn end_tracks(&self, track: &str, remove: impl Fn(&NodeId) -> bool) {
+        for (node, peer) in self.peers.read().unwrap().iter() {
+            if remove(node) {
+                peer.media.lock().unwrap().end(track);
             }
         }
-        link.send_media(no, rtp).map_err(link_error)
+    }
+
+    pub(crate) fn request_keyframe(&self, node: &NodeId, track: &str) -> Result<()> {
+        let peers = self.peers.read().unwrap();
+        let peer = peers
+            .get(node)
+            .ok_or_else(|| MistError::RouteNotFound(node.clone()))?;
+        let link = peer.link.as_ref().ok_or_else(closed_send)?;
+        let result = peer.media.lock().unwrap().request(link, track);
+        result
     }
 }
 

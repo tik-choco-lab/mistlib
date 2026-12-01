@@ -288,6 +288,7 @@ impl LinkSelector {
     /// joins WebRTC's for the room-wide connection limit.
     pub(crate) fn with_ice_quic(mut self, quic: Arc<IceQuicPeers>) -> Self {
         self.links.webrtc.set_external_active(quic.active_counter());
+        let _ = self.links.webrtc.ice_quic_media.set(Arc::downgrade(&quic));
         self.links.quic = Some(quic);
         self
     }
@@ -501,6 +502,13 @@ impl LinkSelector {
         self.links.webrtc.remove_local_track(track_id).await
     }
 
+    pub(crate) async fn request_keyframe(&self, peer: &NodeId, track: &str) -> crate::Result<()> {
+        match self.link_for(peer) {
+            Link::IceQuic(q) => Ok(q.request_keyframe(peer, track)?),
+            Link::WebRtc(w) => w.request_keyframe(peer, track).await,
+        }
+    }
+
     /// Write one RTP packet of a published local track to every peer in the
     /// track's audience: WebRTC peers through the track itself, ICE+QUIC
     /// peers as a QUIC DATAGRAM (SPEC-25 KR 2.5). Packets for a track that
@@ -510,31 +518,72 @@ impl LinkSelector {
         track_id: &str,
         packet: &webrtc::rtp::packet::Packet,
     ) -> crate::error::Result<()> {
-        use webrtc::track::track_local::{TrackLocal, TrackLocalWriter};
-        use webrtc::util::Marshal;
-        let track = self
-            .links
-            .webrtc
-            .published_tracks
-            .read()
-            .unwrap()
-            .get(track_id)
-            .cloned()
-            .ok_or_else(|| {
-                crate::error::MistError::Internal(format!("Unpublished local track: {track_id}"))
-            })?;
+        use webrtc::track::track_local::TrackLocalWriter;
+        let (track, generation) = self.rtp_publication(track_id)?;
         // WebRTC peers (no bound sender = nothing to do, not an error).
         let _ = track.write_rtp(packet).await;
+        self.commit_ice_quic_rtp(track_id, &track, &generation, packet)
+    }
+
+    fn rtp_publication(
+        &self,
+        track_id: &str,
+    ) -> crate::Result<(Arc<TrackLocalStaticRTP>, Arc<()>)> {
+        let published = self.links.webrtc.published_tracks.read().unwrap();
+        let registered = self.links.webrtc.registered_tracks.read().unwrap();
+        let track = published.get(track_id).cloned().ok_or_else(|| {
+            crate::error::MistError::Internal(format!("Unpublished local track: {track_id}"))
+        })?;
+        let generation = registered
+            .get(track_id)
+            .ok_or_else(|| {
+                crate::error::MistError::Internal(format!("Unregistered local track: {track_id}"))
+            })?
+            .generation
+            .clone();
+        Ok((track, generation))
+    }
+
+    fn commit_ice_quic_rtp(
+        &self,
+        track_id: &str,
+        track: &Arc<TrackLocalStaticRTP>,
+        generation: &Arc<()>,
+        packet: &webrtc::rtp::packet::Packet,
+    ) -> crate::Result<()> {
+        use webrtc::track::track_local::TrackLocal;
+        use webrtc::util::Marshal;
         let Some(quic) = self.quic() else {
             return Ok(());
         };
-        let targets: Vec<NodeId> = {
-            let audiences = self.links.webrtc.registered_tracks.read().unwrap();
-            quic.connected_nodes()
-                .into_iter()
-                .filter(|node| audiences.get(track_id).is_none_or(|a| a.allows(node)))
-                .collect()
-        };
+        // Keep the publication and audience stable until all synchronous iq1 submissions
+        // finish. An in-flight WebRTC write may have overlapped a removal or replacement.
+        let published = self.links.webrtc.published_tracks.read().unwrap();
+        if !published
+            .get(track_id)
+            .is_some_and(|current| Arc::ptr_eq(current, track))
+        {
+            return Ok(());
+        }
+        let audiences = self.links.webrtc.registered_tracks.read().unwrap();
+        // Conservatively skip the entire stale write on any audience edit, not just
+        // peers whose membership changed. Checking while holding both guards keeps
+        // announcement/send and End mutually exclusive.
+        if !audiences
+            .get(track_id)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.generation, generation))
+        {
+            return Ok(());
+        }
+        let targets: Vec<_> = quic
+            .connected_nodes()
+            .into_iter()
+            .filter(|node| {
+                audiences
+                    .get(track_id)
+                    .is_none_or(|entry| entry.audience.allows(node))
+            })
+            .collect();
         if targets.is_empty() {
             return Ok(());
         }
@@ -552,8 +601,8 @@ impl LinkSelector {
             .marshal()
             .map_err(|e| crate::error::MistError::Internal(format!("RTP marshal: {e}")))?;
         for node in targets {
-            if let Err(error) = quic.send_rtp(&node, &desc, rtp.clone()).await {
-                tracing::debug!("[LinkSelector] media to {} dropped: {}", node.0, error);
+            if let Err(error) = quic.send_rtp(&node, &desc, rtp.clone()) {
+                super::media_packet::record_send_drop(&quic.room_id, &node, track_id, &error);
             }
         }
         Ok(())
@@ -1099,6 +1148,7 @@ mod tests {
         a.start(Arc::new(Collect(tx_a))).await.unwrap();
         b.start(Arc::new(Collect(tx_b))).await.unwrap();
         let (na, nb) = (NodeId("a".into()), NodeId("b".into()));
+        let _handlers = super::super::media_packet::FEEDBACK_TEST.lock().await;
         let (media_tx, mut media_rx) = mpsc::unbounded_channel();
         crate::app::register_media_packet_handler(media_tx);
 
@@ -1157,6 +1207,154 @@ mod tests {
         }
         seen.sort();
         assert_eq!(seen, vec![0, 1, 2]);
+        // Both publishers use the same application track id. Feedback and ends must
+        // identify the correct direction, even after a publication number changes.
+        let (feedback, mut requests) = mpsc::channel(8);
+        crate::register_media_feedback_handler(feedback);
+        let (ended, mut ends) = mpsc::channel(8);
+        crate::register_media_track_ended_handler(ended);
+        let video = Arc::new(TrackLocalStaticRTP::new(
+            RTCRtpCodecCapability {
+                mime_type: "video/H264".into(),
+                clock_rate: 90_000,
+                ..Default::default()
+            },
+            "screen".into(),
+            "desktop".into(),
+        ));
+        let timeout = std::time::Duration::from_secs(5);
+        a.publish_local_track(video.clone()).await.unwrap();
+        b.publish_local_track(video.clone()).await.unwrap();
+        for (publisher, viewer, source, viewer_id, size) in
+            [(&a, &b, &na, &nb, 1400usize), (&b, &a, &nb, &na, 5120)]
+        {
+            let packet = webrtc::rtp::packet::Packet {
+                header: webrtc::rtp::header::Header {
+                    version: 2,
+                    marker: true,
+                    sequence_number: 65535,
+                    ssrc: 73,
+                    payload_type: 96,
+                    ..Default::default()
+                },
+                payload: Bytes::from((0..size - 12).map(|n| n as u8).collect::<Vec<_>>()),
+            };
+            publisher.write_local_rtp("screen", &packet).await.unwrap();
+            let event = tokio::time::timeout(timeout, media_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&event.remote_id, source);
+            assert_eq!(event.mime_type, "video/H264");
+            assert_eq!(event.track_id, "screen");
+            assert_eq!(event.packet, packet);
+            viewer.request_keyframe(source, "screen").await.unwrap();
+            let request = tokio::time::timeout(timeout, requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                request,
+                crate::MediaFeedbackEvent::KeyframeRequest {
+                    room_id: "room".into(),
+                    remote_id: viewer_id.clone(),
+                    track_id: "screen".into(),
+                    publication: Some(event.publication),
+                }
+            );
+        }
+
+        let packet = webrtc::rtp::packet::Packet {
+            header: webrtc::rtp::header::Header {
+                version: 2,
+                ..Default::default()
+            },
+            payload: Bytes::from_static(b"republished"),
+        };
+        // Deliberately leave one old packet queued until after its End arrives.
+        let mut previous_publication = 1;
+        for operation in ["unpublish", "exclude", "remove"] {
+            a.write_local_rtp("screen", &packet).await.unwrap();
+            wait_for("old RTP queued", || !media_rx.is_empty()).await;
+            let (old_track, old_generation) = a.rtp_publication("screen").unwrap();
+            // Model suspension precisely between the WebRTC write and iq1 commit.
+            match operation {
+                "unpublish" => a.unpublish_local_track(video.clone()).await.unwrap(),
+                "exclude" => a
+                    .set_local_track_audience("screen", Some(vec![]))
+                    .await
+                    .unwrap(),
+                _ => a.remove_local_track("screen").await.unwrap(),
+            }
+            let end = tokio::time::timeout(timeout, ends.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                end,
+                crate::MediaTrackEnded {
+                    room_id: "room".into(),
+                    remote_id: na.clone(),
+                    track_id: "screen".into(),
+                    publication: previous_publication,
+                }
+            );
+            let old_packet = tokio::time::timeout(timeout, media_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(old_packet.publication, end.publication);
+            assert!(b.request_keyframe(&na, "screen").await.is_err());
+            if operation == "exclude" {
+                a.write_local_rtp("screen", &packet).await.unwrap();
+                a.set_local_track_audience("screen", None).await.unwrap();
+            } else {
+                a.publish_local_track(video.clone()).await.unwrap();
+            }
+            a.commit_ice_quic_rtp("screen", &old_track, &old_generation, &packet)
+                .unwrap();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), media_rx.recv())
+                    .await
+                    .is_err()
+            );
+            a.write_local_rtp("screen", &packet).await.unwrap();
+            let event = tokio::time::timeout(timeout, media_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.packet, packet);
+            assert_eq!(event.track_id, "screen");
+            assert!(event.publication > previous_publication);
+            previous_publication = event.publication;
+        }
+        let drops = &super::super::media_packet::SEND_DROPS;
+        let before = drops.load(Ordering::Relaxed);
+        let oversized = webrtc::rtp::packet::Packet {
+            payload: Bytes::from(vec![0; 65_536]),
+            ..packet.clone()
+        };
+        a.write_local_rtp("screen", &oversized).await.unwrap();
+        assert!(drops.load(Ordering::Relaxed) > before);
+        // Closing a link ends each still-live incoming publication on both peers.
+        a.disconnect(&nb).await.unwrap();
+        let mut closed = Vec::new();
+        for _ in 0..3 {
+            let end = tokio::time::timeout(timeout, ends.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            closed.push((end.remote_id.0, end.track_id));
+        }
+        closed.sort();
+        assert_eq!(
+            closed,
+            [
+                ("a".into(), "screen".into()),
+                ("a".into(), "voice".into()),
+                ("b".into(), "screen".into())
+            ]
+        );
         // An unpublished track is an error, as before.
         assert!(a
             .write_local_rtp("missing", &webrtc::rtp::packet::Packet::default())

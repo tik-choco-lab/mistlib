@@ -136,11 +136,17 @@ impl BulkPacer {
         let allowance_ms = f64::from(self.target_ms) + if self.native { rtt_ms } else { 0.0 };
         let estimated = self.clamp((rate * allowance_ms / 1000.0) as u32);
         // Native may never empty because its buffer includes flight. Probe
-        // when the allowance is full and current delivery can sustain it;
-        // retained peaks alone must not cause growth during a stall.
-        let native_limited = self.native
-            && buffered as f64 >= f64::from(self.budget) * 0.9
-            && instant * allowance_ms / 1000.0 >= f64::from(self.budget) * 0.9;
+        // when the budget is full and current delivery can sustain it;
+        // retained peaks alone must not cause growth during a stall. "Full"
+        // is 90 % of the budget, or less when the next frame would not fit
+        // anyway: a small budget holds only whole frames (3 x 16.5 KB is 76 %
+        // of 64 KiB) and could otherwise never probe. Never stricter than 90 %.
+        let full = |bytes: f64| {
+            let budget = f64::from(self.budget);
+            bytes >= (budget * 0.9).min(budget - f64::from(self.max_frame))
+        };
+        let native_limited =
+            self.native && full(buffered as f64) && full(instant * allowance_ms / 1000.0);
         self.budget = if released > 0 && (buffered == 0 || native_limited) {
             self.clamp(estimated.max(self.budget.saturating_add(self.budget / 2)))
         } else {
@@ -341,5 +347,62 @@ mod tests {
             assert_eq!(p.budget(), NATIVE_MIN_BUDGET);
         }
         assert!(p.rate_bytes_per_second().unwrap() < 250000.0);
+    }
+    #[test]
+    fn native_probes_frame_limited_allowance() {
+        const FRAME: usize = 16_542;
+        let mut link = BulkLink::new(50, true);
+        link.policy.note_rtt(100.0);
+        let buffered = (3 * FRAME) as u64;
+        for _ in 0..3 {
+            link.submitted(1, FRAME, true);
+        }
+        link.observe(1, 0, buffered, true);
+        assert_eq!(link.policy.budget(), NATIVE_MIN_BUDGET);
+        assert!(!link.can_submit(1, FRAME));
+
+        // Three frames released and replaced per 150 ms give an app-limited
+        // allowance of 49,626 B. Neither it nor the buffer reaches 90% of
+        // 64 KiB, although another frame cannot fit.
+        let mut peak = link.policy.budget();
+        for i in 1..=3 {
+            for _ in 0..3 {
+                link.submitted(1, FRAME, true);
+            }
+            link.observe(1, i * 150, buffered, true);
+            peak = peak.max(link.policy.budget());
+        }
+        assert_eq!(peak, NATIVE_MIN_BUDGET * 3 / 2);
+    }
+    #[test]
+    fn native_frame_limited_probe_requires_current_delivery() {
+        const FRAME: u64 = 16_542;
+        let mut p = BulkPacer::new(50, true, INITIAL_MAX_FRAME);
+        p.note_rtt(100.0);
+        p.observe(1, 0, 0, 0, true);
+        // Establish a recent rate high enough to probe, but without a full
+        // buffer. The next sample fills the buffer without releasing bytes.
+        p.observe(1, 150, 5 * FRAME, 2 * FRAME, true);
+        assert_eq!(p.budget(), NATIVE_MIN_BUDGET);
+        p.observe(1, 300, 6 * FRAME, 3 * FRAME, true);
+        assert_eq!(p.budget(), NATIVE_MIN_BUDGET);
+        // One frame per allowance interval is still insufficient delivery.
+        p.observe(1, 450, 7 * FRAME, 3 * FRAME, true);
+        assert_eq!(p.rate_bytes_per_second(), Some(330_840.0));
+        assert_eq!(p.budget(), NATIVE_MIN_BUDGET);
+        // Sustained stalls expire the retained peak as before.
+        p.observe(1, 2450, 7 * FRAME, 3 * FRAME, true);
+        assert_eq!(p.rate_bytes_per_second(), Some(0.0));
+        assert_eq!(p.budget(), NATIVE_MIN_BUDGET);
+    }
+    #[test]
+    fn native_frame_limited_probe_clamps_to_maximum() {
+        let mut p = BulkPacer::new(50, true, INITIAL_MAX_FRAME);
+        p.note_rtt(100.0);
+        p.budget = MAX_BULK_BUDGET * 3 / 4;
+        let buffered = u64::from(p.budget() - INITIAL_MAX_FRAME / 2);
+        p.observe(1, 0, 0, buffered, true);
+        p.observe(1, 150, buffered, buffered, true);
+        assert_eq!(p.budget(), MAX_BULK_BUDGET);
     }
 }

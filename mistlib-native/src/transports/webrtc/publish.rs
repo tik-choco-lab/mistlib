@@ -31,11 +31,167 @@ use mistlib_core::types::NodeId;
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 use webrtc::track::track_local::TrackLocal;
 
-use super::{Peer, WebRtcTransport};
+use super::{Peer, PublishedSender, RegisteredTrack, WebRtcTransport};
+use crate::transports::media_packet;
+use rtcp::payload_feedbacks::{
+    full_intra_request::FullIntraRequest, picture_loss_indication::PictureLossIndication,
+};
+use webrtc::rtp_transceiver::{rtp_codec::RTPCodecType, rtp_sender::RTCRtpSender};
+
+fn targets_sender(packet: &dyn rtcp::packet::Packet, ssrcs: &[u32]) -> bool {
+    if let Some(pli) = packet.as_any().downcast_ref::<PictureLossIndication>() {
+        ssrcs.contains(&pli.media_ssrc)
+    } else if let Some(fir) = packet.as_any().downcast_ref::<FullIntraRequest>() {
+        fir.fir.iter().any(|entry| ssrcs.contains(&entry.ssrc))
+    } else {
+        false
+    }
+}
+
+fn terminal_rtcp_error(error: &webrtc::Error) -> bool {
+    use webrtc::{interceptor::Error as I, srtp::Error as S, Error as W};
+    match error {
+        W::ErrConnectionClosed | W::ErrClosedPipe | W::ErrRTPSenderStopped => true,
+        W::Util(error) | W::Interceptor(I::Util(error)) => terminal_util_error(error),
+        W::Srtp(error) | W::Interceptor(I::Srtp(error)) => match error {
+            S::ErrStreamAlreadyClosed | S::SessionEof | S::SessionSrtpAlreadyClosed => true,
+            S::Util(error) => terminal_util_error(error),
+            _ => false,
+        },
+        W::Interceptor(I::ErrIoEOF) => true,
+        _ => false,
+    }
+}
+
+fn terminal_util_error(error: &util::Error) -> bool {
+    use std::io::ErrorKind;
+    use util::Error as U;
+    match error {
+        U::ErrBufferClosed
+        | U::ErrAlreadyClosed
+        | U::ErrUseClosedNetworkConn
+        | U::ErrClosedListener
+        | U::ErrClosedListenerAcceptCh => true,
+        U::Io(error) => matches!(
+            error.0.kind(),
+            ErrorKind::UnexpectedEof
+                | ErrorKind::BrokenPipe
+                | ErrorKind::NotConnected
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::ConnectionReset
+        ),
+        // SrtpWriterFuture wraps its WebRTC error in interceptor::Util(Std).
+        U::Std(_) => error
+            .downcast_ref::<webrtc::Error>()
+            .is_some_and(terminal_rtcp_error),
+        _ => false,
+    }
+}
+
+async fn read_feedback<F, Fut>(mut read: F, ssrcs: &[u32], mut notify: impl FnMut())
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<
+        Output = webrtc::error::Result<(
+            Vec<Box<dyn rtcp::packet::Packet + Send + Sync>>,
+            webrtc::interceptor::Attributes,
+        )>,
+    >,
+{
+    use std::time::{Duration, Instant};
+    let mut last_warn: Option<Instant> = None;
+    loop {
+        match read().await {
+            Ok((packets, _)) => {
+                if packets.iter().any(|p| targets_sender(p.as_ref(), ssrcs)) {
+                    notify();
+                }
+            }
+            Err(error) if terminal_rtcp_error(&error) => return,
+            Err(error) => {
+                if last_warn.is_none_or(|last| last.elapsed() >= Duration::from_secs(5)) {
+                    last_warn = Some(Instant::now());
+                    tracing::warn!(%error, ?ssrcs, "Recoverable WebRTC RTCP read error");
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
+fn feedback_reader(
+    sender: Arc<RTCRtpSender>,
+    room: String,
+    remote: NodeId,
+    track: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        // Leave RTCP available to existing raw-PC consumers until the app opts in.
+        let mut handler = media_packet::FEEDBACK.subscribe();
+        if handler.wait_for(|h| h.is_some()).await.is_err() {
+            return;
+        }
+        loop {
+            let ssrcs: Vec<_> = sender
+                .get_parameters()
+                .await
+                .encodings
+                .iter()
+                .map(|e| e.ssrc)
+                .collect();
+            read_feedback(
+                || sender.read_rtcp(),
+                &ssrcs,
+                || {
+                    media_packet::keyframe_requested(&room, &remote, &track, None);
+                },
+            )
+            .await;
+            // Terminal read: stop reading until the app (re)registers its handler.
+            // The task is aborted when the published sender is removed.
+            if handler.changed().await.is_err() || handler.wait_for(|h| h.is_some()).await.is_err()
+            {
+                return;
+            }
+        }
+    })
+}
 
 type ChangedPeers = Vec<(NodeId, Arc<Peer>)>;
 
 impl WebRtcTransport {
+    pub(crate) async fn request_keyframe(
+        &self,
+        node: &NodeId,
+        track_id: &str,
+    ) -> crate::Result<()> {
+        let peer = self
+            .peers
+            .read()
+            .await
+            .get(node)
+            .cloned()
+            .ok_or_else(|| crate::MistError::NodeNotFound(node.clone()))?;
+        for receiver in peer.pc.get_receivers().await {
+            for track in receiver.tracks().await {
+                if track.id() == track_id && track.kind() == RTPCodecType::Video {
+                    return crate::media::stream::try_send_pli(&peer.pc, track.ssrc())
+                        .await
+                        .map_err(Into::into);
+                }
+            }
+        }
+        Err(crate::MistError::Internal(format!(
+            "Unknown remote video track: {track_id}"
+        )))
+    }
+
+    fn end_ice_quic_tracks(&self, track: &str, remove: impl Fn(&NodeId) -> bool) {
+        if let Some(quic) = self.ice_quic_media.get().and_then(std::sync::Weak::upgrade) {
+            quic.end_tracks(track, remove);
+        }
+    }
+
     /// `true` if at least one track is currently published to `remote_id`
     /// (published and the peer is in its audience). Used by
     /// `signaling::handle_offer` to decide whether a brand-new peer needs a
@@ -50,13 +206,13 @@ impl WebRtcTransport {
     }
 
     fn audience_allows(
-        registered: &HashMap<String, TrackAudience>,
+        registered: &HashMap<String, RegisteredTrack>,
         track_id: &str,
         remote_id: &NodeId,
     ) -> bool {
         registered
             .get(track_id)
-            .is_none_or(|audience| audience.allows(remote_id))
+            .is_none_or(|entry| entry.audience.allows(remote_id))
     }
 
     /// Brings `peer`'s senders in line with the published tracks it is in the
@@ -118,7 +274,7 @@ impl WebRtcTransport {
             .collect();
         for id in removed {
             if let Some(sender) = peer_senders.get(&id) {
-                peer.pc.remove_track(sender).await?;
+                peer.pc.remove_track(&sender.sender).await?;
             }
             peer_senders.remove(&id);
             changed = true;
@@ -126,6 +282,7 @@ impl WebRtcTransport {
         for (track_id, track) in tracks {
             let track = track as Arc<dyn TrackLocal + Send + Sync>;
             if let Some(sender) = peer_senders.get(&track_id) {
+                let sender = &sender.sender;
                 let same = sender
                     .track()
                     .await
@@ -135,8 +292,17 @@ impl WebRtcTransport {
                 }
                 continue;
             }
+            let video = track.kind() == RTPCodecType::Video;
             let sender = peer.add_local_track(track).await?;
-            peer_senders.insert(track_id, sender);
+            let feedback = video.then(|| {
+                feedback_reader(
+                    sender.clone(),
+                    self.get_room_id(),
+                    remote_id.clone(),
+                    track_id.clone(),
+                )
+            });
+            peer_senders.insert(track_id, PublishedSender { sender, feedback });
             changed = true;
         }
 
@@ -175,6 +341,13 @@ impl WebRtcTransport {
         }
     }
 
+    // Call under the published write guard, in published -> registered lock order.
+    fn invalidate_publication(&self, track_id: &str) {
+        if let Some(entry) = self.registered_tracks.write().unwrap().get_mut(track_id) {
+            entry.generation = Arc::new(());
+        }
+    }
+
     fn register_track(&self, track: &TrackLocalStaticRTP) {
         self.registered_tracks
             .write()
@@ -195,6 +368,10 @@ impl WebRtcTransport {
             let id = track.id().to_string();
             self.register_track(&track);
             if let Some(entry) = self.published_tracks.write().unwrap().get_mut(&id) {
+                if !Arc::ptr_eq(entry, &track) {
+                    self.invalidate_publication(&id);
+                    self.end_ice_quic_tracks(&id, |_| true);
+                }
                 *entry = track;
             }
             self.sync_all_peers().await
@@ -216,10 +393,15 @@ impl WebRtcTransport {
             let _changes = self.media_changes.lock().await;
             {
                 let mut tracks = self.registered_tracks.write().unwrap();
-                let audience = tracks.get_mut(track_id).ok_or_else(|| {
+                let entry = tracks.get_mut(track_id).ok_or_else(|| {
                     crate::error::MistError::Internal(format!("Unknown local track: {}", track_id))
                 })?;
-                *audience = TrackAudience::new(nodes);
+                let audience = TrackAudience::new(nodes);
+                if entry.audience != audience {
+                    entry.generation = Arc::new(());
+                    entry.audience = audience;
+                    self.end_ice_quic_tracks(track_id, |peer| !entry.audience.allows(peer));
+                }
             }
             self.sync_all_peers().await
         };
@@ -231,14 +413,18 @@ impl WebRtcTransport {
     pub async fn remove_local_track(&self, track_id: &str) -> crate::error::Result<()> {
         let changed = {
             let _changes = self.media_changes.lock().await;
-            let removed = self.registered_tracks.write().unwrap().remove(track_id);
-            if removed.is_none() {
-                return Err(crate::error::MistError::Internal(format!(
-                    "Unknown local track: {}",
-                    track_id
-                )));
+            {
+                let mut published = self.published_tracks.write().unwrap();
+                let removed = self.registered_tracks.write().unwrap().remove(track_id);
+                if removed.is_none() {
+                    return Err(crate::error::MistError::Internal(format!(
+                        "Unknown local track: {}",
+                        track_id
+                    )));
+                }
+                published.remove(track_id);
+                self.end_ice_quic_tracks(track_id, |_| true);
             }
-            self.published_tracks.write().unwrap().remove(track_id);
             self.sync_all_peers().await
         };
         self.reconcile_changed_peers(changed).await;
@@ -267,10 +453,17 @@ impl WebRtcTransport {
             let _changes = self.media_changes.lock().await;
             self.register_track(&track);
             let track_id = track.id().to_string();
-            self.published_tracks
-                .write()
-                .unwrap()
-                .insert(track_id, track);
+            {
+                let mut published = self.published_tracks.write().unwrap();
+                if published
+                    .get(&track_id)
+                    .is_some_and(|old| !Arc::ptr_eq(old, &track))
+                {
+                    self.invalidate_publication(&track_id);
+                    self.end_ice_quic_tracks(&track_id, |_| true);
+                }
+                published.insert(track_id, track);
+            }
             self.sync_all_peers().await
         };
         self.reconcile_changed_peers(changed).await;
@@ -287,10 +480,51 @@ impl WebRtcTransport {
     ) -> crate::error::Result<()> {
         let changed = {
             let _changes = self.media_changes.lock().await;
-            self.published_tracks.write().unwrap().remove(track.id());
+            {
+                let mut published = self.published_tracks.write().unwrap();
+                published.remove(track.id());
+                self.invalidate_publication(track.id());
+                self.end_ice_quic_tracks(track.id(), |_| true);
+            }
             self.sync_all_peers().await
         };
         self.reconcile_changed_peers(changed).await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn recoverable_rtcp_read_keeps_reader_alive_until_terminal_error() {
+        use webrtc::interceptor::Error as I;
+        let mut errors_and_packets = [
+            Err(webrtc::Error::Interceptor(I::Util(
+                util::Error::ErrBufferShort,
+            ))),
+            Ok((
+                vec![Box::new(PictureLossIndication {
+                    sender_ssrc: 1,
+                    media_ssrc: 42,
+                })
+                    as Box<dyn rtcp::packet::Packet + Send + Sync>],
+                Default::default(),
+            )),
+            Err(webrtc::Error::Interceptor(I::Util(util::Error::from_std(
+                webrtc::Error::Srtp(webrtc::srtp::Error::SessionEof),
+            )))),
+        ]
+        .into_iter();
+        let mut notifications = 0;
+        read_feedback(
+            || std::future::ready(errors_and_packets.next().expect("reader must stop at EOF")),
+            &[42],
+            || notifications += 1,
+        )
+        .await;
+        assert_eq!(notifications, 1);
+        assert!(errors_and_packets.next().is_none());
     }
 }
