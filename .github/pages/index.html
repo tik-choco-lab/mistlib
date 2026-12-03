@@ -156,6 +156,16 @@ join_room("lobby");
 update_position(0.0, 1.5, 0.0);
 send_message("", new TextEncoder().encode("hello"), Delivery.Reliable);</code></pre>
     <p class="note">
+      Run the sample in two browser tabs. Use <code>alice</code> as the peer ID in the first tab
+      and change the first argument to <code>init_with_config</code> to <code>bob</code> in the second.
+      In both tabs, join <code>lobby</code>, use signaling mode <code>nostr</code>, and set the same
+      <code>relays</code> list, <code>inviteSalt</code> (<code>my-app</code>), and
+      <code>inviteCode</code> (<code>a-shared-secret</code>). Replace
+      <code>wss://relay.example.com</code> with the URL of a working Nostr relay in both tabs.
+      When the peers connect, the browser consoles show <code>peer joined: bob</code> in Alice’s tab
+      and <code>peer joined: alice</code> in Bob’s tab.
+    </p>
+    <p class="note">
       Call <code>update_position</code> as your avatar moves — it is what drives the topology
       and area-of-interest calculation.
     </p>
