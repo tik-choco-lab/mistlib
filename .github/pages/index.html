@@ -378,6 +378,23 @@ send_message("", new TextEncoder().encode("hello"), Delivery.Reliable);</code></
       Call <code>update_position</code> as your avatar moves — it is what drives the topology
       and area-of-interest calculation.
     </p>
+    <p>If the second peer never appears, see the <a href="#connection-recovery">connection recovery guide</a>.</p>
+  </section>
+
+  <section id="connection-recovery">
+    <h2>Connection recovery</h2>
+    <p>When the peers connect, the quickstart logs <code>peer joined: &lt;peer ID&gt;</code> in the console.
+      If you never see that message, compare these settings on both peers:</p>
+    <ul>
+      <li>Use a distinct peer ID for each instance, and join the same room (<code>lobby</code> in the quickstart).</li>
+      <li>Use the same <code>inviteSalt</code> and <code>inviteCode</code>, and replace the example relay URL with a
+        Nostr relay both peers can reach.</li>
+      <li>Pin both peers to the same MistLib release so they use the same wire protocol version.</li>
+    </ul>
+    <p>If the settings match, retry on a network where both peers can reach the relay and make a direct connection,
+      such as a shared local network. The default <code>iceServers</code> configuration includes three public STUN
+      servers and no bundled TURN relay. If a direct path is unavailable, for example because of symmetric NAT,
+      configure your own reachable TURN relay in <code>iceServers</code>.</p>
   </section>
 
   <section>
