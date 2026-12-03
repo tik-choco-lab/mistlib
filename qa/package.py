@@ -121,7 +121,9 @@ def build(args):
             metadata = json.loads((pkg / "package.json").read_text())
             if metadata["version"] != release_version:
                 raise ValueError("WASM package is stale; rebuild it before packaging")
+            wasm_package = tomllib.loads((ROOT / "mistlib-wasm" / "Cargo.toml").read_text())["package"]
             metadata.update({"name": "@tik-choco/mistlib", "version": release_version,
+                             "description": wasm_package["description"], "keywords": wasm_package["keywords"],
                              "repository": {"type": "git", "url": "git+https://github.com/tik-choco-lab/mistlib.git"},
                              "homepage": "https://github.com/tik-choco-lab/mistlib"})
             # wasm-pack's generated whitelist may omit imported JS modules.

@@ -8,8 +8,9 @@ import json
 import os
 import tarfile
 import tempfile
+import tomllib
 
-from package import build, next_version, npm_dist_tag, semver_key
+from package import ROOT, build, next_version, npm_dist_tag, semver_key
 
 
 class WasmPackageTest(unittest.TestCase):
@@ -32,6 +33,10 @@ class WasmPackageTest(unittest.TestCase):
                 build(Namespace(kind="wasm", pkg=pkg, out=out))
             with tarfile.open(next(out.glob("*.tgz"))) as archive:
                 self.assertIn("package/snippets/fixture/src/hash_worker.js", archive.getnames())
+                metadata = json.load(archive.extractfile("package/package.json"))
+                wasm_package = tomllib.loads((ROOT / "mistlib-wasm" / "Cargo.toml").read_text())["package"]
+                self.assertEqual(metadata["description"], wasm_package["description"])
+                self.assertEqual(metadata["keywords"], wasm_package["keywords"])
 
 
 class VersionTest(unittest.TestCase):
