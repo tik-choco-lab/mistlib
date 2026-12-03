@@ -163,6 +163,8 @@ pub(crate) mod tests {
     pub(crate) static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
     static CALLBACK_STATE: LazyLock<(Mutex<CallbackState>, Condvar)> =
         LazyLock::new(|| (Mutex::new(CallbackState::default()), Condvar::new()));
+    const FFI_TEST_PEER_PREFIX: &str = "ffi-dispatch-order-test-peer-";
+    const RUST_TEST_PEER: &str = "rust-dispatch-test-peer";
 
     type RustCallbackSeen = Vec<(u32, String, Vec<u8>)>;
     static RUST_CALLBACK_STATE: LazyLock<(Mutex<RustCallbackSeen>, Condvar)> =
@@ -265,6 +267,10 @@ pub(crate) mod tests {
         let from =
             String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(from_ptr, from_len) })
                 .to_string();
+        // Other tests can enqueue events on the shared dispatcher in parallel.
+        if !from.starts_with(FFI_TEST_PEER_PREFIX) {
+            return;
+        }
         let data = unsafe { std::slice::from_raw_parts(data_ptr, data_len) }.to_vec();
 
         let should_block = {
@@ -294,6 +300,9 @@ pub(crate) mod tests {
         }
         *ENGINE.global_callback.lock().unwrap() = None;
         *ENGINE.rust_event_callback.lock().unwrap() = Some(Arc::new(|message_type, from, data| {
+            if from != RUST_TEST_PEER {
+                return;
+            }
             let (lock, cvar) = &*RUST_CALLBACK_STATE;
             let mut seen = lock.lock().unwrap();
             seen.push((message_type, from, data));
@@ -303,7 +312,7 @@ pub(crate) mod tests {
         dispatch_event(
             EVENT_RAW,
             "test-room",
-            &NodeId("peer-rust".to_string()),
+            &NodeId(RUST_TEST_PEER.to_string()),
             b"hello",
         );
 
@@ -319,7 +328,7 @@ pub(crate) mod tests {
         }
 
         assert_eq!(seen[0].0, EVENT_RAW);
-        assert_eq!(seen[0].1, "peer-rust");
+        assert_eq!(seen[0].1, RUST_TEST_PEER);
         assert_eq!(seen[0].2, b"hello");
 
         *ENGINE.rust_event_callback.lock().unwrap() = None;
@@ -337,30 +346,34 @@ pub(crate) mod tests {
         }
         *ENGINE.global_callback.lock().unwrap() = Some(blocking_test_callback);
 
+        dispatch_event(
+            EVENT_PEER_DISCONNECTED,
+            "other-room",
+            &NodeId("other-peer".to_string()),
+            b"left",
+        );
         for index in 0..5u32 {
-            let from = NodeId(format!("peer-{index}"));
+            let from = NodeId(format!("{FFI_TEST_PEER_PREFIX}{index}"));
             let payload = format!("payload-{index}");
             dispatch_event(EVENT_RAW + index, "test-room", &from, payload.as_bytes());
         }
 
         let (lock, cvar) = &*CALLBACK_STATE;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut state = lock.lock().unwrap();
-        while state.seen.len() < 5 {
-            let now = Instant::now();
-            assert!(now < deadline, "timed out waiting for queued FFI events");
-            let wait = deadline.saturating_duration_since(now);
-            let (next_state, _) = cvar.wait_timeout(state, wait).unwrap();
-            state = next_state;
-        }
+        let (mut state, _) = cvar
+            .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(2), |state| {
+                state.seen.len() < 5
+            })
+            .unwrap();
+        let seen = std::mem::take(&mut state.seen);
+        drop(state);
+        *ENGINE.global_callback.lock().unwrap() = None;
 
+        assert_eq!(seen.len(), 5, "timed out waiting for queued FFI events");
         for index in 0..5u32 {
-            let event = &state.seen[index as usize];
+            let event = &seen[index as usize];
             assert_eq!(event.0, EVENT_RAW + index);
-            assert_eq!(event.1, format!("peer-{index}"));
+            assert_eq!(event.1, format!("{FFI_TEST_PEER_PREFIX}{index}"));
             assert_eq!(event.2, format!("payload-{index}").as_bytes());
         }
-
-        *ENGINE.global_callback.lock().unwrap() = None;
     }
 }
