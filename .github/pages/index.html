@@ -148,13 +148,31 @@ init_with_config("alice", JSON.stringify({
   aoiRange: 20.0,
 }));
 
+const room = "lobby";
+const decoder = new TextDecoder();
+
 register_event_callback((eventType, fromId, payload, roomId) =&gt; {
-  if (eventType === MistEvent.PeerConnected) console.log("peer joined:", fromId);
+  if (roomId !== room) return;
+
+  switch (eventType) {
+    case MistEvent.RoomJoined:
+      console.log(`Joined ${roomId}. Waiting for a peer…`);
+      update_position(0.0, 1.5, 0.0);
+      break;
+    case MistEvent.PeerConnected:
+      console.log(`Peer connected: ${fromId}. Sending hello…`);
+      send_message(fromId, new TextEncoder().encode("hello"), Delivery.Reliable);
+      break;
+    case MistEvent.Raw:
+      console.log(`Received from ${fromId}: ${decoder.decode(payload)}`);
+      break;
+    case MistEvent.RoomJoinFailed:
+      console.error(`Could not join ${roomId}: ${decoder.decode(payload)}`);
+      break;
+  }
 });
 
-join_room("lobby");
-update_position(0.0, 1.5, 0.0);
-send_message("", new TextEncoder().encode("hello"), Delivery.Reliable);</code></pre>
+join_room(room);</code></pre>
     <p class="note">
       Run the sample in two browser tabs. Use <code>alice</code> as the peer ID in the first tab
       and change the first argument to <code>init_with_config</code> to <code>bob</code> in the second.
@@ -162,8 +180,10 @@ send_message("", new TextEncoder().encode("hello"), Delivery.Reliable);</code></
       <code>relays</code> list, <code>inviteSalt</code> (<code>my-app</code>), and
       <code>inviteCode</code> (<code>a-shared-secret</code>). Replace
       <code>wss://relay.example.com</code> with the URL of a working Nostr relay in both tabs.
-      When the peers connect, the browser consoles show <code>peer joined: bob</code> in Alice’s tab
-      and <code>peer joined: alice</code> in Bob’s tab.
+      Watch the browser consoles. Each tab shows when it joins the room and waits for a peer.
+      Once the peers connect, Alice’s tab should show <code>Received from bob: hello</code>
+      and Bob’s tab should show <code>Received from alice: hello</code>.
+      If the room join fails, the console shows the reason.
     </p>
     <p class="note">
       Call <code>update_position</code> as your avatar moves — it is what drives the topology
