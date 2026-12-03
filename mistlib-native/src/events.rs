@@ -157,7 +157,8 @@ pub(crate) mod tests {
     #[derive(Default)]
     struct CallbackState {
         seen: Vec<(u32, String, Vec<u8>)>,
-        block_next: bool,
+        first_started: bool,
+        release_first: bool,
     }
 
     pub(crate) static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -271,20 +272,15 @@ pub(crate) mod tests {
         }
         let data = unsafe { std::slice::from_raw_parts(data_ptr, data_len) }.to_vec();
 
-        let should_block = {
-            let (lock, _) = &*CALLBACK_STATE;
-            let mut state = lock.lock().unwrap();
-            let should_block = state.block_next;
-            state.block_next = false;
-            should_block
-        };
-
-        if should_block {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-
         let (lock, cvar) = &*CALLBACK_STATE;
         let mut state = lock.lock().unwrap();
+        if !state.first_started {
+            state.first_started = true;
+            cvar.notify_all();
+            state = cvar
+                .wait_while(state, |state| !state.release_first)
+                .unwrap();
+        }
         state.seen.push((message_type, from, data));
         cvar.notify_all();
     }
@@ -336,31 +332,40 @@ pub(crate) mod tests {
     fn dispatch_event_queues_while_callback_is_blocked_and_preserves_order() {
         let guard = TEST_LOCK.lock().unwrap();
         *ENGINE.rust_event_callback.lock().unwrap() = None;
-        {
-            let (lock, _) = &*CALLBACK_STATE;
-            let mut state = lock.lock().unwrap();
-            state.seen.clear();
-            state.block_next = true;
-        }
+        let (lock, cvar) = &*CALLBACK_STATE;
+        *lock.lock().unwrap() = CallbackState::default();
         *ENGINE.global_callback.lock().unwrap() = Some(blocking_test_callback);
 
-        for index in 0..5u32 {
+        let send_event = |index| {
             let from = NodeId(format!("{QUEUED_EVENT_PEER_PREFIX}{index}"));
             let payload = format!("payload-{index}");
             dispatch_event(EVENT_RAW + index, "test-room", &from, payload.as_bytes());
-        }
-
-        let (lock, cvar) = &*CALLBACK_STATE;
+        };
+        send_event(0);
         let (mut state, _) = cvar
             .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(2), |state| {
-                state.seen.len() < 5
+                !state.first_started
             })
+            .unwrap();
+        let first_started = state.first_started;
+        for index in 1..5 {
+            send_event(index);
+        }
+        state.release_first = true;
+        cvar.notify_all();
+
+        let (mut state, _) = cvar
+            .wait_timeout_while(state, Duration::from_secs(2), |state| state.seen.len() < 5)
             .unwrap();
         let seen = std::mem::take(&mut state.seen);
         drop(state);
         *ENGINE.global_callback.lock().unwrap() = None;
         drop(guard);
 
+        assert!(
+            first_started,
+            "timed out waiting for the first FFI callback"
+        );
         assert_eq!(seen.len(), 5, "expected five queued FFI events");
         for index in 0..5u32 {
             let event = &seen[index as usize];
