@@ -1,6 +1,8 @@
 use super::NostrSignaler;
 use crate::error::{MistError, Result};
-use mistlib_core::signaling::nostr::{normalize_relays, parse_relay_list_json, split_local_relays};
+use mistlib_core::signaling::nostr::{
+    normalize_relays, parse_relay_list_json, select_fetched_relays, split_local_relays,
+};
 use tokio::net::TcpStream;
 use tokio::time::{timeout, Duration};
 use tokio_native_tls::{native_tls, TlsConnector};
@@ -18,14 +20,20 @@ impl NostrSignaler {
     pub(super) async fn resolve_relays(&self) -> Result<Vec<String>> {
         let mut relays = self.relays.clone();
         if let Some(url) = &self.relay_list_url {
-            match fetch_relay_list(url).await {
-                Ok(json) => match parse_relay_list_json(&json) {
+            let fetched = fetch_relay_list(url)
+                .await
+                .and_then(|json| parse_relay_list_json(&json).map_err(Into::into));
+            if relays.is_empty() {
+                let fallback = self
+                    .fallback_relays
+                    .as_deref()
+                    .filter(|_| self.prefer_local_relays);
+                relays = select_fetched_relays(fetched, fallback)?;
+            } else {
+                match fetched {
                     Ok(list) => relays.extend(list),
-                    Err(err) if relays.is_empty() => return Err(err.into()),
-                    Err(err) => tracing::warn!("NostrSignaler: relay list parse failed: {}", err),
-                },
-                Err(err) if relays.is_empty() => return Err(err),
-                Err(err) => tracing::warn!("NostrSignaler: relay list fetch failed: {}", err),
+                    Err(err) => tracing::warn!("NostrSignaler: relay list unavailable: {}", err),
+                }
             }
         }
         normalize_relays(relays).map_err(Into::into)

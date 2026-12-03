@@ -13,6 +13,17 @@ pub fn parse_relay_list_json(json: &str) -> Result<Vec<String>> {
     normalize_relays(relays)
 }
 
+/// Selects relays from a parsed fetch result, which rejects empty lists.
+pub fn select_fetched_relays<E>(
+    fetched: std::result::Result<Vec<String>, E>,
+    fallback: Option<&[String]>,
+) -> std::result::Result<Vec<String>, E> {
+    fetched.or_else(|err| match fallback {
+        Some(relays) if !relays.is_empty() => Ok(relays.to_vec()),
+        _ => Err(err),
+    })
+}
+
 pub fn normalize_relays(relays: Vec<String>) -> Result<Vec<String>> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -103,9 +114,45 @@ fn host_from_authority(authority: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_local_relay, normalize_relays, parse_relay_list_json, split_local_relays,
-        DEFAULT_RELAY_LIST_URL,
+        is_local_relay, normalize_relays, parse_relay_list_json, select_fetched_relays,
+        split_local_relays, DEFAULT_RELAY_LIST_URL,
     };
+
+    #[test]
+    fn fetch_error_uses_fallback_relays() {
+        let fallback = vec!["wss://fallback.example".to_string()];
+        assert_eq!(
+            select_fetched_relays(Err("fetch failed"), Some(&fallback)).unwrap(),
+            fallback
+        );
+    }
+
+    #[test]
+    fn empty_fetched_list_uses_fallback_relays() {
+        let fallback = vec!["wss://fallback.example".to_string()];
+        assert_eq!(
+            select_fetched_relays(parse_relay_list_json("[]"), Some(&fallback)).unwrap(),
+            fallback
+        );
+    }
+
+    #[test]
+    fn fetch_error_surfaces_without_fallback_relays() {
+        assert_eq!(
+            select_fetched_relays(Err("fetch failed"), None),
+            Err("fetch failed")
+        );
+    }
+
+    #[test]
+    fn nonempty_fetched_list_takes_precedence() {
+        let fallback = vec!["wss://fallback.example".to_string()];
+        let fetched = parse_relay_list_json(r#"["wss://fetched.example"]"#);
+        assert_eq!(
+            select_fetched_relays(fetched, Some(&fallback)).unwrap(),
+            vec!["wss://fetched.example"]
+        );
+    }
 
     #[test]
     fn parses_array_relay_list() {

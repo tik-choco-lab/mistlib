@@ -10,6 +10,7 @@ fn config() -> (NostrSignalingConfig, NostrCodecConfig, InvitePskCrypto) {
     let raw = NostrSignalingConfig {
         relays: vec!["ws://127.0.0.1:7777".to_string()],
         relay_list_url: None,
+        fallback_relays: None,
         discovery_kind: 25049,
         message_kind: 25050,
         ttl_seconds: 60,

@@ -93,6 +93,8 @@ pub struct NostrSignalingConfig {
     pub relays: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_list_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_relays: Option<Vec<String>>,
     #[serde(default = "default_discovery_kind")]
     pub discovery_kind: u32,
     #[serde(default = "default_message_kind")]
@@ -119,6 +121,7 @@ impl Default for NostrSignalingConfig {
         Self {
             relays: vec![],
             relay_list_url: None,
+            fallback_relays: None,
             discovery_kind: 25049,
             message_kind: 25050,
             ttl_seconds: 600,
@@ -141,6 +144,11 @@ impl NostrSignalingConfig {
     pub fn validate(&self) -> bool {
         self.has_relay_source()
             && self.relays.iter().all(|relay| !relay.trim().is_empty())
+            && self
+                .fallback_relays
+                .iter()
+                .flatten()
+                .all(|relay| !relay.trim().is_empty())
             && self.explicit_relay_list_url_is_valid()
             && self.discovery_kind != self.message_kind
             && self.ttl_seconds > 0
@@ -176,7 +184,10 @@ impl NostrSignalingConfig {
     }
 
     fn uses_explicit_public_relay_sources(&self) -> bool {
-        self.relays.iter().any(|relay| !is_local_relay(relay))
+        self.relays
+            .iter()
+            .chain(self.fallback_relays.iter().flatten())
+            .any(|relay| !is_local_relay(relay))
             || self
                 .relay_list_url
                 .as_deref()

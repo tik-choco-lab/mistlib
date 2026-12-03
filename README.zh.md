@@ -140,6 +140,7 @@ WASM 的 `leave_room_id(id)` 是已弃用的别名；无参数的 `leave_room()`
 | --- | --- | --- |
 | `signaling.mode` | `"nostr_auto"` | `"nostr_auto"` 优先使用本地中继；`"nostr"` 连接所有中继；`"websocket"` 使用 WebSocket 信令 |
 | `signaling.nostr.relays` | *(空)* | 用于节点发现的中继。留空时会在启动阶段联网获取中继列表，若想自行掌控请显式指定 |
+| `signaling.nostr.fallbackRelays` | *（未设置）* | 在 `nostr_auto` 模式下，当 `relays` 为空且无法获取中继列表或获取到的列表为空时使用的中继。使用公共备用中继时需自定义邀请配置。 |
 | `signaling.nostr.inviteSalt` / `inviteCode` | 占位值 | 将发现范围限定到你的应用的共享密钥 |
 | `aoiRange` | `10.0` | 视为「附近」的半径（世界单位） |
 | `maxConnectionCount` | `30` | 同时连接数的上限 |
