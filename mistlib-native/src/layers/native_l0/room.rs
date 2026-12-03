@@ -213,12 +213,21 @@ mod tests {
         use std::time::Duration;
         let _callbacks = TEST_LOCK.lock().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        *ENGINE.rust_event_callback.lock().unwrap() = Some(Arc::new(move |code, from, data| {
-            tx.send((code, from, data)).unwrap();
-        }));
         ENGINE.runtime.block_on(async {
             let _registry = REGISTRY_TEST_LOCK.lock().await;
             let room = "event-parity-room";
+            {
+                let mut callback = ENGINE.rust_event_callback.lock().unwrap();
+                // Simulate a lifecycle event left on the dispatcher by an earlier test.
+                room_event(EVENT_ROOM_LEFT, "previous-room", b"");
+                *callback = Some(Arc::new(move |code, from, data| {
+                    let _ = tx.send((code, from, data));
+                }));
+            }
+            // Drain earlier events before asserting this room's lifecycle.
+            room_event(crate::events::EVENT_OVERLAY, room, b"test-start");
+            while rx.recv_timeout(Duration::from_secs(2)).unwrap().2 != b"test-start" {}
+
             let prepare = || async {
                 JOINS.lock().unwrap().reserve(room);
                 let ctx = fake_session(room);
@@ -283,7 +292,7 @@ mod tests {
                     break;
                 }
             }
+            *ENGINE.rust_event_callback.lock().unwrap() = None;
         });
-        *ENGINE.rust_event_callback.lock().unwrap() = None;
     }
 }
