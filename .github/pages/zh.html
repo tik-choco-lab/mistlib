@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="description" content="mistlib 是面向大型共享 3D 空间的点对点网络库。它基于 WebRTC，支持限制连接数、按兴趣区域筛选节点和无服务器信令。">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0d0e12" media="(prefers-color-scheme: dark)">
+<title>mistlib</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cg fill='none' stroke='%235646d9' stroke-width='2'%3E%3Cpath d='M16 7 6 24h20z' opacity='.35'/%3E%3C/g%3E%3Cg fill='%235646d9'%3E%3Ccircle cx='16' cy='7' r='3.4'/%3E%3Ccircle cx='6' cy='24' r='3.4'/%3E%3Ccircle cx='26' cy='24' r='3.4'/%3E%3C/g%3E%3C/svg%3E">
+
+<!-- Apply the saved theme before first paint to avoid a flash of the wrong theme.
+     Mirrors the other tik-choco apps: the choice is stored as a raw "light"/"dark"
+     string under mistlib:theme, and light is the default. -->
+<script>
+  (function () {
+    try {
+      if (localStorage.getItem('mistlib:theme') === 'dark') {
+        document.documentElement.setAttribute('data-theme', 'dark');
+      }
+    } catch (e) {}
+  })();
+</script>
+
+<link rel="stylesheet" href="./site.css">
+</head>
+<body>
+
+<header class="app-header">
+  <a class="app-header-brand" href="./zh.html">
+    <svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true">
+      <path d="M16 7 6 24h20z" fill="none" stroke="currentColor" stroke-width="2" opacity=".35"/>
+      <g fill="currentColor"><circle cx="16" cy="7" r="3.4"/><circle cx="6" cy="24" r="3.4"/><circle cx="26" cy="24" r="3.4"/></g>
+    </svg>
+    mistlib
+  </a>
+  <nav class="app-header-links">
+    <a href="https://github.com/tik-choco-lab/mistlib">GitHub</a>
+    <a href="https://www.npmjs.com/package/@tik-choco/mistlib">npm</a>
+    <a href="https://github.com/tik-choco-lab/mistlib/releases">发布版本</a>
+    <button class="btn btn-icon" id="theme-toggle" type="button" aria-label="切换主题" title="切换主题">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+        <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>
+      </svg>
+    </button>
+  </nav>
+</header>
+
+<main>
+
+<nav class="language-links" aria-label="语言">
+  <a href="./" lang="en" hreflang="en">English</a>
+  <a href="./ja.html" lang="ja" hreflang="ja">日本語</a>
+  <a href="./zh.html" lang="zh-Hans" hreflang="zh-Hans" aria-current="page">简体中文</a>
+</nav>
+
+  <section class="hero">
+    <span class="pill">__VERSION__</span>
+    <h1>面向共享 3D 空间的点对点网络</h1>
+    <p class="lede">
+      节点通过 WebRTC 直接通信。mistlib 限制每个节点的连接数，并根据 3D 空间中的距离选择连接对象：兴趣区域内最近的一批节点，以及每个方向各一个节点。即使参与者增多，连接总数也不会呈平方增长。
+    </p>
+    <div class="copy">
+      <code id="install-cmd">npm install @tik-choco/mistlib</code>
+      <button class="btn" id="copy-btn" type="button" data-copied-label="已复制">复制</button>
+    </div>
+    <div class="cta">
+      <a class="btn btn-primary" href="https://github.com/tik-choco-lab/mistlib/blob/main/README.zh.md">文档</a>
+      <a class="btn" href="https://github.com/tik-choco-lab/mistlib-examples">示例</a>
+    </div>
+  </section>
+
+  <section>
+    <h2>主要功能</h2>
+    <div class="grid">
+      <div class="card">
+        <h3>连接数上限</h3>
+        <p>无论有多少参与者，每个节点的连接数都限制在约 30 个，上限可配置。</p>
+      </div>
+      <div class="card">
+        <h3>兴趣区域</h3>
+        <p>只接收房间内附近节点的信息。</p>
+      </div>
+      <div class="card">
+        <h3>无服务器信令</h3>
+        <p>节点通过 Nostr 中继发现彼此，无需运维信令服务器。</p>
+      </div>
+      <div class="card">
+        <h3>多个房间</h3>
+        <p>单个进程可运行多个房间，每个房间都有独立的覆盖网络。</p>
+      </div>
+      <div class="card">
+        <h3>共享存储</h3>
+        <p>以内容寻址的二进制数据在节点之间复制，并持久化到 OPFS。</p>
+      </div>
+      <div class="card">
+        <h3>媒体轨道</h3>
+        <p>通过相同的 WebRTC 连接发布音频和视频。</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>使用 mistlib 构建的应用</h2>
+    <p class="lede" style="margin-left:0;text-align:left">
+      TC 系列是一组使用 mistlib 在节点之间共享状态的浏览器应用。
+    </p>
+    <div class="apps">
+      <a class="app-chip" href="https://tik-choco.github.io/tc-vrsns2/">TC Space</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-town/">TC Town</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-chat/">TC Chat</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-vrm-viewer/">TC Avatar</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-storage/">TC Storage</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-note/">TC Note</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-books/">TC Books</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-news/">TC News</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-travel/">TC Travel</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-presenter/">TC Presenter</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-lingo/">TC Lingo</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-pdf-viewer/">PDF Viewer</a>
+    </div>
+    <p class="note">
+      在 <a href="https://tik-choco.github.io/tc-home/">TC Home</a> 浏览全部应用。
+    </p>
+  </section>
+
+  <section>
+    <h2>快速入门</h2>
+<pre><code>import init, {
+  init_with_config, join_room, update_position, send_message,
+  register_event_callback, MistEvent, Delivery,
+} from "@tik-choco/mistlib";
+
+await init();
+
+init_with_config("alice", JSON.stringify({
+  signaling: {
+    mode: "nostr",
+    nostr: {
+      relays: ["wss://relay.example.com"],
+      inviteSalt: "my-app",          // peers sharing a salt and code find each other
+      inviteCode: "a-shared-secret", // pick your own, the built-ins are placeholders
+    },
+  },
+  aoiRange: 20.0,
+}));
+
+register_event_callback((eventType, fromId, payload, roomId) =&gt; {
+  if (eventType === MistEvent.PeerConnected) console.log("peer joined:", fromId);
+});
+
+join_room("lobby");
+update_position(0.0, 1.5, 0.0);
+send_message("", new TextEncoder().encode("hello"), Delivery.Reliable);</code></pre>
+    <p class="note">
+      每次化身移动时，请调用 <code>update_position</code>。网络拓扑和兴趣区域会根据位置更新。
+    </p>
+  </section>
+
+  <section>
+    <h2>获取方式</h2>
+    <div class="scroller">
+      <table>
+        <thead><tr><th>用途</th><th>获取方式</th></tr></thead>
+        <tbody>
+          <tr><td>使用打包工具的 Web 应用</td><td><code>npm install @tik-choco/mistlib</code></td></tr>
+          <tr><td>无需构建</td><td><code>https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@__NPM_VERSION__/mistlib_wasm.js</code></td></tr>
+          <tr><td>最新构建（本站）</td><td><code>./pkg/mistlib_wasm.js</code></td></tr>
+          <tr><td>Unity, C/C++, Python</td><td><a href="https://github.com/tik-choco-lab/mistlib/releases/latest">从发布页面获取原生库</a></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">
+      <strong>请固定版本。</strong> 本站的 URL 会随每次发布指向最新构建。覆盖网络的通信协议可能随版本变化，同一部署中的所有节点必须使用相同的协议。
+    </p>
+  </section>
+
+</main>
+
+<footer>
+  <p>也提供适用于 Unity、C/C++ 和 Python 的原生库。</p>
+  <p>
+    <a href="https://github.com/tik-choco-lab/mistlib/blob/main/LICENSE">Mozilla Public License 2.0</a>
+    · <a href="https://github.com/tik-choco-lab">tik-choco</a>
+  </p>
+</footer>
+
+<script src="./site.js"></script>
+
+</body>
+</html>

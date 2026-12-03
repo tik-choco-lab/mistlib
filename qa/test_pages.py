@@ -27,7 +27,10 @@ class PagesTest(unittest.TestCase):
                 receipt = root / "quality.json"
                 receipt.write_text(json.dumps({"version": version}))
                 (root / ".github/pages").mkdir(parents=True)
-                (root / ".github/pages/index.html").write_text("__VERSION__ __NPM_VERSION__")
+                for name in ("index.html", "ja.html", "zh.html"):
+                    (root / ".github/pages" / name).write_text("__VERSION__ __NPM_VERSION__")
+                for name in ("site.css", "site.js"):
+                    (root / ".github/pages" / name).write_text(name)
                 out = root / "site"
                 argv = ["pages.py", "--dist", str(dist), "--receipt", str(receipt), "--commit", commit, "--out", str(out)]
                 latest = {"tag_name": "v1.2.4" if state == "older version" else f"v{version}",
@@ -41,7 +44,10 @@ class PagesTest(unittest.TestCase):
                 if state == "published":
                     self.assertIn("deploy=true", output.getvalue())
                     self.assertEqual((out / "pkg/mistlib_wasm_bg.wasm").read_bytes(), b"verified WASM bytes")
-                    self.assertEqual((out / "index.html").read_text(), "v1.2.3 1.2.3")
+                    for name in ("index.html", "ja.html", "zh.html"):
+                        self.assertEqual((out / name).read_text(), "v1.2.3 1.2.3")
+                    for name in ("site.css", "site.js"):
+                        self.assertEqual((out / name).read_text(), name)
                 else:
                     self.assertIn("deploy=false", output.getvalue())
                     self.assertFalse(out.exists())
