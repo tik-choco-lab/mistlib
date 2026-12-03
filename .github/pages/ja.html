@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="description" content="大規模な共有 3D 空間向けのピアツーピア通信ライブラリ。">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0d0e12" media="(prefers-color-scheme: dark)">
+<title>mistlib</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cg fill='none' stroke='%235646d9' stroke-width='2'%3E%3Cpath d='M16 7 6 24h20z' opacity='.35'/%3E%3C/g%3E%3Cg fill='%235646d9'%3E%3Ccircle cx='16' cy='7' r='3.4'/%3E%3Ccircle cx='6' cy='24' r='3.4'/%3E%3Ccircle cx='26' cy='24' r='3.4'/%3E%3C/g%3E%3C/svg%3E">
+
+<!-- Apply the saved theme before first paint to avoid a flash of the wrong theme.
+     Mirrors the other tik-choco apps: the choice is stored as a raw "light"/"dark"
+     string under mistlib:theme, and light is the default. -->
+<script>
+  (function () {
+    try {
+      if (localStorage.getItem('mistlib:theme') === 'dark') {
+        document.documentElement.setAttribute('data-theme', 'dark');
+      }
+    } catch (e) {}
+  })();
+</script>
+
+<link rel="stylesheet" href="./site.css">
+</head>
+<body>
+
+<header class="app-header">
+  <a class="app-header-brand" href="./ja.html">
+    <svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true">
+      <path d="M16 7 6 24h20z" fill="none" stroke="currentColor" stroke-width="2" opacity=".35"/>
+      <g fill="currentColor"><circle cx="16" cy="7" r="3.4"/><circle cx="6" cy="24" r="3.4"/><circle cx="26" cy="24" r="3.4"/></g>
+    </svg>
+    mistlib
+  </a>
+  <nav class="app-header-links">
+    <a href="https://github.com/tik-choco-lab/mistlib">GitHub</a>
+    <a href="https://www.npmjs.com/package/@tik-choco/mistlib">npm</a>
+    <a href="https://github.com/tik-choco-lab/mistlib/releases">リリース</a>
+    <button class="btn btn-icon" id="theme-toggle" type="button" aria-label="テーマを切り替える" title="テーマを切り替える">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+        <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>
+      </svg>
+    </button>
+  </nav>
+</header>
+
+<main>
+  <nav class="language-links" aria-label="言語">
+    <a href="./" lang="en" hreflang="en">English</a>
+    <a href="./ja.html" lang="ja" hreflang="ja" aria-current="page">日本語</a>
+    <a href="./zh.html" lang="zh-Hans" hreflang="zh-Hans">简体中文</a>
+  </nav>
+
+  <section class="hero">
+    <span class="pill">__VERSION__</span>
+    <h1>共有 3D 空間のためのピアツーピア通信</h1>
+    <p class="lede">
+      ピアは WebRTC で直接通信します。mistlib は各ノードの接続数を制限し、3D 空間の関心領域にいる最寄りのピアと、各方向から 1 つずつ選んだピアに接続します。参加者が増えても、接続数が参加者数の二乗に比例して増えることはありません。
+    </p>
+    <div class="copy">
+      <code id="install-cmd">npm install @tik-choco/mistlib</code>
+      <button class="btn" id="copy-btn" type="button" data-copied-label="コピーしました">コピー</button>
+    </div>
+    <div class="cta">
+      <a class="btn btn-primary" href="https://github.com/tik-choco-lab/mistlib/blob/main/README.ja.md">ドキュメント</a>
+      <a class="btn" href="https://github.com/tik-choco-lab/mistlib-examples">サンプル</a>
+    </div>
+  </section>
+
+  <section>
+    <h2>主な機能</h2>
+    <div class="grid">
+      <div class="card">
+        <h3>接続数の上限</h3>
+        <p>参加者の数にかかわらず、各ノードの接続数は約 30 に制限されます。上限は変更できます。</p>
+      </div>
+      <div class="card">
+        <h3>関心領域</h3>
+        <p>近くのノードの情報だけを受け取ります。</p>
+      </div>
+      <div class="card">
+        <h3>サーバーレスシグナリング</h3>
+        <p>ピアは Nostr リレーを通じて互いを見つけるため、シグナリングサーバーの運用は不要です。</p>
+      </div>
+      <div class="card">
+        <h3>複数のルーム</h3>
+        <p>1 つのプロセスで複数のルームを扱えます。ルームごとに独立したオーバーレイネットワークがあります。</p>
+      </div>
+      <div class="card">
+        <h3>共有ストレージ</h3>
+        <p>コンテンツアドレス方式の BLOB をピア間で複製し、OPFS に永続化します。</p>
+      </div>
+      <div class="card">
+        <h3>メディアトラック</h3>
+        <p>同じ WebRTC 接続で音声と映像を配信できます。</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>mistlib を使ったアプリ</h2>
+    <p class="lede" style="margin-left:0;text-align:left">
+      mistlib を使ってピア間で状態を共有するブラウザーアプリです。
+    </p>
+    <div class="apps">
+      <a class="app-chip" href="https://tik-choco.github.io/tc-vrsns2/">TC Space</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-town/">TC Town</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-chat/">TC Chat</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-vrm-viewer/">TC Avatar</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-storage/">TC Storage</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-note/">TC Note</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-books/">TC Books</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-news/">TC News</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-travel/">TC Travel</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-presenter/">TC Presenter</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-lingo/">TC Lingo</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-pdf-viewer/">PDF Viewer</a>
+    </div>
+    <p class="note">
+      すべてのアプリは <a href="https://tik-choco.github.io/tc-home/">TC Home</a> でご覧いただけます。
+    </p>
+  </section>
+
+  <section>
+    <h2>クイックスタート</h2>
+<pre><code>import init, {
+  init_with_config, join_room, update_position, send_message,
+  register_event_callback, MistEvent, Delivery,
+} from "@tik-choco/mistlib";
+
+await init();
+
+init_with_config("alice", JSON.stringify({
+  signaling: {
+    mode: "nostr",
+    nostr: {
+      relays: ["wss://relay.example.com"],
+      inviteSalt: "my-app",          // peers sharing a salt and code find each other
+      inviteCode: "a-shared-secret", // pick your own, the built-ins are placeholders
+    },
+  },
+  aoiRange: 20.0,
+}));
+
+register_event_callback((eventType, fromId, payload, roomId) =&gt; {
+  if (eventType === MistEvent.PeerConnected) console.log("peer joined:", fromId);
+});
+
+join_room("lobby");
+update_position(0.0, 1.5, 0.0);
+send_message("", new TextEncoder().encode("hello"), Delivery.Reliable);</code></pre>
+    <p class="note">
+      アバターが移動するたびに <code>update_position</code> を呼び出します。この位置情報を使って接続先と関心領域を計算します。
+    </p>
+  </section>
+
+  <section>
+    <h2>導入方法</h2>
+    <div class="scroller">
+      <table>
+        <thead><tr><th>対象</th><th>方法</th></tr></thead>
+        <tbody>
+          <tr><td>バンドラーを使う Web アプリ</td><td><code>npm install @tik-choco/mistlib</code></td></tr>
+          <tr><td>ビルド不要</td><td><code>https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@__NPM_VERSION__/mistlib_wasm.js</code></td></tr>
+          <tr><td>このサイトの最新ビルド</td><td><code>./pkg/mistlib_wasm.js</code></td></tr>
+          <tr><td>Unity, C/C++, Python</td><td><a href="https://github.com/tik-choco-lab/mistlib/releases/latest">リリースページのネイティブライブラリ</a></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">
+      <strong>バージョンを固定してください。</strong> このサイトの URL は常に最新リリースを参照します。通信プロトコルはリリース間で変わることがあるため、同じ環境内のピアはすべて同じプロトコルを使用してください。
+    </p>
+  </section>
+
+</main>
+
+<footer>
+  <p>Unity、C/C++、Python 向けのネイティブライブラリも利用できます。</p>
+  <p>
+    <a href="https://github.com/tik-choco-lab/mistlib/blob/main/LICENSE">Mozilla Public License 2.0</a>
+    · <a href="https://github.com/tik-choco-lab">tik-choco</a>
+  </p>
+</footer>
+
+<script src="./site.js"></script>
+
+</body>
+</html>
