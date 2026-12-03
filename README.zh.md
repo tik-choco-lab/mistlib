@@ -2,7 +2,7 @@
 
 # mistlib
 
-**面向大型共享 3D 空间的点对点网络库**
+**面向浏览器与原生应用的 P2P 通信基础库**
 
 [![npm](https://img.shields.io/npm/v/@tik-choco/mistlib?logo=npm&logoColor=white&label=npm&color=cb3837)](https://www.npmjs.com/package/@tik-choco/mistlib)
 [![release](https://img.shields.io/github/v/release/tik-choco-lab/mistlib?label=release&color=2f6feb)](https://github.com/tik-choco-lab/mistlib/releases/latest)
@@ -13,36 +13,96 @@
 
 </div>
 
----
+## 快速试用
 
-各节点通过 WebRTC 数据通道直接通信。让所有人互相连接无法扩展，因此 mistlib 会限制每个节点的
-连接数上限，并按三维空间中的距离来决定**保留哪些**连接：兴趣区域内最近的若干节点，再加上每个
-方向上最近的一个，使任何方向都不会失去连接。发往未直连节点的消息，则在由此形成的覆盖网络上
-中继转发。
+- [可运行的示例](https://github.com/tik-choco-lab/mistlib-examples#readme)
+- [五分钟教程](#五分钟教程)
 
-使用 Rust 编写。既可作为原生库供游戏引擎和桌面应用使用，也提供面向浏览器的 WebAssembly 构建。
+MistLib 是一个 Rust 库，用于构建支持消息传递、共享存储和媒体的 P2P 应用。它为浏览器提供 WebAssembly，为游戏引擎和桌面应用提供原生库。节点通过 Nostr 中继发现彼此，无需运维专用的信令服务器。
 
 ## 特性
 
 |  |  |
 | --- | --- |
-| **有界的连接数** | 无论世界多么拥挤，单个节点始终维持约 30 条连接（可配置） |
-| **兴趣区域 (AOI)** | 你只会收到附近节点的信息，而不是所有人的 |
-| **无服务器信令** | 节点通过 [Nostr](https://nostr.com) 中继互相发现，无需自建信令服务器 |
-| **多房间** | 单个进程可同时加入多个房间，每个房间拥有独立的覆盖网络 |
-| **共享存储** | 内容寻址的数据块在节点间复制，并持久化到 OPFS |
-| **媒体** | 音视频轨道通过同一批 WebRTC 连接发布 |
+| **传输** | 浏览器使用 WebRTC，原生节点之间还可以协商使用 ICE+QUIC |
+| **消息传递** | 支持点对点发送和广播，可选择可靠或不可靠投递 |
+| **多房间** | 单个进程可加入多个独立房间 |
+| **共享存储** | 在节点之间复制内容寻址的数据块，并在浏览器中通过源私有文件系统（OPFS）持久化 |
+| **媒体** | 通过 WebRTC 发送音频和视频轨道 |
+| **可扩展的 3D 覆盖网络** | 兴趣区域（AOI）优先选择附近节点。通过连接数上限（默认每个节点 30 个，可配置）与覆盖网络转发支持大规模共享空间 |
+
+## 五分钟教程
+
+1. 在每台设备上把下面的代码保存到独立目录中的 `index.html`。在该目录中运行 `python3 -m http.server 8000 --bind 127.0.0.1`，然后用现代浏览器打开 `http://localhost:8000`。也可以先用同一台设备上的两个标签页试用。
+2. 一台输入 `alice`，另一台输入 `bob`。为本次测试新选一个共享邀请码，并在两台设备上输入相同的值。双方都会加入 `lobby` 并使用默认的 Nostr 中继列表。
+3. 在两个页面上查看连接和收到的消息。例如 Alice 的页面会显示 `Received from bob: hello`。
+
+页面通过 CDN 加载测试版。两台设备都需要联网访问 CDN 和共同的 Nostr 中继。如果一直显示 `Joining lobby…`，请检查能否访问中继列表和中继。如果双方都已加入但仍在等待，请检查邀请码，并尝试使用同一个网络。遇到网络限制时请参阅 [NAT 穿透](#nat-穿透)。
+
+```html
+<!doctype html>
+<meta charset="utf-8">
+<title>MistLib quickstart</title>
+<pre id="log"></pre>
+<script type="module">
+const output = document.querySelector("#log");
+const log = (message) => { output.textContent += message + "\n"; };
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+try {
+  const nodeId = prompt("Peer ID (alice or bob)")?.trim();
+  const inviteCode = prompt("Shared invite code")?.trim();
+  if (!nodeId || !inviteCode) throw new Error("Enter a peer ID and invite code.");
+
+  const {
+    default: init, init_with_config, join_room_async, send_message_in_room,
+    register_event_callback, MistEvent, Delivery,
+  } = await import("https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.6/mistlib_wasm.js");
+  await init();
+  const ready = init_with_config(nodeId, JSON.stringify({
+    signaling: { mode: "nostr", nostr: { inviteSalt: "mistlib-quickstart", inviteCode } },
+  }));
+  if (!ready) throw new Error("Invalid MistLib configuration.");
+
+  const room = "lobby";
+  register_event_callback((event, fromId, payload, roomId) => {
+    if (roomId !== room) return;
+    if (event === MistEvent.PeerConnected) {
+      log(`Connected to ${fromId}. Sending hello…`);
+      try {
+        send_message_in_room(room, fromId, encoder.encode("hello"), Delivery.Reliable);
+      } catch (error) {
+        log(`Send failed: ${error}`);
+      }
+    } else if (event === MistEvent.Raw) {
+      log(`Received from ${fromId}: ${decoder.decode(payload)}`);
+    }
+  });
+
+  log(`Joining ${room}…`);
+  await join_room_async(room);
+  log(`Joined ${room}. Waiting for a peer…`);
+} catch (error) {
+  log(`MistLib error: ${error}`);
+}
+</script>
+```
 
 ## 安装
 
+稳定版的分发标签为 `latest`。五分钟教程和 mistlib-examples 固定使用 `beta` 渠道的 `0.8.0-beta.6`。双方节点必须使用相同版本。
+
 ```sh
-npm install @tik-choco/mistlib
+npm install --save-exact @tik-choco/mistlib@0.7.3
+# 测试版
+npm install --save-exact @tik-choco/mistlib@0.8.0-beta.6
 ```
 
-不想引入构建流程？固定版本号后直接从 CDN 引入：
+在浏览器模块中通过 CDN 导入稳定版。
 
 ```js
-import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.6.0/mistlib_wasm.js";
+import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.7.3/mistlib_wasm.js";
 ```
 
 面向游戏引擎和桌面应用，请从
@@ -50,10 +110,10 @@ import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/
 
 | 平台 | 文件 | 库 |
 | --- | --- | --- |
-| Linux | `mistlib-native-linux-x86_64-<version>.zip` | `libmistlib.so` |
-| Windows | `mistlib-native-windows-x86_64-<version>.zip` | `mistlib.dll` |
-| macOS | `mistlib-native-macos-aarch64-<version>.zip` | `libmistlib.dylib` |
-| Web | `mistlib-wasm-<version>.zip` | `pkg/` —— 同一份 wasm 构建，供随项目分发 |
+| Linux | `mistlib-native-linux-x86_64-v<version>.zip` | `libmistlib.so` |
+| Windows | `mistlib-native-windows-x86_64-v<version>.zip` | `mistlib.dll` |
+| macOS | `mistlib-native-macos-aarch64-v<version>.zip` | `libmistlib.dylib` |
+| Web | `mistlib-wasm-v<version>.zip` | `pkg/` —— 同一份 wasm 构建，供随项目分发 |
 
 > [!IMPORTANT]
 > 请务必固定版本。覆盖网络的 wire 协议可能在版本之间发生变化，同一次部署中的所有节点
@@ -62,46 +122,12 @@ import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/
 Unity、Python 和 JavaScript 的封装以及可运行的示例位于
 [**mistlib-examples**](https://github.com/tik-choco-lab/mistlib-examples)。
 
-## 用法
-
-```js
-import init, {
-  init_with_config, join_room, update_position, send_message,
-  register_event_callback, get_version, get_build_info, MistEvent, Delivery,
-} from "@tik-choco/mistlib";
-
-await init();
-console.log("MistLib", get_version(), JSON.parse(get_build_info()));
-
-init_with_config("alice", JSON.stringify({
-  signaling: {
-    mode: "nostr",
-    nostr: {
-      relays: ["wss://relay.example.com"],
-      inviteSalt: "my-app-2026",     // salt 与 code 相同的节点之间才能互相发现
-      inviteCode: "a-shared-secret", // 请设置自己的值，内置默认值仅为占位
-    },
-  },
-  aoiRange: 20.0,
-}));
-
-register_event_callback((eventType, fromId, payload, roomId) => {
-  if (eventType === MistEvent.PeerConnected) console.log("已连接:", fromId);
-});
-
-join_room("lobby");
-update_position(0.0, 1.5, 0.0);
-send_message("", new TextEncoder().encode("hello"), Delivery.Reliable); // "" 为广播
-```
-
-角色移动时请调用 `update_position` —— 它驱动着拓扑结构与兴趣区域的计算。
-
 ## API
 
 | 调用 | 作用 |
 | --- | --- |
 | `init_with_config(id, json)` | 创建节点。配置无效时返回 `false` |
-| `join_room(id)` / `leave_room(id)` (WASM), `leave_room_id(ptr,len)` (native 0.7) | 加入或离开指定房间 |
+| `join_room_async(id)` / `leave_room(id)` (Wasm), `join_room(ptr,len)` / `leave_room_id(ptr,len)` (native) | 加入或离开指定房间 |
 | `leave_all_rooms()` | 离开所有房间 |
 | `update_position(x, y, z)` | 上报自身位置 |
 | `send_message(target, bytes, delivery)` | 发送给某个节点，或以 `""` 广播至整个房间 |
@@ -110,7 +136,7 @@ send_message("", new TextEncoder().encode("hello"), Delivery.Reliable); // "" �
 | `register_event_callback(fn)` | 节点、兴趣区域与房间事件 |
 | `get_version()` / `get_build_info()` | 获取发布版本及实际加载的构建信息 |
 
-WASM 的 `leave_room_id(id)` 是已弃用的别名；无参数的 `leave_room()` 仍离开所有房间，并仅警告一次。native 0.7 保留已弃用的 `void leave_room(void)`（所有房间）和 `void leave_room_id(const uint8_t*, size_t)` 符号。native `leave_room(ptr,len)` 计划在 0.8 引入。
+WASM 的 `leave_room_id(id)` 是已弃用的别名；无参数的 `leave_room()` 仍离开所有房间，并仅警告一次。native 保留已弃用的 `void leave_room(void)`（所有房间）和 `void leave_room_id(const uint8_t*, size_t)` 符号。
 
 `get_build_info()` 返回包含 `version`、`commit`、`dirty`、`profile` 和 `target` 的 JSON 字符串。
 即使发布版本相同，也可以确认其对应的源代码提交以及是否包含本地修改。
@@ -119,9 +145,8 @@ WASM 的 `leave_room_id(id)` 是已弃用的别名；无参数的 `leave_room()`
 `get_neighbors()` 会合并所有房间的视图。使用多个房间的应用请改用带房间 ID 的
 `*_in_room` 变体。
 
-原生库通过 C ABI 提供相同的操作（字符串以 `(指针, 长度)` 的形式传递），但有两点不同：
-没有 `get_neighbors` / `get_all_nodes`（这些信息通过事件送达），且只有 `update_position`
-和 `send_message` 提供 `*_in_room` 变体。详见 `mistlib-native/src/ffi.rs`。
+原生库通过 C ABI 提供接口，字符串以 `(指针, 长度)` 的形式传递。邻居和节点列表通过事件送达。
+可指定房间的函数请参阅[原生 API](mistlib-native/src/ffi.rs)。
 
 原生版 `get_version` / `get_build_info` 写入调用方提供的缓冲区；缓冲区不足时不复制，
 而是返回所需字节数，因此可先以长度0调用来查询大小。
