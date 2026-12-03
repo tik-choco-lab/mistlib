@@ -55,7 +55,7 @@
   <a href="./zh.html" lang="zh-Hans" hreflang="zh-Hans" aria-current="page">简体中文</a>
 </nav>
 
-  <section class="hero">
+  <section id="overview" class="hero">
     <span class="pill">__VERSION__</span>
     <h1>面向共享 3D 空间的点对点网络</h1>
     <p class="lede">
@@ -72,7 +72,7 @@
     <p>要看两个节点在同一个 3D 空间中移动，请在 localhost 上运行网页演示，并在联网状态下用两个新的浏览器标签页分别打开它。</p>
   </section>
 
-  <section>
+  <section id="features">
     <h2>主要功能</h2>
     <div class="grid">
       <div class="card">
@@ -102,7 +102,7 @@
     </div>
   </section>
 
-  <section>
+  <section id="apps">
     <h2>使用 mistlib 构建的应用</h2>
     <p class="lede" style="margin-left:0;text-align:left">
       TC 系列是一组使用 mistlib 在节点之间共享状态的浏览器应用。
@@ -126,7 +126,7 @@
     </p>
   </section>
 
-  <section>
+  <section id="quickstart">
     <h2>快速入门</h2>
 <pre><code>import init, {
   init_with_config, join_room, update_position, send_message,
@@ -155,33 +155,39 @@ register_event_callback((eventType, fromId, payload, roomId) =&gt; {
 
   switch (eventType) {
     case MistEvent.RoomJoined:
-      console.log(`已加入 ${roomId}，正在等待对端连接…`);
+      console.log(`Joined ${roomId}. Waiting for a peer…`);
       update_position(0.0, 1.5, 0.0);
       break;
     case MistEvent.PeerConnected:
-      console.log(`${fromId} 已连接，正在发送 hello…`);
+      console.log(`Peer connected: ${fromId}. Sending hello…`);
       send_message(fromId, new TextEncoder().encode("hello"), Delivery.Reliable);
       break;
     case MistEvent.Raw:
-      console.log(`收到来自 ${fromId} 的消息：${decoder.decode(payload)}`);
+      console.log(`Received from ${fromId}: ${decoder.decode(payload)}`);
       break;
     case MistEvent.RoomJoinFailed:
-      console.error(`加入 ${roomId} 失败：${decoder.decode(payload)}`);
+      console.error(`Could not join ${roomId}: ${decoder.decode(payload)}`);
       break;
   }
 });
 
 join_room(room);</code></pre>
     <p class="note">
-      在两个浏览器标签页中运行示例，将其中一个标签页的节点 ID 改为 <code>bob</code>。两个标签页使用相同的房间和信令设置，并将中继地址替换为可用的地址。
-      加入房间后，控制台会显示正在等待对端连接。连接后，每个标签页都会显示从对端收到的 <code>hello</code>。如果加入失败，控制台会显示原因。
+      在两个浏览器标签页中运行示例。第一个标签页使用 <code>alice</code> 作为节点 ID，
+      第二个标签页将 <code>init_with_config</code> 的第一个参数改为 <code>bob</code>。
+      两个标签页都加入 <code>lobby</code>，使用 <code>nostr</code> 信令模式，并使用相同的
+      <code>relays</code> 列表、<code>inviteSalt</code>（<code>my-app</code>）和 <code>inviteCode</code>（<code>a-shared-secret</code>）。
+      在两个标签页中，将 <code>wss://relay.example.com</code> 替换为可用的 Nostr 中继地址。
+      各标签页的控制台会显示已加入房间，正在等待对端连接。连接后，Alice 的标签页应显示
+      <code>Received from bob: hello</code>，Bob 的标签页应显示 <code>Received from alice: hello</code>。
+      如果加入房间失败，控制台会显示原因。
     </p>
     <p class="note">
       每次化身移动时，请调用 <code>update_position</code>。网络拓扑和兴趣区域会根据位置更新。
     </p>
   </section>
 
-  <section>
+  <section id="downloads">
     <h2>获取方式</h2>
     <div class="scroller">
       <table>
