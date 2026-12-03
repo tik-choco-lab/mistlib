@@ -18,6 +18,7 @@ function readPage(file) {
   const sectionIds = [...html.matchAll(/<section\b[^>]*>/gi)]
     .map(([tag]) => attribute(tag, 'id'));
   const externalHrefs = [...html.matchAll(/<[a-z][\w-]*\b(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi)]
+    .filter(([tag]) => !(/^<link\b/i.test(tag) && attribute(tag, 'rel')?.toLowerCase() === 'canonical'))
     .map(([tag]) => attribute(tag, 'href'))
     .filter(href => /^(?:https?:)?\/\//i.test(href))
     .sort();
