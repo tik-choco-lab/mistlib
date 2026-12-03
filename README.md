@@ -32,7 +32,7 @@ the browser.
 | **Area of interest** | You hear about the nodes near you, not about everyone |
 | **Serverless signaling** | Peers meet over [Nostr](https://nostr.com) relays — no signaling server to run |
 | **Multiple rooms** | Several rooms per process, each with its own overlay |
-| **Shared storage** | Content-addressed blobs replicated between peers, persisted to OPFS |
+| **Shared storage** | Content-addressed blobs are replicated between peers. In the browser, they are persisted in the Origin Private File System (OPFS), browser-managed storage scoped to the site's origin. |
 | **Media** | Audio and video tracks over the same WebRTC connections |
 
 ## Install
