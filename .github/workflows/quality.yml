@@ -37,6 +37,7 @@ jobs:
           check-latest: true
           cache: npm
           cache-dependency-path: qa/package-lock.json
+      - run: node .github/pages/check-parity.mjs
       - run: cargo fmt --all -- --check
       - run: cargo clippy -p mistlib-core -p mistlib-native --all-targets --locked -- -D warnings
       - run: npm ci --ignore-scripts --no-audit --no-fund

@@ -55,7 +55,7 @@
   <a href="./zh.html" lang="zh-Hans" hreflang="zh-Hans">简体中文</a>
 </nav>
 
-  <section class="hero">
+  <section id="overview" class="hero">
     <span class="pill">__VERSION__</span>
     <h1>共有 3D 空間のための P2P ネットワーク</h1>
     <p class="lede">
@@ -72,7 +72,7 @@
     <p>2 つのピアが同じ 3D 空間で動く様子を見るには、Web デモを localhost で配信し、インターネットに接続した状態でブラウザーの新しいタブを 2 つ開いて試してください。</p>
   </section>
 
-  <section>
+  <section id="features">
     <h2>主な機能</h2>
     <div class="grid">
       <div class="card">
@@ -102,7 +102,7 @@
     </div>
   </section>
 
-  <section>
+  <section id="apps">
     <h2>mistlib を使ったアプリ</h2>
     <p class="lede" style="margin-left:0;text-align:left">
       TC シリーズは、mistlib を使ってピア間で状態を共有するブラウザーアプリです。
@@ -126,7 +126,7 @@
     </p>
   </section>
 
-  <section>
+  <section id="quickstart">
     <h2>クイックスタート</h2>
 <pre><code>import init, {
   init_with_config, join_room, update_position, send_message,
@@ -155,33 +155,39 @@ register_event_callback((eventType, fromId, payload, roomId) =&gt; {
 
   switch (eventType) {
     case MistEvent.RoomJoined:
-      console.log(`${roomId} に参加しました。ピアの接続を待っています…`);
+      console.log(`Joined ${roomId}. Waiting for a peer…`);
       update_position(0.0, 1.5, 0.0);
       break;
     case MistEvent.PeerConnected:
-      console.log(`${fromId} が接続しました。hello を送信します…`);
+      console.log(`Peer connected: ${fromId}. Sending hello…`);
       send_message(fromId, new TextEncoder().encode("hello"), Delivery.Reliable);
       break;
     case MistEvent.Raw:
-      console.log(`${fromId} から受信: ${decoder.decode(payload)}`);
+      console.log(`Received from ${fromId}: ${decoder.decode(payload)}`);
       break;
     case MistEvent.RoomJoinFailed:
-      console.error(`${roomId} への参加に失敗しました: ${decoder.decode(payload)}`);
+      console.error(`Could not join ${roomId}: ${decoder.decode(payload)}`);
       break;
   }
 });
 
 join_room(room);</code></pre>
     <p class="note">
-      2 つのタブで実行し、片方のピア ID を <code>bob</code> に変更してください。両方のタブで同じルームと同じシグナリング設定を使い、リレーの URL は実際に使えるものに置き換えてください。
-      各タブのコンソールには、ルームへの参加後にピアの接続を待っていることが表示されます。接続すると、相手から受信した <code>hello</code> が表示されます。参加に失敗した場合は、その理由が表示されます。
+      サンプルをブラウザーの 2 つのタブで実行します。最初のタブではピア ID に <code>alice</code> を使い、
+      もう一方では <code>init_with_config</code> の第 1 引数を <code>bob</code> に変更します。
+      両方のタブで <code>lobby</code> に参加し、シグナリングモードに <code>nostr</code> を使います。
+      <code>relays</code> のリスト、<code>inviteSalt</code>（<code>my-app</code>）、<code>inviteCode</code>（<code>a-shared-secret</code>）をそろえ、
+      <code>wss://relay.example.com</code> を実際に使える Nostr リレーの URL に置き換えてください。
+      各タブのコンソールには、ルームに参加してピアの接続を待っていることが表示されます。
+      接続後、Alice のタブには <code>Received from bob: hello</code>、Bob のタブには <code>Received from alice: hello</code> と表示されます。
+      ルームへの参加に失敗した場合は、コンソールに理由が表示されます。
     </p>
     <p class="note">
       アバターが移動するたびに <code>update_position</code> を呼び出してください。位置情報に基づいてネットワークの接続構成と関心領域が更新されます。
     </p>
   </section>
 
-  <section>
+  <section id="downloads">
     <h2>入手方法</h2>
     <div class="scroller">
       <table>
