@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+from shutil import copyfile
 from urllib.request import Request, urlopen
 import zipfile
 
@@ -40,9 +41,13 @@ def main():
             require(not path.is_absolute() and ".." not in path.parts, "invalid archive path")
             if member.filename.startswith("pkg/"):
                 archive.extract(member, out)
-    html = Path(".github/pages/index.html").read_text().replace("__VERSION__", f"v{version}").replace("__NPM_VERSION__", version)
-    require(not re.search(r"__[A-Z_]+__", html), "unresolved landing page placeholder")
-    (out / "index.html").write_text(html)
+    source = Path(".github/pages")
+    for page in sorted(source.glob("*.html")):
+        html = page.read_text(encoding="utf-8").replace("__VERSION__", f"v{version}").replace("__NPM_VERSION__", version)
+        require(not re.search(r"__[A-Z_]+__", html), f"unresolved landing page placeholder in {page.name}")
+        (out / page.name).write_text(html, encoding="utf-8")
+    for name in ("site.css", "site.js"):
+        copyfile(source / name, out / name)
     (out / ".nojekyll").touch()
     print("deploy=true")
 
