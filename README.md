@@ -2,7 +2,7 @@
 
 # mistlib
 
-**Peer-to-peer networking for large shared 3D spaces.**
+**Peer-to-peer communication for browsers and native apps.**
 
 [![npm](https://img.shields.io/npm/v/@tik-choco/mistlib?logo=npm&logoColor=white&label=npm&color=cb3837)](https://www.npmjs.com/package/@tik-choco/mistlib)
 [![release](https://img.shields.io/github/v/release/tik-choco-lab/mistlib?label=release&color=2f6feb)](https://github.com/tik-choco-lab/mistlib/releases/latest)
@@ -13,38 +13,96 @@ English · [日本語](README.ja.md) · [简体中文](README.zh.md)
 
 </div>
 
----
+## Quick start
 
-Peers talk directly over WebRTC data channels. Connecting everyone to everyone does not scale,
-so mistlib bounds each node's connection count and picks *which* peers to hold by 3D proximity:
-the nearest peers inside your area of interest, plus the nearest one in each direction so no
-direction is left uncovered. Messages for peers outside that set are relayed across the
-resulting overlay.
+- [Runnable examples](https://github.com/tik-choco-lab/mistlib-examples#readme)
+- [Five-minute tutorial](#five-minute-tutorial)
 
-Written in Rust. Ships as a native library for engines and desktop apps, and as WebAssembly for
-the browser.
+MistLib is a Rust library for building P2P applications with messaging, shared storage, and media. It ships as WebAssembly for browsers and as a native library for engines and desktop apps. Peers discover each other through Nostr relays without a dedicated signaling server.
 
 ## Features
 
 |  |  |
 | --- | --- |
-| **Bounded fan-out** | ~30 connections per node (configurable), however crowded the world gets |
-| **Area of interest** | You hear about the nodes near you, not about everyone |
-| **Serverless signaling** | Peers meet over [Nostr](https://nostr.com) relays — no signaling server to run |
-| **Multiple rooms** | Several rooms per process, each with its own overlay |
-| **Shared storage** | Content-addressed blobs replicated between peers, persisted to OPFS |
-| **Media** | Audio and video tracks over the same WebRTC connections |
+| **Transport** | WebRTC in browsers. Native peers can also negotiate ICE+QUIC |
+| **Messaging** | Send to individual peers or broadcast with reliable and unreliable delivery modes |
+| **Multiple rooms** | Join several independent rooms in one process |
+| **Shared storage** | Replicate content-addressed blobs between peers and persist browser data in the Origin Private File System (OPFS) |
+| **Media** | Send audio and video tracks over WebRTC |
+| **Scalable 3D overlay** | Area of interest (AOI) prioritizes nearby peers. A configurable cap of 30 connections per node by default and overlay relaying support large shared spaces |
+
+## Five-minute tutorial
+
+1. On each device, save the code below as `index.html` in its own directory. In that directory, run `python3 -m http.server 8000 --bind 127.0.0.1` and open `http://localhost:8000` in a modern browser. Start with two tabs on one device if that's easier.
+2. Enter `alice` on one device and `bob` on the other. Pick a fresh shared invite code and enter it on both. Both peers join `lobby` and use the default Nostr relay list.
+3. Check the page on both devices. Each should show a connection followed by a message, such as `Received from bob: hello` on Alice's device.
+
+The page uses the beta build from the CDN. Both devices need internet access to load it and reach a common Nostr relay. If a peer stays at `Joining lobby…`, check access to the relay list and relays. If both join and keep waiting, check the invite codes, try the same network, and see [NAT traversal](#nat-traversal) for restrictive networks.
+
+```html
+<!doctype html>
+<meta charset="utf-8">
+<title>MistLib quickstart</title>
+<pre id="log"></pre>
+<script type="module">
+const output = document.querySelector("#log");
+const log = (message) => { output.textContent += message + "\n"; };
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+try {
+  const nodeId = prompt("Peer ID (alice or bob)")?.trim();
+  const inviteCode = prompt("Shared invite code")?.trim();
+  if (!nodeId || !inviteCode) throw new Error("Enter a peer ID and invite code.");
+
+  const {
+    default: init, init_with_config, join_room_async, send_message_in_room,
+    register_event_callback, MistEvent, Delivery,
+  } = await import("https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.6/mistlib_wasm.js");
+  await init();
+  const ready = init_with_config(nodeId, JSON.stringify({
+    signaling: { mode: "nostr", nostr: { inviteSalt: "mistlib-quickstart", inviteCode } },
+  }));
+  if (!ready) throw new Error("Invalid MistLib configuration.");
+
+  const room = "lobby";
+  register_event_callback((event, fromId, payload, roomId) => {
+    if (roomId !== room) return;
+    if (event === MistEvent.PeerConnected) {
+      log(`Connected to ${fromId}. Sending hello…`);
+      try {
+        send_message_in_room(room, fromId, encoder.encode("hello"), Delivery.Reliable);
+      } catch (error) {
+        log(`Send failed: ${error}`);
+      }
+    } else if (event === MistEvent.Raw) {
+      log(`Received from ${fromId}: ${decoder.decode(payload)}`);
+    }
+  });
+
+  log(`Joining ${room}…`);
+  await join_room_async(room);
+  log(`Joined ${room}. Waiting for a peer…`);
+} catch (error) {
+  log(`MistLib error: ${error}`);
+}
+</script>
+```
 
 ## Install
 
+The stable release channel is `latest`. The five-minute tutorial and mistlib-examples pin `0.8.0-beta.6` from the `beta` channel. Use the same version on both peers.
+
 ```sh
-npm install @tik-choco/mistlib
+npm install --save-exact @tik-choco/mistlib@0.7.3
+# Beta
+npm install --save-exact @tik-choco/mistlib@0.8.0-beta.6
 ```
 
-No build step? Import a pinned version straight from a CDN:
+Stable CDN import for a browser module.
 
 ```js
-import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.6.0/mistlib_wasm.js";
+import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.7.3/mistlib_wasm.js";
 ```
 
 For engines and desktop apps, grab a native build from
@@ -52,10 +110,10 @@ For engines and desktop apps, grab a native build from
 
 | Platform | Asset | Library |
 | --- | --- | --- |
-| Linux | `mistlib-native-linux-x86_64-<version>.zip` | `libmistlib.so` |
-| Windows | `mistlib-native-windows-x86_64-<version>.zip` | `mistlib.dll` |
-| macOS | `mistlib-native-macos-aarch64-<version>.zip` | `libmistlib.dylib` |
-| Web | `mistlib-wasm-<version>.zip` | `pkg/` — the same wasm build, to vendor |
+| Linux | `mistlib-native-linux-x86_64-v<version>.zip` | `libmistlib.so` |
+| Windows | `mistlib-native-windows-x86_64-v<version>.zip` | `mistlib.dll` |
+| macOS | `mistlib-native-macos-aarch64-v<version>.zip` | `libmistlib.dylib` |
+| Web | `mistlib-wasm-v<version>.zip` | `pkg/` — the same wasm build, to vendor |
 
 > [!IMPORTANT]
 > Pin a version. The overlay wire protocol may change between releases, and every peer in a
@@ -64,46 +122,12 @@ For engines and desktop apps, grab a native build from
 Unity, Python and JavaScript wrappers with runnable samples live in
 [**mistlib-examples**](https://github.com/tik-choco-lab/mistlib-examples).
 
-## Usage
-
-```js
-import init, {
-  init_with_config, join_room, update_position, send_message,
-  register_event_callback, get_version, get_build_info, MistEvent, Delivery,
-} from "@tik-choco/mistlib";
-
-await init();
-console.log("MistLib", get_version(), JSON.parse(get_build_info()));
-
-init_with_config("alice", JSON.stringify({
-  signaling: {
-    mode: "nostr",
-    nostr: {
-      relays: ["wss://relay.example.com"],
-      inviteSalt: "my-app-2026",     // peers sharing a salt and code find each other
-      inviteCode: "a-shared-secret", // pick your own — the built-in values are placeholders
-    },
-  },
-  aoiRange: 20.0,
-}));
-
-register_event_callback((eventType, fromId, payload, roomId) => {
-  if (eventType === MistEvent.PeerConnected) console.log("peer joined:", fromId);
-});
-
-join_room("lobby");
-update_position(0.0, 1.5, 0.0);
-send_message("", new TextEncoder().encode("hello"), Delivery.Reliable); // "" = broadcast
-```
-
-Call `update_position` as your avatar moves — it is what drives topology and area of interest.
-
 ## API
 
 | Call | Does |
 | --- | --- |
 | `init_with_config(id, json)` | Create the node. Returns `false` if the config is invalid |
-| `join_room(id)` / `leave_room(id)` (WASM), `leave_room_id(ptr,len)` (native 0.7) | Enter or leave one room |
+| `join_room_async(id)` / `leave_room(id)` (Wasm), `join_room(ptr,len)` / `leave_room_id(ptr,len)` (native) | Enter or leave one room |
 | `leave_all_rooms()` | Leave every room |
 | `update_position(x, y, z)` | Report where you are |
 | `send_message(target, bytes, delivery)` | Send to one peer, or to the room with `""` |
@@ -112,7 +136,7 @@ Call `update_position` as your avatar moves — it is what drives topology and a
 | `register_event_callback(fn)` | Peer, area-of-interest and room events |
 | `get_version()` / `get_build_info()` | Get the release version and the exact loaded build |
 
-In WASM, `leave_room_id(id)` is a deprecated alias; `leave_room()` without an ID still leaves all rooms and warns once. Native 0.7 preserves the deprecated `void leave_room(void)` (all rooms) and `void leave_room_id(const uint8_t*, size_t)` symbols. Native `leave_room(ptr,len)` is planned for 0.8.
+In WASM, `leave_room_id(id)` is a deprecated alias; `leave_room()` without an ID still leaves all rooms and warns once. Native preserves the deprecated `void leave_room(void)` (all rooms) and `void leave_room_id(const uint8_t*, size_t)` symbols.
 
 `get_build_info()` returns a JSON string containing `version`, `commit`, `dirty`, `profile`, and
 `target`. It identifies the source commit and whether tracked local changes were present.
@@ -121,10 +145,8 @@ Without an explicit room, these act across every room you have joined: `send_mes
 broadcasts to all of them and `get_neighbors()` merges their views. Multi-room applications
 should use the `*_in_room` variants, which take a room id.
 
-The native library offers the same operations over a C ABI with `(pointer, length)` pairs, with
-two differences: there is no `get_neighbors` / `get_all_nodes` (that data arrives as events
-instead), and only `update_position` and `send_message` have `*_in_room` variants. See
-`mistlib-native/src/ffi.rs`.
+The native library uses a C ABI with `(pointer, length)` pairs. Neighbor and node lists
+arrive as events. See [the native API](mistlib-native/src/ffi.rs) for room-scoped calls.
 
 Native `get_version` / `get_build_info` write into caller-owned buffers. If a buffer is too small,
 they copy nothing and return the required byte length, so a zero-length call can query the size.
