@@ -31,6 +31,63 @@ MistLib 是一个 Rust 库，用于构建支持消息传递、共享存储和媒
 | **媒体** | 通过 WebRTC 发送音频和视频轨道 |
 | **可扩展的 3D 覆盖网络** | 兴趣区域（AOI）优先选择附近节点。通过连接数上限（默认每个节点 30 个，可配置）与覆盖网络转发支持大规模共享空间 |
 
+## 使用场景
+
+### P2P 多人游戏
+
+MistLib 适用于无需专用游戏服务器的小规模对战或合作游戏。玩家加入同一个房间，与其他节点交换状态。用 `Delivery.UnreliableOrdered` 发送可由下一次更新替代的位置快照，用 `Delivery.Reliable` 发送准备就绪等需要按顺序送达的事件。
+
+- 大规模对战中，如果所有玩家都需要高频接收彼此的状态，带宽和连接数可能成为瓶颈。兴趣区域（AOI）可以优先处理附近的节点。请按目标玩家人数和更新频率验证容量。
+- 需要服务器权威模拟或强力反作弊的竞技游戏不适合纯 P2P 架构。游戏需要自行实现模拟、状态校验和权威判定。
+- 此示例依赖双方均可访问的 Nostr 中继发现对方。默认的 STUN 有助于建立直连。受限的 NAT 或防火墙可能需要配置可达的 TURN 中继。参见 [NAT 穿透](#nat-穿透)。
+
+将以下代码保存为 `index.html`，按[五分钟教程](#五分钟教程)的方法提供页面。在两个标签页中输入不同的玩家 ID 和同一个新邀请码。用左右方向键改变位置，另一个标签页会显示更新。公开游戏演示见 [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme)。
+
+```html
+<!doctype html>
+<meta charset="utf-8">
+<pre id="players"></pre>
+<script type="module">
+import init, {
+  init_with_config, join_room_async, register_event_callback,
+  send_message_in_room, Delivery, MistEvent,
+} from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.6/mistlib_wasm.js";
+
+const id = prompt("Your player ID")?.trim();
+const inviteCode = prompt("Shared invite code")?.trim();
+if (!id || !inviteCode) throw new Error("Player ID and invite code are required.");
+
+const room = "game";
+const players = new Map();
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+let x = 0;
+
+await init();
+if (!init_with_config(id, JSON.stringify({
+  signaling: { mode: "nostr", nostr: { inviteSalt: "mistlib-game-example", inviteCode } },
+}))) throw new Error("Invalid MistLib configuration.");
+
+register_event_callback((event, fromId, payload, roomId) => {
+  if (roomId !== room) return;
+  if (event === MistEvent.PeerDisconnected) players.delete(fromId);
+  if (event !== MistEvent.Raw) return;
+  const remoteX = Number(decoder.decode(payload));
+  if (Number.isFinite(remoteX)) players.set(fromId, remoteX);
+});
+
+await join_room_async(room);
+addEventListener("keydown", ({ key }) => {
+  if (key === "ArrowLeft") x -= 1;
+  if (key === "ArrowRight") x += 1;
+});
+setInterval(() => {
+  send_message_in_room(room, "", encoder.encode(String(x)), Delivery.UnreliableOrdered);
+  document.querySelector("#players").textContent = JSON.stringify([[id, x], ...players]);
+}, 100);
+</script>
+```
+
 ## 五分钟教程
 
 1. 在每台设备上把下面的代码保存到独立目录中的 `index.html`。在该目录中运行 `python3 -m http.server 8000 --bind 127.0.0.1`，然后用现代浏览器打开 `http://localhost:8000`。也可以先用同一台设备上的两个标签页试用。
@@ -175,9 +232,7 @@ WASM 的 `leave_room_id(id)` 是已弃用的别名；无参数的 `leave_room()`
 
 ### NAT 穿透
 
-默认的 `iceServers` 是分属不同运营方的三个公共 STUN，即使其中一个被网络屏蔽，节点仍能
-拿到 server-reflexive 候选。但 STUN **无法穿透对称型 NAT**，那需要 TURN 中继；中继会产生
-实际的带宽成本，因此不作为默认值提供。需要时请自行配置：
+默认的 `iceServers` 包含公共 STUN 服务器。在受限的 NAT 或防火墙环境中，即使使用 STUN 也可能无法直连，此时可配置可达的 TURN 中继。TURN 会消耗中继带宽，因此默认配置不包含 TURN。
 
 ```json
 {
@@ -187,8 +242,6 @@ WASM 的 `leave_room_id(id)` 是已弃用的别名；无参数的 `leave_room()`
   ]
 }
 ```
-
-没有 TURN 时，请预期会有一小部分节点之间无法建立连接。
 
 ## 从源码构建
 

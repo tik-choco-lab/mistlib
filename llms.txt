@@ -1,0 +1,32 @@
+# MistLib
+
+> MistLib is a Rust peer-to-peer networking library for browsers and native apps. It supports messaging, shared storage, and media, including small-group P2P multiplayer games.
+
+Browser peers use WebRTC. Native peers can also negotiate ICE+QUIC. Nostr relays provide peer discovery. All peers in a deployment must use the same pinned MistLib version.
+
+## Install
+
+- npm stable: `npm install --save-exact @tik-choco/mistlib@0.7.3`. The browser examples use beta `0.8.0-beta.6`.
+- CDN: import `https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.6/mistlib_wasm.js` in a browser module and await its default export before calling the Wasm API.
+- Rust: clone the repository and check out a release tag. Build the native library with `cargo build --release -p mistlib-native` from that checkout. For a Cargo path dependency on `mistlib-native`, apply the checkout’s vendored `[patch.crates-io]` entries in your own workspace root, with paths adjusted to the checkout. Engines can also use the C ABI from a prebuilt release.
+
+## Main API
+
+- `init_with_config(id, json)` initializes a node. Use a distinct ID per peer and matching discovery settings.
+- Wasm `join_room_async(room)` and `leave_room(room)` manage room membership.
+- `register_event_callback(fn)` receives peer and room events. The Wasm callback receives `(event, fromId, payload, roomId)`. `MistEvent.Raw` carries message bytes.
+- Wasm `send_message_in_room(room, target, bytes, delivery)` sends to a peer or broadcasts within the room when `target` is empty. Prefer room-scoped calls for multi-room apps.
+- `update_position(x, y, z)` updates the overlay's area-of-interest position. Exchange game state separately with messages. `storage_add` and `storage_get` handle content-addressed blobs.
+
+## Multiplayer games
+
+Use a room per match. Send replaceable snapshots with `Delivery.UnreliableOrdered` and ordered events such as ready-up messages with `Delivery.Reliable`. The game implements simulation, state validation, and authority. Small casual matches and co-op can run without a dedicated game server. Large all-to-all matches can hit bandwidth and connection limits. Competitive games that require strong anti-cheat or server authority are a poor fit for a peer-only design.
+
+Peers using Nostr need a common reachable relay for discovery. Default STUN helps peers establish direct connections. Restrictive NAT or firewalls can require a reachable TURN relay configured in `iceServers`.
+
+## Documentation and demos
+
+- [P2P multiplayer game example](https://github.com/tik-choco-lab/mistlib/blob/develop/README.md#p2p-multiplayer-games): Browser code that joins a room and exchanges player positions.
+- [API and configuration](https://github.com/tik-choco-lab/mistlib/blob/develop/README.md#api): Browser and native entry points, delivery modes, and NAT traversal.
+- [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme): Runnable examples and public demos.
+- [Releases](https://github.com/tik-choco-lab/mistlib/releases): Versioned native libraries and Wasm bundles.

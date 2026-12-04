@@ -31,6 +31,63 @@ MistLib は、メッセージング、共有ストレージ、メディアを使
 | **メディア** | WebRTC で音声・映像トラックを送信 |
 | **大人数向けの 3D オーバーレイ** | AOI（関心領域）で近くのピアを優先。接続数の上限（既定で 1 ノードあたり 30、変更可）とオーバーレイ上の中継で大規模な共有空間に対応 |
 
+## ユースケース
+
+### P2P マルチプレイゲーム
+
+専用ゲームサーバーを立てずに遊ぶ少人数の対戦や協力プレイに使えます。各プレイヤーがルームに参加し、ピア間で状態を交換します。次の更新で上書きできる座標には `Delivery.UnreliableOrdered` を、準備完了の通知など順序どおりに届けたいイベントには `Delivery.Reliable` を使います。
+
+- 大人数の対戦で全員が互いの状態を高頻度で受け取る設計では、帯域や接続数が制約になります。AOI で近くのピアを優先できます。想定する人数と更新頻度で検証してください。
+- サーバーがシミュレーションの最終決定権を持つ構成や、強力なチート対策が必要な競技ゲームには、ピアだけの構成は向きません。シミュレーション、状態の検証、最終決定権の管理はゲーム側で実装します。
+- この例では、ピアの発見に双方がアクセスできる Nostr リレーが必要です。既定の STUN は直接接続を支援します。制約の厳しい NAT やファイアウォールでは、到達可能な TURN リレーの設定が必要になる場合があります。詳細は [NAT 越え](#nat-越え) を参照してください。
+
+以下を `index.html` として保存し、[5 分チュートリアル](#5-分チュートリアル) と同じ方法で配信します。2 つのタブで異なるプレイヤー ID と、新しい共通の招待コードを入力します。左右の矢印キーで座標を変えると、もう一方のタブにも反映されます。公開ゲームデモは [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme) を参照してください。
+
+```html
+<!doctype html>
+<meta charset="utf-8">
+<pre id="players"></pre>
+<script type="module">
+import init, {
+  init_with_config, join_room_async, register_event_callback,
+  send_message_in_room, Delivery, MistEvent,
+} from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.6/mistlib_wasm.js";
+
+const id = prompt("Your player ID")?.trim();
+const inviteCode = prompt("Shared invite code")?.trim();
+if (!id || !inviteCode) throw new Error("Player ID and invite code are required.");
+
+const room = "game";
+const players = new Map();
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+let x = 0;
+
+await init();
+if (!init_with_config(id, JSON.stringify({
+  signaling: { mode: "nostr", nostr: { inviteSalt: "mistlib-game-example", inviteCode } },
+}))) throw new Error("Invalid MistLib configuration.");
+
+register_event_callback((event, fromId, payload, roomId) => {
+  if (roomId !== room) return;
+  if (event === MistEvent.PeerDisconnected) players.delete(fromId);
+  if (event !== MistEvent.Raw) return;
+  const remoteX = Number(decoder.decode(payload));
+  if (Number.isFinite(remoteX)) players.set(fromId, remoteX);
+});
+
+await join_room_async(room);
+addEventListener("keydown", ({ key }) => {
+  if (key === "ArrowLeft") x -= 1;
+  if (key === "ArrowRight") x += 1;
+});
+setInterval(() => {
+  send_message_in_room(room, "", encoder.encode(String(x)), Delivery.UnreliableOrdered);
+  document.querySelector("#players").textContent = JSON.stringify([[id, x], ...players]);
+}, 100);
+</script>
+```
+
 ## 5 分チュートリアル
 
 1. 各端末で下のコードを専用ディレクトリに `index.html` として保存します。そのディレクトリで `python3 -m http.server 8000 --bind 127.0.0.1` を実行し、ブラウザで `http://localhost:8000` を開きます。1 台のブラウザでタブを 2 つ開いて試すこともできます。
@@ -177,10 +234,7 @@ Native の `get_version` / `get_build_info` は呼び出し側バッファへ書
 
 ### NAT 越え
 
-既定の `iceServers` は運用者の異なる公開 STUN 3本で、片方が塞がれた網でも
-server-reflexive 候補が得られるようにしてある。ただし STUN では**対称 NAT を越えられない**。
-それには TURN 中継が要るが、中継は実費で帯域を食うため既定には入れていない。必要なら
-自前のものを渡すこと。
+既定の `iceServers` には公開 STUN サーバーが含まれます。制約の厳しい NAT やファイアウォールでは、STUN を使っても直接接続できない場合があります。その場合は到達可能な TURN リレーを設定します。TURN は中継の帯域を消費するため、既定の設定には含まれません。
 
 ```json
 {
@@ -190,8 +244,6 @@ server-reflexive 候補が得られるようにしてある。ただし STUN で
   ]
 }
 ```
-
-TURN 無しでは、一定割合のピア同士が接続できないことを見込んでおくこと。
 
 ## ソースからのビルド
 

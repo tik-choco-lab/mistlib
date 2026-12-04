@@ -31,6 +31,63 @@ MistLib is a Rust library for building P2P applications with messaging, shared s
 | **Media** | Send audio and video tracks over WebRTC |
 | **Scalable 3D overlay** | Area of interest (AOI) prioritizes nearby peers. A configurable cap of 30 connections per node by default and overlay relaying support large shared spaces |
 
+## Use cases
+
+### P2P multiplayer games
+
+MistLib suits small-group matches and co-op games without a dedicated game server. Players join a room and exchange state with other peers. Use `Delivery.UnreliableOrdered` for replaceable position snapshots and `Delivery.Reliable` for events that need ordered delivery, such as ready-up messages.
+
+- Large matches where every player needs frequent updates from every other player can hit bandwidth and connection limits. The area-of-interest overlay can prioritize nearby peers. Test capacity at your target player count and update rate.
+- Competitive games requiring server-authoritative simulation or strong anti-cheat are a poor fit for a peer-only design. The game owns simulation, state validation, and authority.
+- The example requires a common reachable Nostr relay for discovery. Default STUN helps establish direct links. Restrictive NAT or firewalls can require a reachable TURN relay you configure. See [NAT traversal](#nat-traversal).
+
+Save this as `index.html` and serve it as in the [five-minute tutorial](#five-minute-tutorial). Open it in two tabs with different player IDs and a fresh shared invite code. Use the left and right arrow keys to change your position and see it update in the other tab. For public game demos, see [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme).
+
+```html
+<!doctype html>
+<meta charset="utf-8">
+<pre id="players"></pre>
+<script type="module">
+import init, {
+  init_with_config, join_room_async, register_event_callback,
+  send_message_in_room, Delivery, MistEvent,
+} from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.6/mistlib_wasm.js";
+
+const id = prompt("Your player ID")?.trim();
+const inviteCode = prompt("Shared invite code")?.trim();
+if (!id || !inviteCode) throw new Error("Player ID and invite code are required.");
+
+const room = "game";
+const players = new Map();
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+let x = 0;
+
+await init();
+if (!init_with_config(id, JSON.stringify({
+  signaling: { mode: "nostr", nostr: { inviteSalt: "mistlib-game-example", inviteCode } },
+}))) throw new Error("Invalid MistLib configuration.");
+
+register_event_callback((event, fromId, payload, roomId) => {
+  if (roomId !== room) return;
+  if (event === MistEvent.PeerDisconnected) players.delete(fromId);
+  if (event !== MistEvent.Raw) return;
+  const remoteX = Number(decoder.decode(payload));
+  if (Number.isFinite(remoteX)) players.set(fromId, remoteX);
+});
+
+await join_room_async(room);
+addEventListener("keydown", ({ key }) => {
+  if (key === "ArrowLeft") x -= 1;
+  if (key === "ArrowRight") x += 1;
+});
+setInterval(() => {
+  send_message_in_room(room, "", encoder.encode(String(x)), Delivery.UnreliableOrdered);
+  document.querySelector("#players").textContent = JSON.stringify([[id, x], ...players]);
+}, 100);
+</script>
+```
+
 ## Five-minute tutorial
 
 1. On each device, save the code below as `index.html` in its own directory. In that directory, run `python3 -m http.server 8000 --bind 127.0.0.1` and open `http://localhost:8000` in a modern browser. Start with two tabs on one device if that's easier.
@@ -177,10 +234,7 @@ to see every key and what it is set to.
 
 ### NAT traversal
 
-The default `iceServers` are three public STUN servers, spread across operators so a peer
-behind a network that blocks one still gets a reflexive candidate. STUN cannot get through
-symmetric NAT, though — that needs a TURN relay, and relaying costs real bandwidth, so none
-ships as a default. Supply your own to cover it:
+The default `iceServers` list contains public STUN servers. Some restrictive NAT or firewall configurations prevent a direct connection even with STUN. Configure a reachable TURN relay for those paths. TURN uses relay bandwidth and is not included by default.
 
 ```json
 {
@@ -190,8 +244,6 @@ ships as a default. Supply your own to cover it:
   ]
 }
 ```
-
-Without TURN, expect a small share of peer pairs to fail to connect.
 
 ## Building from source
 
