@@ -210,16 +210,17 @@ join_room(room);</code></pre>
         <thead><tr><th>Target</th><th>How</th></tr></thead>
         <tbody>
           <tr><td>Bundled web app</td><td><code>npm install @tik-choco/mistlib</code></td></tr>
-          <tr><td>No build step</td><td><code>https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@__NPM_VERSION__/mistlib_wasm.js</code></td></tr>
           <tr><td>Latest build, this site</td><td><code>./pkg/mistlib_wasm.js</code></td></tr>
           <tr><td>Unity, C/C++, Python</td><td><a href="https://github.com/tik-choco-lab/mistlib/releases/latest">Native library from Releases</a></td></tr>
         </tbody>
       </table>
     </div>
-    <p class="note">
+    <p class="note" id="pin-version">
       <strong>Pin a version.</strong> The URL on this site moves with every release. The overlay
       wire protocol may change between releases, and every peer in a deployment must run the
       same one.
+      <br>For a no-build setup, import from
+      <code>https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@__NPM_VERSION__/mistlib_wasm.js</code>.
     </p>
   </section>
 

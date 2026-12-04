@@ -1,5 +1,10 @@
 import { readFileSync } from 'node:fs';
 
+const wasmManifest = readFileSync(new URL('../../mistlib-wasm/Cargo.toml', import.meta.url), 'utf8');
+const wasmVersion = wasmManifest.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+if (!wasmVersion) throw new Error('Missing mistlib-wasm package version.');
+const pinnedImport = `https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@${wasmVersion}/mistlib_wasm.js`;
+
 const documentation = {
   'index.html': 'https://github.com/tik-choco-lab/mistlib#readme',
   'ja.html': 'https://github.com/tik-choco-lab/mistlib/blob/main/README.ja.md',
@@ -15,6 +20,11 @@ function readPage(file) {
   const html = readFileSync(new URL(file, import.meta.url), 'utf8')
     .replace(/\r\n?/g, '\n')
     .replace(/<!--[\s\S]*?-->|<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+  const pinNote = html.match(/<p\b[^>]*\bid="pin-version"[^>]*>([\s\S]*?)<\/p>/)?.[1];
+  const importUrl = pinNote?.match(/<code>([^<]+)<\/code>/)?.[1];
+  if (importUrl?.replaceAll('__NPM_VERSION__', wasmVersion) !== pinnedImport) {
+    throw new Error(`${file}: expected the warning to show the pinned mistlib-wasm import URL`);
+  }
   const sectionIds = [...html.matchAll(/<section\b[^>]*>/gi)]
     .map(([tag]) => attribute(tag, 'id'));
   const externalHrefs = [...html.matchAll(/<[a-z][\w-]*\b(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi)]
