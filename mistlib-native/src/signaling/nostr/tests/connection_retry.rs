@@ -158,7 +158,8 @@ async fn eose_and_event_reset_closed_retry_backoff() {
         }
     });
     signaler.connect(mpsc::channel(8).0).await.unwrap();
-    let result = timeout(Duration::from_secs(5), server).await;
+    // Three rounds, each allowed up to the first-retry deadline, plus setup.
+    let result = timeout(FIRST_CLOSED_RETRY_DEADLINE * 4, server).await;
     signaler.close().await.unwrap();
     result.unwrap().unwrap();
 }

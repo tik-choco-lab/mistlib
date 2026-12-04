@@ -808,7 +808,9 @@ async fn closed_subscription_triggers_delayed_resubscribe_with_same_id() {
         .await
         .expect("connects to relay");
 
-    let resubscribed = timeout(Duration::from_secs(2), done_rx.recv())
+    // The relay's own retry window starts only after it has read both REQs
+    // and sent CLOSED, so leave room for that setup on top of the window.
+    let resubscribed = timeout(FIRST_CLOSED_RETRY_DEADLINE * 2, done_rx.recv())
         .await
         .expect("timed out waiting for mock relay result")
         .expect("done channel closed unexpectedly");
