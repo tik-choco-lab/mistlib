@@ -229,7 +229,10 @@ async fn hung_handshake_times_out_while_other_relay_connects_in_parallel() {
         .await
         .expect("healthy relay must connect before the hung relay times out")
         .unwrap();
-    let slack = Duration::from_millis(500);
+    // A retry of the hung relay could not finish before roughly two attempt
+    // timeouts (3.5s + backoff + 3.5s), so this slack still catches one while
+    // tolerating scheduling delays on a loaded test run.
+    let slack = Duration::from_secs(2);
     let result = timeout(RELAY_CONNECT_ATTEMPT_TIMEOUT + slack, connecting).await;
     signaler.close().await.unwrap();
     hung_server.abort();
@@ -257,7 +260,9 @@ async fn close_cancels_initial_hung_handshake() {
         tokio::spawn(async move { connecting_signaler.connect(mpsc::channel(8).0).await });
     let (_stream, _) = listener.accept().await.unwrap();
     signaler.close().await.unwrap();
-    assert!(timeout(Duration::from_millis(300), connecting)
+    // Without cancellation the hung handshake would only end at the 3.5s
+    // attempt timeout, so 1.5s still proves close() interrupted it.
+    assert!(timeout(Duration::from_millis(1500), connecting)
         .await
         .expect("cancel should interrupt the handshake")
         .unwrap()
@@ -399,7 +404,8 @@ async fn close_cancels_writer_blocked_on_send() {
     tx.send("x".repeat(16 * 1024 * 1024)).await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     signaler.close().await.unwrap();
-    timeout(Duration::from_millis(300), tx.closed())
+    // The relay never reads, so an uncancelled writer would block forever.
+    timeout(Duration::from_secs(2), tx.closed())
         .await
         .expect("cancel must drop the writer and its receiver during send");
     server.abort();

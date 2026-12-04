@@ -958,6 +958,9 @@ async fn admitted_restart_rearms_the_disconnect_grace() {
         },
     );
 
+    // Compare against an instant taken just before the call rather than a
+    // wall-clock bound on `elapsed()`, which a loaded test run can exceed.
+    let before_restart = Instant::now();
     ta.peer_handles().maybe_try_ice_restart(&id_b, "test").await;
 
     let refreshed_started_at = ta
@@ -973,10 +976,10 @@ async fn admitted_restart_rearms_the_disconnect_grace() {
          original grace-start timestamp in place"
     );
     assert!(
-        refreshed_started_at.elapsed() < Duration::from_millis(500),
-        "the refreshed started_at must be recent (close to when the restart was admitted), got \
-         {:?} old",
-        refreshed_started_at.elapsed()
+        refreshed_started_at >= before_restart,
+        "the refreshed started_at must be taken when the restart was admitted, got {:?} before \
+         the call",
+        before_restart.saturating_duration_since(refreshed_started_at)
     );
 }
 
