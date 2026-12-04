@@ -10,6 +10,12 @@ use mistlib_core::types::NodeId;
 use tokio::sync::mpsc;
 use tokio::time::{timeout, Duration};
 
+/// Latest acceptable arrival of the first CLOSED-triggered resubscribe: the
+/// 1s backoff plus its +20% jitter (1.2s), plus scheduling slack for loaded
+/// test runs. It stays below the earliest doubled retry (2s - 20% = 1.6s), so
+/// a backoff that grew instead of starting at (or resetting to) 1s still fails.
+const FIRST_CLOSED_RETRY_DEADLINE: Duration = Duration::from_millis(1550);
+
 fn config() -> NostrSignalingConfig {
     NostrSignalingConfig {
         relays: vec![std::env::var("MIST_NOSTR_RELAY_URL")
@@ -766,7 +772,7 @@ async fn closed_subscription_triggers_delayed_resubscribe_with_same_id() {
         }
 
         let started = tokio::time::Instant::now();
-        let found = timeout(Duration::from_millis(1400), async {
+        let found = timeout(FIRST_CLOSED_RETRY_DEADLINE, async {
             loop {
                 let Some(Ok(msg)) = ws.next().await else {
                     return false;
@@ -778,7 +784,7 @@ async fn closed_subscription_triggers_delayed_resubscribe_with_same_id() {
                 if text.starts_with("[\"REQ\"") {
                     assert_eq!(extract_sub_id(&text), message_sub_id);
                     assert!(started.elapsed() >= Duration::from_millis(800));
-                    assert!(started.elapsed() <= Duration::from_millis(1250));
+                    assert!(started.elapsed() <= FIRST_CLOSED_RETRY_DEADLINE);
                     return true;
                 }
             }

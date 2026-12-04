@@ -1,4 +1,4 @@
-use super::{config, extract_sub_id, NostrSignaler};
+use super::{config, extract_sub_id, NostrSignaler, FIRST_CLOSED_RETRY_DEADLINE};
 use crate::signaling::nostr::connection::{
     RELAY_CONNECT_ATTEMPT_TIMEOUT, RELAY_CONNECT_MAX_ATTEMPTS,
 };
@@ -141,7 +141,7 @@ async fn eose_and_event_reset_closed_retry_backoff() {
                 .await
                 .unwrap();
             let started = Instant::now();
-            timeout(Duration::from_millis(1400), async {
+            timeout(FIRST_CLOSED_RETRY_DEADLINE, async {
                 loop {
                     if let Message::Text(text) = ws.next().await.unwrap().unwrap() {
                         if text.starts_with("[\"REQ\"") {
@@ -154,7 +154,7 @@ async fn eose_and_event_reset_closed_retry_backoff() {
             .await
             .expect("accepted subscription should restart at the 1s backoff");
             assert!(started.elapsed() >= Duration::from_millis(800));
-            assert!(started.elapsed() <= Duration::from_millis(1250));
+            assert!(started.elapsed() <= FIRST_CLOSED_RETRY_DEADLINE);
         }
     });
     signaler.connect(mpsc::channel(8).0).await.unwrap();

@@ -796,10 +796,14 @@ async fn lost_outgoing_offer_does_not_cancel_identifying_reply() {
     );
 }
 
+/// Long enough that decoding the 40-event backlog in a slow, loaded debug
+/// build finishes well before any jittered request could become due.
+const BACKLOG_REQUEST_JITTER: Duration = Duration::from_secs(5);
+
 #[tokio::test]
 async fn historical_backlog_does_not_bypass_all_request_jitter() {
     let (mut local, mut wire) = mock_signaler("local").await;
-    local.request_jitter = Duration::from_millis(900);
+    local.request_jitter = BACKLOG_REQUEST_JITTER;
     // Find a low-ranked local identity so collecting forward identities is cheap.
     loop {
         let rank = local
@@ -813,7 +817,7 @@ async fn historical_backlog_does_not_bypass_all_request_jitter() {
         local.senders.lock().await.clear();
         local.senders.lock().await.push(sender);
         wire = receiver;
-        local.request_jitter = Duration::from_millis(900);
+        local.request_jitter = BACKLOG_REQUEST_JITTER;
     }
     let local_rank = local
         .codec_config
@@ -839,7 +843,7 @@ async fn historical_backlog_does_not_bypass_all_request_jitter() {
         local.process_event(event, tx.clone()).await.unwrap();
     }
     assert!(
-        started.elapsed() < Duration::from_millis(900),
+        started.elapsed() < BACKLOG_REQUEST_JITTER,
         "fixture too slow"
     );
     let mut immediate = 0;
