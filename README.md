@@ -39,7 +39,7 @@ MistLib suits small-group matches and co-op games without a dedicated game serve
 
 - Large matches where every player needs frequent updates from every other player can hit bandwidth and connection limits. The area-of-interest overlay can prioritize nearby peers. Test capacity at your target player count and update rate.
 - Competitive games requiring server-authoritative simulation or strong anti-cheat are a poor fit for a peer-only design. The game owns simulation, state validation, and authority.
-- The example requires a common reachable Nostr relay for discovery. Default STUN helps establish direct links. Restrictive NAT or firewalls can require a reachable TURN relay you configure. See [NAT traversal](#nat-traversal).
+- The example requires a common reachable Nostr relay for discovery. Default STUN helps establish direct links. Restrictive NAT or firewalls can require a reachable TURN relay you configure. See [Troubleshooting direct peer connections](#troubleshooting-direct-peer-connections).
 
 Save this as `index.html` and serve it as in the [five-minute tutorial](#five-minute-tutorial). Open it in two tabs with different player IDs and a fresh shared invite code. Use the left and right arrow keys to change your position and see it update in the other tab. For public game demos, see [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme).
 
@@ -94,7 +94,7 @@ setInterval(() => {
 2. Enter `alice` on one device and `bob` on the other. Pick a fresh shared invite code and enter it on both. Both peers join `lobby` and use the default Nostr relay list.
 3. Check the page on both devices. Each should show a connection followed by a message, such as `Received from bob: hello` on Alice's device.
 
-The page uses the beta build from the CDN. Both devices need internet access to load it and reach a common Nostr relay. If a peer stays at `Joining lobby…`, check access to the relay list and relays. If both join and keep waiting, check the invite codes, try the same network, and see [NAT traversal](#nat-traversal) for restrictive networks.
+The page uses the beta build from the CDN. Both devices need internet access to load it and reach a common Nostr relay. If a peer stays at `Joining lobby…`, check access to the relay list and relays. If both join and keep waiting, check the invite codes, try the same network, and see [Troubleshooting direct peer connections](#troubleshooting-direct-peer-connections) for restrictive networks.
 
 ```html
 <!doctype html>
@@ -232,9 +232,13 @@ to see every key and what it is set to.
 | `storageMaxCapacityMb` | `8192` | Local budget for content-addressed storage |
 | `iceServers` | 3 public STUN servers | WebRTC ICE servers. Replace to add your own TURN |
 
-### NAT traversal
+### Troubleshooting direct peer connections
 
-The default `iceServers` list contains public STUN servers. Some restrictive NAT or firewall configurations prevent a direct connection even with STUN. Configure a reachable TURN relay for those paths. TURN uses relay bandwidth and is not included by default.
+The default `iceServers` list has three public STUN servers and no TURN server. STUN helps peers establish direct connections. A TURN server relays traffic when a mobile network, carrier-grade NAT (CGNAT), or firewall prevents a direct connection.
+
+1. Confirm that both peers joined the same room with the same invite code. Try the same peers on a network where they can connect. If that works but a peer keeps waiting on tethering or a corporate network, try TURN.
+2. On both peers, add the example’s `iceServers` array to the JSON passed to `init_with_config`. This replaces the default list, so include any STUN servers you want to keep. Replace the TURN URL, `username`, and `credential` with values from a TURN server both peers can reach. If UDP is blocked, browser peers can use a TCP TURN endpoint such as `turn:turn.example.com:3478?transport=tcp` if the server offers it. Native peers currently require UDP to reach TURN.
+3. Restart both peers, rejoin the room, and check that a message sent by one peer arrives at the other.
 
 ```json
 {
