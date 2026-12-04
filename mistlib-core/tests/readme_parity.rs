@@ -151,7 +151,9 @@ fn compare_field(name: &str, expected: &[String], actual: &[String]) -> Option<S
     }
     let i = actual.iter().zip(expected).position(|(a, b)| a != b)?;
     let (found, wanted, item) = (&actual[i], &expected[i], i + 1);
-    Some(format!("{name}: item {item} is {found:?}, expected {wanted:?}"))
+    Some(format!(
+        "{name}: item {item} is {found:?}, expected {wanted:?}"
+    ))
 }
 
 fn compare(english: &Outline, translation: &Outline) -> Vec<String> {
