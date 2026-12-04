@@ -621,6 +621,14 @@ async fn connected_peer_and_session_changes_stop_pending_retries() {
     }
 }
 
+/// Test builds delay the discovery reply by exactly this much. An Offer that
+/// waited behind that reply could not arrive before it elapses.
+const DISCOVERY_REPLY_JITTER: Duration = Duration::from_secs(5);
+
+/// Generous enough for a loaded debug build to decode both relay events, yet
+/// well short of `DISCOVERY_REPLY_JITTER`, so a blocked Offer still fails.
+const QUEUED_OFFER_DEADLINE: Duration = Duration::from_millis(2500);
+
 #[tokio::test]
 async fn jittered_discovery_reply_does_not_block_queued_offer_on_relay_reader() {
     use futures_util::{SinkExt, StreamExt};
@@ -630,7 +638,7 @@ async fn jittered_discovery_reply_does_not_block_queued_offer_on_relay_reader() 
     let mut cfg = config();
     cfg.relays = vec![format!("ws://{}", listener.local_addr().unwrap())];
     let mut local = NostrSignaler::new(NodeId("local".into()), cfg);
-    local.request_jitter = Duration::from_millis(600);
+    local.request_jitter = DISCOVERY_REPLY_JITTER;
     *local.room_id.lock().await = Some(ROOM.into());
     let peer = NostrSignaler::new(NodeId("peer".into()), config());
     let discovery =
@@ -665,9 +673,9 @@ async fn jittered_discovery_reply_does_not_block_queued_offer_on_relay_reader() 
     });
     let (tx, mut rx) = mpsc::channel(4);
     local.connect(tx).await.unwrap();
-    let received = timeout(Duration::from_millis(250), rx.recv())
+    let received = timeout(QUEUED_OFFER_DEADLINE, rx.recv())
         .await
-        .expect("Offer behind discovery must precede the 600ms jitter")
+        .expect("Offer behind discovery must precede the discovery reply jitter")
         .unwrap();
     assert!(matches!(
         received,

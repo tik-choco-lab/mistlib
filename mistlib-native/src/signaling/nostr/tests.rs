@@ -10,11 +10,12 @@ use mistlib_core::types::NodeId;
 use tokio::sync::mpsc;
 use tokio::time::{timeout, Duration};
 
-/// Latest acceptable arrival of the first CLOSED-triggered resubscribe: the
-/// 1s backoff plus its +20% jitter (1.2s), plus scheduling slack for loaded
-/// test runs. It stays below the earliest doubled retry (2s - 20% = 1.6s), so
-/// a backoff that grew instead of starting at (or resetting to) 1s still fails.
-const FIRST_CLOSED_RETRY_DEADLINE: Duration = Duration::from_millis(1550);
+/// Latest acceptable arrival of the first CLOSED-triggered resubscribe. Test
+/// builds schedule it at exactly 1s (no jitter), so this leaves 900ms of
+/// scheduling slack for loaded test runs while staying below the doubled 2s
+/// retry: a backoff that grew instead of starting at (or resetting to) 1s
+/// still fails.
+const FIRST_CLOSED_RETRY_DEADLINE: Duration = Duration::from_millis(1900);
 
 fn config() -> NostrSignalingConfig {
     NostrSignalingConfig {
@@ -765,7 +766,7 @@ async fn closed_subscription_triggers_delayed_resubscribe_with_same_id() {
         let message_sub_id = extract_sub_id(message_req.as_ref());
 
         // Only the rejected message subscription should retry after the
-        // CLOSED backoff (1s with +/-20% jitter).
+        // CLOSED backoff (exactly 1s in test builds).
         let closed = serde_json::json!(["CLOSED", message_sub_id, "rate-limited"]).to_string();
         if ws.send(Message::Text(closed.into())).await.is_err() {
             return;

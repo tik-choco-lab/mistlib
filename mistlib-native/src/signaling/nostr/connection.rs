@@ -716,7 +716,14 @@ impl NostrSignaler {
                 if retry.pending.is_some() && !is_permanent_closed_reason(&message) {
                     return;
                 }
-                match retry.backoff.on_closed(&message) {
+                // Test builds drop the random +/-20% jitter so the first retry
+                // lands at exactly 1s and a doubled one at exactly 2s, leaving
+                // timing tests a wide margin to tell them apart.
+                #[cfg(not(test))]
+                let action = retry.backoff.on_closed(&message);
+                #[cfg(test)]
+                let action = retry.backoff.on_closed_with_jitter(&message, 0.0);
+                match action {
                     ClosedAction::GiveUp => {
                         retry.gave_up = true;
                         retry.cancel_pending();

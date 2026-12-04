@@ -958,6 +958,7 @@ async fn admitted_restart_rearms_the_disconnect_grace() {
         },
     );
 
+    let admitted_no_earlier_than = Instant::now();
     ta.peer_handles().maybe_try_ice_restart(&id_b, "test").await;
 
     let refreshed_started_at = ta
@@ -972,11 +973,14 @@ async fn admitted_restart_rearms_the_disconnect_grace() {
         "an admitted restart must reset started_at to a fresh Instant::now(), not leave the \
          original grace-start timestamp in place"
     );
+    // Compare against a clock read taken just before the call rather than a
+    // wall-clock bound: the restart itself runs after `started_at` is reset,
+    // and on a loaded machine it can take arbitrarily long.
     assert!(
-        refreshed_started_at.elapsed() < Duration::from_millis(500),
-        "the refreshed started_at must be recent (close to when the restart was admitted), got \
-         {:?} old",
-        refreshed_started_at.elapsed()
+        refreshed_started_at >= admitted_no_earlier_than,
+        "the refreshed started_at must come from when the restart was admitted, got one {:?} \
+         before the call",
+        admitted_no_earlier_than.saturating_duration_since(refreshed_started_at)
     );
 }
 
