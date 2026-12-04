@@ -38,6 +38,8 @@ jobs:
           cache: npm
           cache-dependency-path: qa/package-lock.json
       - run: node .github/pages/check-parity.mjs
+      - name: Translated READMEs keep README.md's headings, code blocks and links
+        run: cargo test -p mistlib-core --test readme_parity --locked
       - run: cargo fmt --all -- --check
       - run: cargo clippy -p mistlib-core -p mistlib-native --all-targets --locked -- -D warnings
       - run: npm ci --ignore-scripts --no-audit --no-fund
