@@ -159,6 +159,11 @@ h2 {
 .card p { margin: 0; font-size: .9rem; line-height: 1.6; color: var(--text-muted); }
 
 /* ---------- code ---------- */
+.code-sample-bar {
+  display: flex; align-items: center; justify-content: flex-end; gap: var(--space-3);
+  margin-bottom: var(--space-2);
+}
+.copy-status { font-size: .8125rem; color: var(--text-muted); }
 pre {
   margin: 0; padding: var(--space-5);
   background: var(--code-bg); border: 1px solid var(--border);

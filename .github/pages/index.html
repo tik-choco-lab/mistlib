@@ -70,7 +70,7 @@
     </p>
     <div class="copy">
       <code id="install-cmd">npm install @tik-choco/mistlib</code>
-      <button class="btn" id="copy-btn" type="button" data-copied-label="Copied">Copy</button>
+      <button class="btn" id="copy-btn" type="button" data-copy-target="install-cmd" data-copied-label="Copied">Copy</button>
     </div>
     <div class="cta">
       <a class="btn btn-primary" href="https://github.com/tik-choco-lab/mistlib#readme">Documentation</a>
@@ -135,7 +135,12 @@
 
   <section id="quickstart">
     <h2>Getting started</h2>
-<pre><code>import init, {
+<div class="code-sample">
+  <div class="code-sample-bar">
+    <span class="copy-status" id="sample-copy-status" role="status" aria-live="polite"></span>
+    <button class="btn" id="copy-sample-btn" type="button" data-copy-target="quickstart-code" data-copy-status="sample-copy-status" data-copied-label="Copied" data-copied-message="Code copied to clipboard." data-failed-message="Could not copy. Select the code and copy it manually." aria-label="Copy the Getting started code">Copy</button>
+  </div>
+<pre><code id="quickstart-code">import init, {
   init_with_config, join_room, update_position, send_message,
   register_event_callback, MistEvent, Delivery,
 } from "@tik-choco/mistlib";
@@ -179,6 +184,7 @@ register_event_callback((eventType, fromId, payload, roomId) =&gt; {
 });
 
 join_room(room);</code></pre>
+</div>
     <p class="note">
       Run the sample in two browser tabs. Use <code>alice</code> as the peer ID in the first tab
       and change the first argument to <code>init_with_config</code> to <code>bob</code> in the second.

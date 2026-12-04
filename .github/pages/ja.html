@@ -68,7 +68,7 @@
     </p>
     <div class="copy">
       <code id="install-cmd">npm install @tik-choco/mistlib</code>
-      <button class="btn" id="copy-btn" type="button" data-copied-label="コピーしました">コピー</button>
+      <button class="btn" id="copy-btn" type="button" data-copy-target="install-cmd" data-copied-label="コピーしました">コピー</button>
     </div>
     <div class="cta">
       <a class="btn btn-primary" href="https://github.com/tik-choco-lab/mistlib/blob/main/README.ja.md">ドキュメント</a>
@@ -133,7 +133,12 @@
 
   <section id="quickstart">
     <h2>クイックスタート</h2>
-<pre><code>import init, {
+<div class="code-sample">
+  <div class="code-sample-bar">
+    <span class="copy-status" id="sample-copy-status" role="status" aria-live="polite"></span>
+    <button class="btn" id="copy-sample-btn" type="button" data-copy-target="quickstart-code" data-copy-status="sample-copy-status" data-copied-label="コピーしました" data-copied-message="コードをクリップボードにコピーしました。" data-failed-message="コピーできませんでした。コードを選択して手動でコピーしてください。" aria-label="クイックスタートのコードをコピー">コピー</button>
+  </div>
+<pre><code id="quickstart-code">import init, {
   init_with_config, join_room, update_position, send_message,
   register_event_callback, MistEvent, Delivery,
 } from "@tik-choco/mistlib";
@@ -177,6 +182,7 @@ register_event_callback((eventType, fromId, payload, roomId) =&gt; {
 });
 
 join_room(room);</code></pre>
+</div>
     <p class="note">
       サンプルをブラウザーの 2 つのタブで実行します。最初のタブではピア ID に <code>alice</code> を使い、
       もう一方では <code>init_with_config</code> の第 1 引数を <code>bob</code> に変更します。

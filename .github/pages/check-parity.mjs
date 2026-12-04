@@ -27,6 +27,10 @@ function readPage(file) {
     .map(([, , text]) => text.trim());
   const codeBlocks = [...html.matchAll(/<pre\b[^>]*>\s*<code\b[^>]*>([\s\S]*?)<\/code>\s*<\/pre>/gi)]
     .map(([, text]) => text);
+  const tags = [...html.matchAll(/<[a-z][\w-]*\b(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi)].map(([tag]) => tag);
+  const elementIds = new Set(tags.map(tag => attribute(tag, 'id')).filter(Boolean));
+  const copyButtons = tags.filter(tag => /^<button\b/i.test(tag) && attribute(tag, 'data-copy-target'));
+  const copyTargets = copyButtons.map(tag => attribute(tag, 'data-copy-target'));
   const versionLabel = [...html.matchAll(/(<span\b[^>]*>)([^<]*)<\/span>/gi)]
     .filter(([, tag]) => attribute(tag, 'class')?.split(/\s+/).includes('pill'))
     .map(([, , text]) => text.trim());
@@ -39,7 +43,16 @@ function readPage(file) {
     throw new Error(`${file}: missing or invalid install command, code block, version label, or documentation link`);
   }
 
-  return { sectionIds, externalHrefs, installCommand, codeBlocks, versionLabel };
+  if (!copyTargets.includes('install-cmd') || !copyTargets.includes('quickstart-code') ||
+      copyButtons.some(tag => !elementIds.has(attribute(tag, 'data-copy-target')) ||
+        !attribute(tag, 'data-copied-label') ||
+        (attribute(tag, 'data-copy-status') !== undefined &&
+          (!elementIds.has(attribute(tag, 'data-copy-status')) ||
+           !attribute(tag, 'data-copied-message') || !attribute(tag, 'data-failed-message'))))) {
+    throw new Error(`${file}: every copy button needs an existing target, a copied label, and localized status messages`);
+  }
+
+  return { sectionIds, externalHrefs, installCommand, codeBlocks, versionLabel, copyTargets };
 }
 
 const english = readPage('index.html');

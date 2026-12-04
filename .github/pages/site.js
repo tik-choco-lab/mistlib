@@ -6,13 +6,32 @@
       try { localStorage.setItem('mistlib:theme', dark ? 'light' : 'dark'); } catch (e) {}
     });
 
-    var btn = document.getElementById('copy-btn');
-    var copyLabel = btn.textContent;
-    btn.addEventListener('click', function () {
-      var text = document.getElementById('install-cmd').textContent;
-      navigator.clipboard.writeText(text).then(function () {
-        btn.textContent = btn.dataset.copiedLabel;
-        setTimeout(function () { btn.textContent = copyLabel; }, 1600);
-      }).catch(function () {});
+    // Each copy button names the element to copy (data-copy-target) and, optionally,
+    // a live region (data-copy-status) that announces the result to screen readers.
+    // textContent yields the plain code, so entities such as &gt; are copied as ">".
+    Array.prototype.forEach.call(document.querySelectorAll('[data-copy-target]'), function (btn) {
+      var copyLabel = btn.textContent;
+      var status = btn.dataset.copyStatus && document.getElementById(btn.dataset.copyStatus);
+      var timer;
+      function report(label, message) {
+        btn.textContent = label;
+        if (status) { status.textContent = message || ''; }
+        clearTimeout(timer);
+        timer = setTimeout(function () {
+          btn.textContent = copyLabel;
+          if (status) { status.textContent = ''; }
+        }, 2400);
+      }
+      btn.addEventListener('click', function () {
+        var text = document.getElementById(btn.dataset.copyTarget).textContent;
+        var write = navigator.clipboard && navigator.clipboard.writeText
+          ? navigator.clipboard.writeText(text)
+          : Promise.reject(new Error('Clipboard unavailable'));
+        write.then(function () {
+          report(btn.dataset.copiedLabel, btn.dataset.copiedMessage);
+        }, function () {
+          if (btn.dataset.failedMessage) { report(copyLabel, btn.dataset.failedMessage); }
+        });
+      });
     });
   })();

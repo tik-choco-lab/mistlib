@@ -68,7 +68,7 @@
     </p>
     <div class="copy">
       <code id="install-cmd">npm install @tik-choco/mistlib</code>
-      <button class="btn" id="copy-btn" type="button" data-copied-label="已复制">复制</button>
+      <button class="btn" id="copy-btn" type="button" data-copy-target="install-cmd" data-copied-label="已复制">复制</button>
     </div>
     <div class="cta">
       <a class="btn btn-primary" href="https://github.com/tik-choco-lab/mistlib/blob/main/README.zh.md">文档</a>
@@ -133,7 +133,12 @@
 
   <section id="quickstart">
     <h2>快速入门</h2>
-<pre><code>import init, {
+<div class="code-sample">
+  <div class="code-sample-bar">
+    <span class="copy-status" id="sample-copy-status" role="status" aria-live="polite"></span>
+    <button class="btn" id="copy-sample-btn" type="button" data-copy-target="quickstart-code" data-copy-status="sample-copy-status" data-copied-label="已复制" data-copied-message="代码已复制到剪贴板。" data-failed-message="无法复制。请选中代码后手动复制。" aria-label="复制快速开始代码">复制</button>
+  </div>
+<pre><code id="quickstart-code">import init, {
   init_with_config, join_room, update_position, send_message,
   register_event_callback, MistEvent, Delivery,
 } from "@tik-choco/mistlib";
@@ -177,6 +182,7 @@ register_event_callback((eventType, fromId, payload, roomId) =&gt; {
 });
 
 join_room(room);</code></pre>
+</div>
     <p class="note">
       在两个浏览器标签页中运行示例。第一个标签页使用 <code>alice</code> 作为节点 ID，
       第二个标签页将 <code>init_with_config</code> 的第一个参数改为 <code>bob</code>。
