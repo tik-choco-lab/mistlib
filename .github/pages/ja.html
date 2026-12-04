@@ -205,14 +205,15 @@ join_room(room);</code></pre>
         <thead><tr><th>用途</th><th>入手方法</th></tr></thead>
         <tbody>
           <tr><td>バンドルする Web アプリ</td><td><code>npm install @tik-choco/mistlib</code></td></tr>
-          <tr><td>ビルド不要</td><td><code>https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@__NPM_VERSION__/mistlib_wasm.js</code></td></tr>
           <tr><td>最新ビルド（このサイト）</td><td><code>./pkg/mistlib_wasm.js</code></td></tr>
           <tr><td>Unity, C/C++, Python</td><td><a href="https://github.com/tik-choco-lab/mistlib/releases/latest">リリースからネイティブライブラリを入手</a></td></tr>
         </tbody>
       </table>
     </div>
-    <p class="note">
+    <p class="note" id="pin-version">
       <strong>バージョンを固定してください。</strong> このサイトの URL はリリースごとに最新ビルドを指します。オーバーレイの通信プロトコルはリリース間で変わる可能性があるため、同じ環境内のすべてのピアで同じプロトコルを使ってください。
+      <br>ビルドせずに使う場合は、次の URL からインポートしてください。
+      <code>https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@__NPM_VERSION__/mistlib_wasm.js</code>
     </p>
   </section>
 

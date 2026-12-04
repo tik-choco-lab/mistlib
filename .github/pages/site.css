@@ -209,6 +209,7 @@ tr:last-child td { border-bottom: 0; }
   border-radius: var(--radius-m);
 }
 .note strong { color: var(--text); }
+#pin-version code { overflow-wrap: anywhere; }
 
 .scroller { overflow-x: auto; }
 

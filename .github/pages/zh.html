@@ -205,14 +205,15 @@ join_room(room);</code></pre>
         <thead><tr><th>用途</th><th>获取方式</th></tr></thead>
         <tbody>
           <tr><td>使用打包工具的 Web 应用</td><td><code>npm install @tik-choco/mistlib</code></td></tr>
-          <tr><td>无需构建</td><td><code>https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@__NPM_VERSION__/mistlib_wasm.js</code></td></tr>
           <tr><td>最新构建（本站）</td><td><code>./pkg/mistlib_wasm.js</code></td></tr>
           <tr><td>Unity, C/C++, Python</td><td><a href="https://github.com/tik-choco-lab/mistlib/releases/latest">从发布页面获取原生库</a></td></tr>
         </tbody>
       </table>
     </div>
-    <p class="note">
+    <p class="note" id="pin-version">
       <strong>请固定版本。</strong> 本站的 URL 会随每次发布指向最新构建。覆盖网络的通信协议可能随版本变化，同一部署中的所有节点必须使用相同的协议。
+      <br>无需构建时，请从以下 URL 导入：
+      <code>https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@__NPM_VERSION__/mistlib_wasm.js</code>
     </p>
   </section>
 
