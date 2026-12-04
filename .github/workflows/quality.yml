@@ -248,7 +248,9 @@ jobs:
   browser:
     needs: [wasm, native]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Six WAN fetches can take up to four minutes each, in addition to
+    # browser setup, the other scenarios, and artifact upload.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
