@@ -1531,6 +1531,12 @@ async fn bootstrap_stalled_transport() -> (
     (transport, signaler, relay_rx)
 }
 
+/// How long the bootstrap backpressure tests wait for cleanup or cancellation
+/// to make progress. The stalled relay queue is only drained after the wait,
+/// so a regression blocks indefinitely; the generous bound only absorbs
+/// scheduling delays (the sweeper ticks every 10ms in tests) on loaded runs.
+const BACKPRESSURE_PROGRESS_DEADLINE: Duration = Duration::from_secs(2);
+
 #[tokio::test]
 async fn bootstrap_backpressure_must_not_block_cleanup() {
     use crate::transports::webrtc::PENDING_CANDIDATE_UNRESERVED_TTL_MS;
@@ -1550,7 +1556,7 @@ async fn bootstrap_backpressure_must_not_block_cleanup() {
             std::time::Instant::now()
                 - Duration::from_millis(PENDING_CANDIDATE_UNRESERVED_TTL_MS + 1),
         );
-    let cleanup = timeout(Duration::from_millis(250), async {
+    let cleanup = timeout(BACKPRESSURE_PROGRESS_DEADLINE, async {
         while transport
             .pending_candidates
             .read()
@@ -1576,7 +1582,7 @@ async fn bootstrap_backpressure_must_not_prevent_sweeper_cancellation() {
     let retained_map = std::sync::Arc::downgrade(&transport.pending_candidates);
     transport.stop_session_sweeper();
     drop(transport);
-    let stopped = timeout(Duration::from_millis(250), async {
+    let stopped = timeout(BACKPRESSURE_PROGRESS_DEADLINE, async {
         while retained_map.upgrade().is_some() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -1588,7 +1594,7 @@ async fn bootstrap_backpressure_must_not_prevent_sweeper_cancellation() {
         stopped.is_ok(),
         "cancelled sweeper retains session maps while publish is blocked"
     );
-    timeout(Duration::from_millis(250), async {
+    timeout(BACKPRESSURE_PROGRESS_DEADLINE, async {
         while signaler.send_order.try_lock().is_err() {
             tokio::task::yield_now().await;
         }
