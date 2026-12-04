@@ -6,6 +6,27 @@
       try { localStorage.setItem('mistlib:theme', dark ? 'light' : 'dark'); } catch (e) {}
     });
 
+    var lastOpened = document.getElementById('last-opened-app');
+    var lastOpenedLink = lastOpened.querySelector('a');
+    var lastOpenedKey = 'mistlib:last-opened-app';
+    var savedApp;
+    try { savedApp = localStorage.getItem(lastOpenedKey); } catch (e) {}
+
+    function showLastOpened(app) {
+      lastOpenedLink.href = app.href;
+      lastOpenedLink.textContent = app.textContent;
+      lastOpened.hidden = false;
+    }
+
+    document.querySelectorAll('#apps .app-chip').forEach(function (app) {
+      var appId = app.getAttribute('href');
+      if (appId === savedApp) { showLastOpened(app); }
+      app.addEventListener('click', function () {
+        try { localStorage.setItem(lastOpenedKey, appId); } catch (e) { return; }
+        showLastOpened(app);
+      });
+    });
+
     // Each copy button names the element to copy (data-copy-target) and, optionally,
     // a live region (data-copy-status) that announces the result to screen readers.
     // textContent yields the plain code, so entities such as &gt; are copied as ">".
