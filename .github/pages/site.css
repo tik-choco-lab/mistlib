@@ -184,6 +184,7 @@ td { color: var(--text-muted); }
 tr:last-child td { border-bottom: 0; }
 
 /* ---------- app chips ---------- */
+#apps { scroll-margin-top: var(--space-2); }
 .apps { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .app-chip {
   display: inline-flex; align-items: center; gap: var(--space-2);
