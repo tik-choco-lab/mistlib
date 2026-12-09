@@ -89,6 +89,18 @@ impl ReorderBuffer {
         }
     }
 
+    /// True when `accept(from, seq, ..)` would take the "sender counter restart"
+    /// re-baseline branch: `seq == 1` from a source this buffer has already
+    /// advanced past seq 1 for. Lets the caller reset its own outgoing counter
+    /// toward the restarted peer.
+    pub fn is_sender_restart(&self, from: &NodeId, seq: u64) -> bool {
+        seq == 1
+            && self
+                .sources
+                .get(from)
+                .is_some_and(|state| state.next_expected > 1)
+    }
+
     /// Accepts an inbound message and returns the messages now deliverable, in order.
     pub fn accept(
         &mut self,

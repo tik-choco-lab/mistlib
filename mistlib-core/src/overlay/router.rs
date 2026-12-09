@@ -103,10 +103,32 @@ impl OverlayRouter {
         seq: u64,
         content: MessageContent,
     ) -> Vec<MessageContent> {
-        self.reorder_buffer
-            .lock()
-            .expect("reorder_buffer lock poisoned")
-            .accept(from, seq, content)
+        let (restarted, delivered) = {
+            let mut buffer = self
+                .reorder_buffer
+                .lock()
+                .expect("reorder_buffer lock poisoned");
+            (
+                buffer.is_sender_restart(from, seq),
+                buffer.accept(from, seq, content),
+            )
+        };
+        if restarted {
+            // The peer restarted under the same `NodeId` (its counter is back
+            // at 1). Our counter toward it still belongs to the dead session,
+            // so our next message would be seq N+1 into its fresh reorder
+            // buffer (expecting 1) and be held until the gap timeout. Start a
+            // new stream; the receiver treats seq 1 as a sender re-baseline.
+            self.seq_counters
+                .lock()
+                .expect("seq_counters lock poisoned")
+                .remove(from);
+            tracing::info!(
+                "[Reorder] peer {} restarted its sequence stream; reset outgoing counter",
+                from
+            );
+        }
+        delivered
     }
 
     /// Flushes any per-source reorder gaps that have been open past the gap
@@ -242,6 +264,67 @@ mod tests {
             hop_count,
             content: crate::signaling::MessageContent::Raw(bytes::Bytes::from_static(b"payload")),
         }
+    }
+
+    fn next_ordered_seq(router: &OverlayRouter, to: &NodeId) -> crate::overlay::OverlayEnvelope {
+        let crate::action::OverlayAction::SendMessage { data, .. } = router.wrap_data(
+            to,
+            bytes::Bytes::from_static(b"payload"),
+            crate::types::DeliveryMethod::ReliableOrdered,
+        ) else {
+            panic!("wrap_data must produce SendMessage");
+        };
+        crate::overlay::wire::deserialize(&data).expect("decode envelope")
+    }
+
+    fn raw_request() -> crate::signaling::MessageContent {
+        crate::signaling::MessageContent::Raw(bytes::Bytes::from_static(b"req"))
+    }
+
+    /// A peer that restarts under the same `NodeId` (a short-lived CLI reusing a
+    /// fixed node id) restarts its per-destination counter at 1 while this
+    /// node's counter toward it keeps counting. Without a reset, the first
+    /// response is seq N+1 into the restarted peer's fresh reorder buffer
+    /// (expecting 1), which holds it until the gap timeout -- longer than a
+    /// short-lived caller waits -- so every request times out.
+    #[test]
+    fn restarted_peer_seq_one_resets_our_counter_toward_it() {
+        let server = router();
+        let peer = NodeId("restarting-cli".to_string());
+
+        // First run: the peer sends request seq 1, we answer; both advance.
+        assert_eq!(server.reorder_inbound(&peer, 1, raw_request()).len(), 1);
+        for expected in 1..=3 {
+            assert_eq!(next_ordered_seq(&server, &peer).seq, expected);
+        }
+
+        // The peer process restarts: its counter is back at 1.
+        assert_eq!(server.reorder_inbound(&peer, 1, raw_request()).len(), 1);
+
+        // Our reply must now start a fresh stream, deliverable immediately by
+        // the restarted peer's fresh reorder state.
+        let reply = next_ordered_seq(&server, &peer);
+        assert_eq!(reply.seq, 1, "counter toward a restarted peer must reset");
+        let restarted_peer = router();
+        assert_eq!(
+            restarted_peer
+                .reorder_inbound(&reply.from, reply.seq, reply.content)
+                .len(),
+            1,
+            "first reply to a restarted peer must not be held in its reorder buffer"
+        );
+    }
+
+    #[test]
+    fn first_seq_one_from_new_source_does_not_reset_our_counter() {
+        let server = router();
+        let peer = NodeId("fresh-peer".to_string());
+        assert_eq!(next_ordered_seq(&server, &peer).seq, 1);
+        assert_eq!(next_ordered_seq(&server, &peer).seq, 2);
+        // A first-ever seq 1 from this source (we never received from it) is
+        // not evidence of a restart; our existing outgoing stream continues.
+        assert_eq!(server.reorder_inbound(&peer, 1, raw_request()).len(), 1);
+        assert_eq!(next_ordered_seq(&server, &peer).seq, 3);
     }
 
     #[test]
