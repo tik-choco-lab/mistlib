@@ -25,6 +25,12 @@ const SEQ_COUNTER_MAX_DESTINATIONS: usize = 1024;
 struct SeqCounter {
     value: u64,
     last_used: web_time::Instant,
+    /// This stream was restarted (link teardown or peer restart) and no
+    /// sequenced message from the peer has arrived since. A peer seq 1 seen
+    /// in this state is the peer's side of the same restart, not a new one,
+    /// so it must not restart our stream again (otherwise two peers that both
+    /// restart keep resetting each other and every message becomes seq 1).
+    restarted: bool,
 }
 
 pub struct OverlayRouter {
@@ -89,6 +95,7 @@ impl OverlayRouter {
         let counter = counters.entry(to.clone()).or_insert(SeqCounter {
             value: 0,
             last_used: now,
+            restarted: false,
         });
         counter.value = seq;
         counter.last_used = now;
@@ -113,20 +120,32 @@ impl OverlayRouter {
                 buffer.accept(from, seq, content),
             )
         };
-        if restarted {
-            // The peer restarted under the same `NodeId` (its counter is back
-            // at 1). Our counter toward it still belongs to the dead session,
-            // so our next message would be seq N+1 into its fresh reorder
-            // buffer (expecting 1) and be held until the gap timeout. Start a
-            // new stream; the receiver treats seq 1 as a sender re-baseline.
-            self.seq_counters
-                .lock()
-                .expect("seq_counters lock poisoned")
-                .remove(from);
-            tracing::info!(
-                "[Reorder] peer {} restarted its sequence stream; reset outgoing counter",
-                from
-            );
+        if seq == 0 {
+            return delivered;
+        }
+        let mut counters = self
+            .seq_counters
+            .lock()
+            .expect("seq_counters lock poisoned");
+        if let Some(counter) = counters.get_mut(from) {
+            if restarted && !counter.restarted {
+                // The peer restarted under the same `NodeId` (its counter is
+                // back at 1). Our counter toward it still belongs to the dead
+                // session, so our next message would be seq N+1 into its fresh
+                // reorder buffer (expecting 1) and be held until the gap
+                // timeout. Start a new stream; the receiver treats seq 1 as a
+                // sender re-baseline.
+                counter.value = 0;
+                counter.restarted = true;
+                tracing::info!(
+                    "[Reorder] peer {} restarted its sequence stream; reset outgoing counter",
+                    from
+                );
+            } else {
+                // Either ordinary traffic, or the peer's seq 1 answering a
+                // restart we already made: our current stream stands.
+                counter.restarted = false;
+            }
         }
         delivered
     }
@@ -228,7 +247,9 @@ impl OverlayRouter {
             .lock()
             .expect("seq_counters lock poisoned");
         for id in ids {
-            if counters.remove(&id).is_some() {
+            if let Some(counter) = counters.get_mut(&id) {
+                counter.value = 0;
+                counter.restarted = true;
                 tracing::debug!(
                     "[Reorder] direct link to {} ended; reset outgoing counter",
                     id
@@ -417,6 +438,108 @@ mod tests {
         assert_eq!(next_ordered_seq(&server, &peer).seq, 1);
     }
 
+    fn named_router(id: &str) -> OverlayRouter {
+        OverlayRouter::new(
+            &Config::new_default(),
+            Arc::new(Mutex::new(NodeStore::new())),
+            NodeId(id.to_string()),
+        )
+    }
+
+    /// Sends one ordered message `from -> to` and returns (seq, delivered count).
+    fn exchange(from: &OverlayRouter, to: &OverlayRouter) -> (u64, usize) {
+        let env = next_ordered_seq(from, &to.local_node_id);
+        let delivered = to.reorder_inbound(&env.from, env.seq, env.content).len();
+        (env.seq, delivered)
+    }
+
+    /// Both sides see the link torn down (no process restart) and both reset
+    /// their stream. Each side's seq 1 then looks like a restart to the other;
+    /// that must not reset the other side again, or a request/response pair
+    /// keeps resetting each other and every message stays seq 1 forever.
+    #[test]
+    fn mutual_link_reset_converges_instead_of_ping_ponging() {
+        let a = named_router("a");
+        let b = named_router("b");
+        a.sync_connected_nodes(&HashSet::from([b.local_node_id.clone()]));
+        b.sync_connected_nodes(&HashSet::from([a.local_node_id.clone()]));
+        for _ in 0..3 {
+            assert_eq!(exchange(&a, &b).1, 1);
+            assert_eq!(exchange(&b, &a).1, 1);
+        }
+
+        a.sync_connected_nodes(&HashSet::new());
+        b.sync_connected_nodes(&HashSet::new());
+
+        assert_eq!(exchange(&a, &b), (1, 1));
+        assert_eq!(exchange(&b, &a), (1, 1));
+        for expected in 2..=4 {
+            assert_eq!(exchange(&a, &b), (expected, 1));
+            assert_eq!(exchange(&b, &a), (expected, 1));
+        }
+    }
+
+    /// The peer restarted and this node noticed the teardown, so it speaks
+    /// first with seq 1. The restarted peer's own first seq 1 is the other half
+    /// of that restart and must not reset this node's new stream again.
+    #[test]
+    fn restarted_peer_answering_our_new_stream_converges() {
+        let server = named_router("server");
+        let old_peer = named_router("peer");
+        server.sync_connected_nodes(&HashSet::from([old_peer.local_node_id.clone()]));
+        for _ in 0..3 {
+            exchange(&old_peer, &server);
+            exchange(&server, &old_peer);
+        }
+
+        server.sync_connected_nodes(&HashSet::new());
+        let peer = named_router("peer");
+
+        assert_eq!(exchange(&server, &peer), (1, 1));
+        assert_eq!(exchange(&peer, &server), (1, 1));
+        for expected in 2..=4 {
+            assert_eq!(exchange(&server, &peer), (expected, 1));
+            assert_eq!(exchange(&peer, &server), (expected, 1));
+        }
+    }
+
+    /// Only one side noticed the teardown (the other missed a quick
+    /// teardown/reconnect between two snapshots). Both directions still settle
+    /// on a single new stream each.
+    #[test]
+    fn one_sided_link_reset_converges() {
+        let a = named_router("a");
+        let b = named_router("b");
+        a.sync_connected_nodes(&HashSet::from([b.local_node_id.clone()]));
+        for _ in 0..3 {
+            exchange(&a, &b);
+            exchange(&b, &a);
+        }
+
+        a.sync_connected_nodes(&HashSet::new());
+
+        assert_eq!(exchange(&a, &b), (1, 1));
+        assert_eq!(exchange(&b, &a), (1, 1));
+        for expected in 2..=4 {
+            assert_eq!(exchange(&a, &b), (expected, 1));
+            assert_eq!(exchange(&b, &a), (expected, 1));
+        }
+    }
+
+    /// A peer that restarts twice under the same `NodeId` resets our stream
+    /// each time, once it has spoken since our previous reset.
+    #[test]
+    fn repeated_peer_restarts_each_reset_our_counter() {
+        let server = named_router("server");
+        for _run in 0..3 {
+            let peer = named_router("cli");
+            assert_eq!(exchange(&peer, &server), (1, 1));
+            assert_eq!(exchange(&server, &peer), (1, 1));
+            assert_eq!(exchange(&server, &peer), (2, 1));
+            assert_eq!(exchange(&peer, &server), (2, 1));
+        }
+    }
+
     #[test]
     fn first_seq_one_from_new_source_does_not_reset_our_counter() {
         let server = router();
@@ -554,6 +677,7 @@ mod tests {
             SeqCounter {
                 value: 250,
                 last_used: web_time::Instant::now(),
+                restarted: false,
             },
         );
         let rejected = router.wrap_data_checked(

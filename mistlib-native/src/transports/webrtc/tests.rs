@@ -32,6 +32,7 @@ pub mod ice_restart;
 pub mod ice_servers;
 pub mod limits;
 pub mod message_size;
+pub mod peer_restart;
 pub mod pending_candidates;
 pub mod publish;
 pub mod reorder;
