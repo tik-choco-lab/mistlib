@@ -186,6 +186,9 @@ import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/
 > バージョンは必ず固定すること。オーバーレイの wire プロトコルはリリース間で変わりうるため、
 > ひとつのデプロイに参加するピアは全員同じバージョンである必要がある。
 
+公開中の npm・リリース・Unity・サンプルのどのバージョン同士が通信できるか、Unity Editor の Play Mode
+に関する制約は [COMPATIBILITY.md](COMPATIBILITY.md)（英語）にまとめている。
+
 Unity・Python・JavaScript のラッパーと動作するサンプルは
 [**mistlib-examples**](https://github.com/tik-choco-lab/mistlib-examples) にある。
 

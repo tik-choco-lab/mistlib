@@ -186,6 +186,9 @@ For engines and desktop apps, grab a native build from
 > Pin a version. The overlay wire protocol may change between releases, and every peer in a
 > deployment must run the same one.
 
+[COMPATIBILITY.md](COMPATIBILITY.md) lists which published npm, release, Unity and example versions
+can talk to each other, and the Unity Editor Play Mode constraints.
+
 Unity, Python and JavaScript wrappers with runnable samples live in
 [**mistlib-examples**](https://github.com/tik-choco-lab/mistlib-examples).
 
@@ -214,6 +217,11 @@ should use the `*_in_room` variants, which take a room id.
 
 The native library uses a C ABI with `(pointer, length)` pairs. Neighbor and node lists
 arrive as events. See [the native API](mistlib-native/src/ffi.rs) for room-scoped calls.
+
+Native `register_event_callback`, `register_event_callback_v2` and `register_log_callback` accept
+`NULL` to unregister (unreleased, after 0.8.0-beta.6). When the call returns, the previous callback
+is not running and will not be called again, so a host such as the Unity Editor can free it before
+a domain reload.
 
 Native `get_version` / `get_build_info` write into caller-owned buffers. If a buffer is too small,
 they copy nothing and return the required byte length, so a zero-length call can query the size.

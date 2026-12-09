@@ -64,21 +64,40 @@ pub fn init_and_join(id: String, signaling_url: String, room_id: String) {
     join_room(room_id);
 }
 
+/// Replaces the log callback. When this returns, the previous callback is no
+/// longer running on another thread and will not be called again, so the host
+/// may free it. See [`clear_log_callback`].
 pub fn register_log_callback(cb: LogCallback) {
-    let mut callback = ENGINE.log_callback.lock().unwrap();
-    *callback = Some(cb);
+    ENGINE.log_callback.set(Some(cb));
 }
 
+/// Unregisters the log callback, with the guarantee of [`register_log_callback`].
+pub fn clear_log_callback() {
+    ENGINE.log_callback.set(None);
+}
+
+/// Replaces the event callback. When this returns, the previous callback is
+/// no longer running on another thread and will not be called again, so the
+/// host may free it. See [`clear_event_callback`].
 pub fn register_event_callback(cb: EventCallback) {
-    let mut callback = ENGINE.global_callback.lock().unwrap();
-    *callback = Some(cb);
+    ENGINE.global_callback.set(Some(cb));
+}
+
+/// Unregisters the event callback, with the guarantee of [`register_event_callback`].
+pub fn clear_event_callback() {
+    ENGINE.global_callback.set(None);
 }
 
 /// v2 callback: same events as `register_event_callback`, tagged with the
 /// room_id they occurred in. Both fire if both are registered (SPEC-15 rule 7).
+/// Replacement has the same guarantee as `register_event_callback`.
 pub fn register_event_callback_v2(cb: EventCallbackV2) {
-    let mut callback = ENGINE.global_callback_v2.lock().unwrap();
-    *callback = Some(cb);
+    ENGINE.global_callback_v2.set(Some(cb));
+}
+
+/// Unregisters the v2 event callback, with the guarantee of [`register_event_callback`].
+pub fn clear_event_callback_v2() {
+    ENGINE.global_callback_v2.set(None);
 }
 
 pub fn register_raw_handler<F>(handler: F)

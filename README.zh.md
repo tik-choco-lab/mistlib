@@ -186,6 +186,9 @@ import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/
 > 请务必固定版本。覆盖网络的 wire 协议可能在版本之间发生变化，同一次部署中的所有节点
 > 必须运行相同版本。
 
+已发布的 npm、Release、Unity 和示例中哪些版本可以互相通信，以及 Unity Editor Play Mode 的限制，请参阅
+[COMPATIBILITY.md](COMPATIBILITY.md)（英文）。
+
 Unity、Python 和 JavaScript 的封装以及可运行的示例位于
 [**mistlib-examples**](https://github.com/tik-choco-lab/mistlib-examples)。
 

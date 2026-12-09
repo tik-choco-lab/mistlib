@@ -18,7 +18,16 @@ use tokio_util::sync::CancellationToken;
 /// building a session stack moved to `join_room` (see `build_session_context`
 /// below), so a room isn't constructed -- let alone started -- until someone
 /// actually joins one.
+///
+/// Re-initializing with a different node id first leaves every room, joined or
+/// still joining, because those sessions announce the previous id. A host that
+/// keeps the library loaded across runs (the Unity Editor across Play Mode
+/// sessions) would otherwise rejoin under the previous run's identity.
 pub(super) fn initialize(local_id: NodeId, signaling_url: String) {
+    let previous_id = ENGINE.self_id.lock().unwrap().clone();
+    if ENGINE.initialized.load(Ordering::Relaxed) && previous_id != local_id {
+        super::room::leave_room();
+    }
     set_local_id(local_id);
     set_signaling_url(signaling_url);
     ENGINE.initialized.store(true, Ordering::Relaxed);

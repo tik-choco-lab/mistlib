@@ -55,20 +55,39 @@ pub unsafe extern "C" fn join_room(room_ptr: *const u8, room_len: usize) {
 }
 
 #[no_mangle]
-pub extern "C" fn register_log_callback(cb: LogCallback) {
-    crate::app::register_log_callback(cb);
+/// Registers the log callback. Passing NULL unregisters it.
+///
+/// When this call returns, the previous callback is not running and will not
+/// be called again, so the host may free it (for example before a Unity
+/// domain reload). A callback that re-registers from inside its own
+/// invocation does not wait for itself.
+pub extern "C" fn register_log_callback(cb: Option<LogCallback>) {
+    match cb {
+        Some(cb) => crate::app::register_log_callback(cb),
+        None => crate::app::clear_log_callback(),
+    }
 }
 
 #[no_mangle]
-pub extern "C" fn register_event_callback(cb: EventCallback) {
-    crate::app::register_event_callback(cb);
+/// Registers the event callback. Passing NULL unregisters it, with the same
+/// guarantee as `register_log_callback`.
+pub extern "C" fn register_event_callback(cb: Option<EventCallback>) {
+    match cb {
+        Some(cb) => crate::app::register_event_callback(cb),
+        None => crate::app::clear_event_callback(),
+    }
 }
 
 #[no_mangle]
 /// v2: same events as `register_event_callback`, tagged with the room_id
 /// they occurred in (SPEC-15). If both v1 and v2 are registered, both fire.
-pub extern "C" fn register_event_callback_v2(cb: EventCallbackV2) {
-    crate::app::register_event_callback_v2(cb);
+/// Passing NULL unregisters it, with the same guarantee as
+/// `register_log_callback`.
+pub extern "C" fn register_event_callback_v2(cb: Option<EventCallbackV2>) {
+    match cb {
+        Some(cb) => crate::app::register_event_callback_v2(cb),
+        None => crate::app::clear_event_callback_v2(),
+    }
 }
 
 #[no_mangle]

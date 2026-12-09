@@ -298,7 +298,7 @@ pub(crate) mod tests {
             let (lock, _) = &*RUST_CALLBACK_STATE;
             lock.lock().unwrap().clear();
         }
-        *ENGINE.global_callback.lock().unwrap() = None;
+        ENGINE.global_callback.set(None);
         *ENGINE.rust_event_callback.lock().unwrap() = Some(Arc::new(|message_type, from, data| {
             if from != RUST_TEST_PEER {
                 return;
@@ -344,7 +344,7 @@ pub(crate) mod tests {
             state.seen.clear();
             state.block_next = true;
         }
-        *ENGINE.global_callback.lock().unwrap() = Some(blocking_test_callback);
+        ENGINE.global_callback.set(Some(blocking_test_callback));
 
         dispatch_event(
             EVENT_PEER_DISCONNECTED,
@@ -366,7 +366,7 @@ pub(crate) mod tests {
             .unwrap();
         let seen = std::mem::take(&mut state.seen);
         drop(state);
-        *ENGINE.global_callback.lock().unwrap() = None;
+        ENGINE.global_callback.set(None);
 
         assert_eq!(seen.len(), 5, "timed out waiting for queued FFI events");
         for index in 0..5u32 {

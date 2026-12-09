@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
 pub use crate::events::*;
+use crate::host_callback::HostCallback;
 pub use crate::logging::*;
 use crate::signaling::BootstrapSignaler;
 use crate::transports::LinkSelector;
@@ -150,11 +151,11 @@ impl SessionCtx {
 }
 
 pub struct MistEngine {
-    pub(crate) global_callback: Arc<StdMutex<Option<EventCallback>>>,
-    pub(crate) global_callback_v2: Arc<StdMutex<Option<EventCallbackV2>>>,
+    pub(crate) global_callback: Arc<HostCallback<EventCallback>>,
+    pub(crate) global_callback_v2: Arc<HostCallback<EventCallbackV2>>,
     pub(crate) rust_event_callback: Arc<StdMutex<Option<RustEventCallback>>>,
     pub(crate) event_dispatch_tx: mpsc::UnboundedSender<(u32, String, NodeId, Vec<u8>)>,
-    pub(crate) log_callback: StdMutex<Option<LogCallback>>,
+    pub(crate) log_callback: HostCallback<LogCallback>,
     /// Insertion-ordered registry of active per-room sessions. Join order is
     /// what the roomless legacy FFI surface (send_message/update_position/
     /// on_connected/...) falls back to when it isn't scoped to a room -- see
@@ -187,8 +188,8 @@ impl Default for MistEngine {
 
 impl MistEngine {
     pub fn new() -> Self {
-        let global_callback = Arc::new(StdMutex::new(None));
-        let global_callback_v2 = Arc::new(StdMutex::new(None));
+        let global_callback = Arc::new(HostCallback::new());
+        let global_callback_v2 = Arc::new(HostCallback::new());
         let rust_event_callback = Arc::new(StdMutex::new(None));
         let (event_dispatch_tx, event_dispatch_rx) = mpsc::unbounded_channel();
         spawn_event_dispatch_thread(
@@ -203,7 +204,7 @@ impl MistEngine {
             global_callback_v2,
             rust_event_callback,
             event_dispatch_tx,
-            log_callback: StdMutex::new(None),
+            log_callback: HostCallback::new(),
             sessions: StdRwLock::new(Vec::new()),
             config: StdMutex::new(Config::new_default()),
             runtime: Runtime::new().expect("Failed to create Tokio runtime"),
@@ -296,8 +297,8 @@ impl MistEngine {
 }
 
 fn spawn_event_dispatch_thread(
-    global_callback: Arc<StdMutex<Option<EventCallback>>>,
-    global_callback_v2: Arc<StdMutex<Option<EventCallbackV2>>>,
+    global_callback: Arc<HostCallback<EventCallback>>,
+    global_callback_v2: Arc<HostCallback<EventCallbackV2>>,
     rust_event_callback: Arc<StdMutex<Option<RustEventCallback>>>,
     mut rx: mpsc::UnboundedReceiver<(u32, String, NodeId, Vec<u8>)>,
 ) {
@@ -307,20 +308,10 @@ fn spawn_event_dispatch_thread(
                 cb(message_type, from.0.clone(), data.clone());
             }
 
-            let v1 = *global_callback.lock().unwrap();
-            let v2 = *global_callback_v2.lock().unwrap();
-
-            if v1.is_none() && v2.is_none() {
-                if matches!(message_type, EVENT_PEER_CONNECTED | EVENT_PEER_DISCONNECTED) {
-                    tracing::debug!(
-                        "dropping FFI join/leave event for {from}: no callback registered"
-                    );
-                }
-                mistlib_core::stats::STATS.add_dropped_ffi_event();
-                continue;
-            }
-
-            if let Some(cb) = v1 {
+            // Each slot is read at call time, so a callback replaced or
+            // cleared by the host is never invoked after the replacement
+            // returns (see `HostCallback::set`).
+            let v1 = global_callback.call(|cb| {
                 // SAFETY: cb is a valid function pointer registered by the caller; from and data
                 // are owned by this dispatch thread and remain alive for the duration of the call.
                 unsafe {
@@ -332,8 +323,8 @@ fn spawn_event_dispatch_thread(
                         data.len(),
                     );
                 }
-            }
-            if let Some(cb) = v2 {
+            });
+            let v2 = global_callback_v2.call(|cb| {
                 // SAFETY: same as above, plus room_id is owned by this dispatch thread and
                 // remains alive for the duration of the call.
                 unsafe {
@@ -347,6 +338,15 @@ fn spawn_event_dispatch_thread(
                         data.len(),
                     );
                 }
+            });
+
+            if !v1 && !v2 {
+                if matches!(message_type, EVENT_PEER_CONNECTED | EVENT_PEER_DISCONNECTED) {
+                    tracing::debug!(
+                        "dropping FFI join/leave event for {from}: no callback registered"
+                    );
+                }
+                mistlib_core::stats::STATS.add_dropped_ffi_event();
             }
         }
     });

@@ -5,6 +5,7 @@ pub mod engine;
 pub mod error;
 pub mod events;
 pub mod ffi;
+pub(crate) mod host_callback;
 pub mod layers;
 pub mod logging;
 pub mod media;
@@ -15,11 +16,12 @@ pub mod storage;
 pub mod transports;
 
 pub use app::{
-    clear_raw_handler, get_config, get_connected_nodes, get_connected_nodes_async,
-    get_connection_state, get_connection_state_async, get_connection_state_value,
-    get_connection_state_value_async, get_room_connections, get_room_connections_async, get_stats,
-    init, init_and_join, init_with_config, join_room, leave_all_rooms, leave_room, leave_room_id,
-    publish_local_track, register_event_callback, register_event_callback_v2, register_local_track,
+    clear_event_callback, clear_event_callback_v2, clear_log_callback, clear_raw_handler,
+    get_config, get_connected_nodes, get_connected_nodes_async, get_connection_state,
+    get_connection_state_async, get_connection_state_value, get_connection_state_value_async,
+    get_room_connections, get_room_connections_async, get_stats, init, init_and_join,
+    init_with_config, join_room, leave_all_rooms, leave_room, leave_room_id, publish_local_track,
+    register_event_callback, register_event_callback_v2, register_local_track,
     register_log_callback, register_media_feedback_handler, register_media_packet_handler,
     register_media_track_ended_handler, register_media_track_handler,
     register_media_track_handler_async, register_raw_handler, remove_local_track, request_keyframe,

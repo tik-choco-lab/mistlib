@@ -70,43 +70,65 @@ pub(super) fn join_room(room_id: String) {
 }
 
 async fn run_join(room_id: String) {
-    let local_id = ENGINE.self_id.lock().unwrap().clone();
-    let ctx = build_session_context(room_id.clone(), local_id).await;
-    ENGINE.insert_session(room_id.clone(), ctx.clone()).await;
-    let result = ENGINE.start_session(&ctx).await;
-    complete_join(ctx, result).await;
+    loop {
+        let local_id = ENGINE.self_id.lock().unwrap().clone();
+        let ctx = build_session_context(room_id.clone(), local_id.clone()).await;
+        ENGINE.insert_session(room_id.clone(), ctx.clone()).await;
+        let result = ENGINE.start_session(&ctx).await;
+        if complete_join(ctx, &local_id, result).await == JoinOutcome::Done {
+            return;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum JoinOutcome {
+    Done,
+    /// The node id changed while the session was being built, and the room
+    /// was joined again since. The stale session was removed and the
+    /// reservation kept, so the caller rebuilds under the current id.
+    Rebuild,
 }
 
 async fn complete_join(
     ctx: Arc<SessionCtx>,
+    built_for: &NodeId,
     result: crate::error::Result<
         tokio::sync::mpsc::UnboundedReceiver<mistlib_core::transport::NetworkEvent>,
     >,
-) {
+) -> JoinOutcome {
     let room_id = ctx.room_id.clone();
     let failure = {
         let mut joins = JOINS.lock().unwrap();
+        let cancelled = joins.0[&room_id];
+        let stale = *ENGINE.self_id.lock().unwrap() != *built_for;
         match result {
-            Ok(network_rx) if !joins.0[&room_id] => {
+            _ if stale && !cancelled => None,
+            Ok(network_rx) if !cancelled => {
                 joins.0.remove(&room_id);
                 ENGINE.spawn_background_loops(ctx.clone());
                 room_event(EVENT_ROOM_JOINED, &room_id, &[]);
                 ENGINE.runtime.spawn(async move {
                     ENGINE.process_network_events(network_rx, ctx).await;
                 });
-                return;
+                return JoinOutcome::Done;
             }
-            Ok(_) => "join cancelled by leave".to_string(),
-            Err(err) => err.to_string(),
+            Ok(_) => Some("join cancelled by leave".to_string()),
+            Err(err) => Some(err.to_string()),
         }
     };
-    // A failed/cancelled startup never became usable: clean it up and report
-    // JOIN_FAILED, with no ROOM_LEFT (the same rule as wasm's build path).
+    // A failed/cancelled/stale startup never became usable: clean it up. A
+    // failure reports JOIN_FAILED, with no ROOM_LEFT (the same rule as wasm's
+    // build path).
     ENGINE.remove_session(&room_id).await;
     teardown(&ctx).await;
+    let Some(failure) = failure else {
+        return JoinOutcome::Rebuild;
+    };
     let mut joins = JOINS.lock().unwrap();
     joins.0.remove(&room_id);
     room_event(EVENT_ROOM_JOIN_FAILED, &room_id, failure.as_bytes());
+    JoinOutcome::Done
 }
 
 async fn reannounce(ctx: &SessionCtx) {
@@ -244,9 +266,11 @@ mod tests {
                     return (event.0, event.2);
                 }
             };
+            let me = ENGINE.self_id.lock().unwrap().clone();
             let ctx = prepare().await;
             complete_join(
                 ctx,
+                &me,
                 Err(crate::error::MistError::Network("startup failed".into())),
             )
             .await;
@@ -260,7 +284,7 @@ mod tests {
             let ctx = prepare().await;
             leave_room_id(room.to_string());
             let (_, network_rx) = tokio::sync::mpsc::unbounded_channel();
-            complete_join(ctx, Ok(network_rx)).await;
+            complete_join(ctx, &me, Ok(network_rx)).await;
             assert_eq!(
                 receive_room_event(),
                 (EVENT_ROOM_JOIN_FAILED, b"join cancelled by leave".to_vec())
@@ -269,7 +293,7 @@ mod tests {
 
             let ctx = prepare().await;
             let (_, network_rx) = tokio::sync::mpsc::unbounded_channel();
-            complete_join(ctx, Ok(network_rx)).await;
+            complete_join(ctx, &me, Ok(network_rx)).await;
             assert_eq!(receive_room_event(), (EVENT_ROOM_JOINED, vec![]));
             // Re-announcing an active room reports readiness again.
             let was_initialized = ENGINE.initialized.swap(true, Ordering::Relaxed);
@@ -292,6 +316,134 @@ mod tests {
                     break;
                 }
             }
+            *ENGINE.rust_event_callback.lock().unwrap() = None;
+        });
+    }
+
+    /// Collects room lifecycle events for `room` from the Rust event hook.
+    fn room_event_receiver(room: &'static str) -> std::sync::mpsc::Receiver<(u32, Vec<u8>)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *ENGINE.rust_event_callback.lock().unwrap() = Some(Arc::new(move |code, _, data| {
+            if matches!(
+                code,
+                EVENT_ROOM_JOINED | EVENT_ROOM_JOIN_FAILED | EVENT_ROOM_LEFT
+            ) || data == room.as_bytes()
+            {
+                let _ = tx.send((code, data));
+            }
+        }));
+        rx
+    }
+
+    /// Waits for a barrier queued behind earlier events and returns the room
+    /// lifecycle events that preceded it.
+    fn events_before_barrier(
+        rx: &std::sync::mpsc::Receiver<(u32, Vec<u8>)>,
+        room: &'static str,
+    ) -> Vec<(u32, Vec<u8>)> {
+        room_event(crate::events::EVENT_OVERLAY, room, room.as_bytes());
+        let mut seen = Vec::new();
+        loop {
+            let event = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            if event.0 == crate::events::EVENT_OVERLAY {
+                return seen;
+            }
+            seen.push(event);
+        }
+    }
+
+    #[test]
+    fn stale_pending_join_rebuilds_under_the_current_node_id() {
+        use crate::engine::tests::session_registry::{fake_session, REGISTRY_TEST_LOCK};
+        use crate::events::tests::TEST_LOCK;
+        let _callbacks = TEST_LOCK.lock().unwrap();
+        ENGINE.runtime.block_on(async {
+            let _registry = REGISTRY_TEST_LOCK.lock().await;
+            let room = "stale-identity-room";
+            let rx = room_event_receiver(room);
+            events_before_barrier(&rx, room);
+            let original_id = ENGINE.self_id.lock().unwrap().clone();
+            let old_id = NodeId("previous-play-session".into());
+            *ENGINE.self_id.lock().unwrap() = NodeId("next-play-session".into());
+
+            // The build started under the previous id, and the room was
+            // joined again after re-initialization (reservation not cancelled).
+            JOINS.lock().unwrap().reserve(room);
+            let ctx = fake_session(room);
+            assert!(ENGINE.insert_session(room.to_string(), ctx.clone()).await);
+            let (_, network_rx) = tokio::sync::mpsc::unbounded_channel();
+            assert_eq!(
+                complete_join(ctx, &old_id, Ok(network_rx)).await,
+                JoinOutcome::Rebuild
+            );
+            assert!(!ENGINE.has_session(room).await);
+            assert!(JOINS.lock().unwrap().0.contains_key(room));
+            assert_eq!(events_before_barrier(&rx, room), vec![]);
+
+            // If the room was left instead, the stale build is reported failed.
+            JOINS.lock().unwrap().cancel(room);
+            let ctx = fake_session(room);
+            assert!(ENGINE.insert_session(room.to_string(), ctx.clone()).await);
+            let (_, network_rx) = tokio::sync::mpsc::unbounded_channel();
+            assert_eq!(
+                complete_join(ctx, &old_id, Ok(network_rx)).await,
+                JoinOutcome::Done
+            );
+            assert!(!ENGINE.has_session(room).await);
+            assert!(!JOINS.lock().unwrap().0.contains_key(room));
+            assert_eq!(
+                events_before_barrier(&rx, room),
+                vec![(EVENT_ROOM_JOIN_FAILED, b"join cancelled by leave".to_vec())]
+            );
+
+            *ENGINE.self_id.lock().unwrap() = original_id;
+            *ENGINE.rust_event_callback.lock().unwrap() = None;
+        });
+    }
+
+    #[test]
+    fn reinitializing_with_a_new_node_id_leaves_rooms_of_the_previous_id() {
+        use crate::engine::tests::session_registry::{fake_session, REGISTRY_TEST_LOCK};
+        use crate::events::tests::TEST_LOCK;
+        let _callbacks = TEST_LOCK.lock().unwrap();
+        ENGINE.runtime.block_on(async {
+            let _registry = REGISTRY_TEST_LOCK.lock().await;
+            let room = "reinit-identity-room";
+            let rx = room_event_receiver(room);
+            events_before_barrier(&rx, room);
+            let original_id = ENGINE.self_id.lock().unwrap().clone();
+            let was_initialized = ENGINE.initialized.swap(true, Ordering::Relaxed);
+            let url = ENGINE.config.lock().unwrap().signaling_url.clone();
+            // Like the FFI, call from a thread outside the engine runtime.
+            let initialize = |id: NodeId, url: String| {
+                std::thread::spawn(move || super::super::init::initialize(id, url))
+                    .join()
+                    .unwrap()
+            };
+            let first = NodeId("first-play-session".into());
+            initialize(first.clone(), url.clone());
+            assert_eq!(events_before_barrier(&rx, room), vec![]);
+            assert!(
+                ENGINE
+                    .insert_session(room.to_string(), fake_session(room))
+                    .await
+            );
+
+            // Same id: the room stays joined.
+            initialize(first, url.clone());
+            assert!(ENGINE.has_session(room).await);
+            assert_eq!(events_before_barrier(&rx, room), vec![]);
+
+            // New id: rooms announced under the previous id are left.
+            initialize(NodeId("second-play-session".into()), url);
+            assert_eq!(
+                events_before_barrier(&rx, room),
+                vec![(EVENT_ROOM_LEFT, vec![])]
+            );
+            assert!(!ENGINE.has_session(room).await);
+
+            *ENGINE.self_id.lock().unwrap() = original_id;
+            ENGINE.initialized.store(was_initialized, Ordering::Relaxed);
             *ENGINE.rust_event_callback.lock().unwrap() = None;
         });
     }
