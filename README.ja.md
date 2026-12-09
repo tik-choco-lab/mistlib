@@ -15,8 +15,18 @@
 
 ## すぐ試す
 
-- [実行できるサンプル](https://github.com/tik-choco-lab/mistlib-examples#readme)
-- [5 分チュートリアル](#5-分チュートリアル)
+作りたいものに合う行から始めてください。どの方法も同じエンジンを使うため、バージョンとピア発見の設定をそろえれば、ブラウザー、Unity、ネイティブのピアが同じルームに参加できます。
+
+| やりたいこと | 始める場所 |
+| --- | --- |
+| インストールせずに 2 つのピアでメッセージを送り合う | [5 分チュートリアル](#5-分チュートリアル)。HTML ファイル 1 つとローカル Web サーバーで試せます |
+| ブラウザーで小規模なマルチプレイゲームを試作する | [P2P マルチプレイゲーム](#p2p-マルチプレイゲーム) |
+| Web アプリに MistLib を組み込む | npm またはバージョンを固定した CDN の URL から[導入](#導入) |
+| Unity で使う | 実験的な [mistlib-unity](https://github.com/tik-choco-lab/mistlib-unity#readme) パッケージ。Unity とブラウザー間のメッセージ交換は [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser) を参照 |
+| Python、C/C++、その他のエンジンで使う | [Releases](https://github.com/tik-choco-lab/mistlib/releases/latest) のネイティブライブラリと、[mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme) のラッパーとサンプル |
+| MistLib を使った完成アプリを見る | [mistlib を使っているもの](#mistlib-を使っているもの) |
+
+[MistNet](https://github.com/tik-choco-lab/mistnet) を使っていた場合: MistNet は以前の Unity 専用ライブラリです。MistLib はその後に作られた、ブラウザーとネイティブアプリにも対応するライブラリです。新しいプロジェクトでは MistLib を使ってください。
 
 MistLib は、メッセージング、共有ストレージ、メディアを使った P2P アプリを開発するための Rust ライブラリです。ブラウザ向けには WebAssembly、ゲームエンジンやデスクトップアプリ向けにはネイティブライブラリを提供します。ピアの発見には Nostr リレーを使うため、専用のシグナリングサーバーを運用する必要はありません。
 

@@ -28,5 +28,10 @@ Peers using Nostr need a common reachable relay for discovery. Default STUN help
 
 - [P2P multiplayer game example](https://github.com/tik-choco-lab/mistlib/blob/develop/README.md#p2p-multiplayer-games): Browser code that joins a room and exchanges player positions.
 - [API and configuration](https://github.com/tik-choco-lab/mistlib/blob/develop/README.md#api): Browser and native entry points, delivery modes, and NAT traversal.
-- [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme): Runnable examples and public demos.
+- [Quick start](https://github.com/tik-choco-lab/mistlib/blob/develop/README.md#quick-start): Which path to take for a browser tutorial, games, web apps, Unity, or native engines.
+- [Five-minute tutorial](https://github.com/tik-choco-lab/mistlib/blob/develop/README.md#five-minute-tutorial): A single HTML file that connects two peers and exchanges a message.
+- [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme): Runnable examples, Python, Web and Unity wrappers, and a Unity-to-browser sample.
+- [mistlib-unity](https://github.com/tik-choco-lab/mistlib-unity#readme): Experimental Unity Package Manager package for MistLib.
 - [Releases](https://github.com/tik-choco-lab/mistlib/releases): Versioned native libraries and Wasm bundles.
+
+MistNet is the earlier Unity-only library from the same organization. Use MistLib for new projects.

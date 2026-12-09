@@ -15,8 +15,18 @@
 
 ## 快速试用
 
-- [可运行的示例](https://github.com/tik-choco-lab/mistlib-examples#readme)
-- [五分钟教程](#五分钟教程)
+请从与你要构建的内容相符的一行开始。所有方式都使用同一个引擎，因此只要固定相同的版本和发现设置，浏览器、Unity 和原生节点就能加入同一个房间。
+
+| 你想要 | 从这里开始 |
+| --- | --- |
+| 无需安装，让两个节点互发消息 | [五分钟教程](#五分钟教程)：一个 HTML 文件加一个本地 Web 服务器 |
+| 在浏览器中制作小型多人游戏原型 | [P2P 多人游戏](#p2p-多人游戏) |
+| 在 Web 应用中使用 MistLib | 通过 npm 或固定版本的 CDN 地址[安装](#安装) |
+| 使用 Unity | 实验性的 [mistlib-unity](https://github.com/tik-choco-lab/mistlib-unity#readme) 包。Unity 与浏览器之间收发消息请参阅 [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser) |
+| 使用 Python、C/C++ 或其他引擎 | [Releases](https://github.com/tik-choco-lab/mistlib/releases/latest) 中的原生库，以及 [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme) 中的封装和示例 |
+| 查看使用 MistLib 的成品应用 | [使用 mistlib 的应用](#使用-mistlib-的应用) |
+
+以前使用 [MistNet](https://github.com/tik-choco-lab/mistnet)？MistNet 是较早的仅支持 Unity 的库。MistLib 是之后推出的库，同时支持浏览器和原生应用，新项目请使用 MistLib。
 
 MistLib 是一个 Rust 库，用于构建支持消息传递、共享存储和媒体的 P2P 应用。它为浏览器提供 WebAssembly，为游戏引擎和桌面应用提供原生库。节点通过 Nostr 中继发现彼此，无需运维专用的信令服务器。
 

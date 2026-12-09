@@ -10,6 +10,11 @@ const documentation = {
   'ja.html': 'https://github.com/tik-choco-lab/mistlib/blob/main/README.ja.md',
   'zh.html': 'https://github.com/tik-choco-lab/mistlib/blob/main/README.zh.md',
 };
+const tutorial = {
+  'index.html': 'https://github.com/tik-choco-lab/mistlib#five-minute-tutorial',
+  'ja.html': 'https://github.com/tik-choco-lab/mistlib/blob/main/README.ja.md#5-分チュートリアル',
+  'zh.html': 'https://github.com/tik-choco-lab/mistlib/blob/main/README.zh.md#五分钟教程',
+};
 
 function attribute(tag, name) {
   return tag.match(new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i'))
@@ -49,8 +54,9 @@ function readPage(file) {
     throw new Error(`${file}: every section must have a unique ID`);
   }
   if (installCommand.length !== 1 || !installCommand[0] || !codeBlocks.length ||
-      versionLabel.length !== 1 || !versionLabel[0] || !externalHrefs.includes(documentation[file])) {
-    throw new Error(`${file}: missing or invalid install command, code block, version label, or documentation link`);
+      versionLabel.length !== 1 || !versionLabel[0] || !externalHrefs.includes(documentation[file]) ||
+      !externalHrefs.includes(tutorial[file])) {
+    throw new Error(`${file}: missing or invalid install command, code block, version label, documentation link, or tutorial link`);
   }
 
   if (!copyTargets.includes('install-cmd') || !copyTargets.includes('quickstart-code') ||
@@ -71,7 +77,8 @@ for (const file of ['ja.html', 'zh.html']) {
   const expected = {
     ...english,
     externalHrefs: english.externalHrefs
-      .map(href => href === documentation['index.html'] ? documentation[file] : href)
+      .map(href => href === documentation['index.html'] ? documentation[file]
+        : href === tutorial['index.html'] ? tutorial[file] : href)
       .sort(),
   };
   for (const field of Object.keys(expected)) {

@@ -15,8 +15,18 @@ English · [日本語](README.ja.md) · [简体中文](README.zh.md)
 
 ## Quick start
 
-- [Runnable examples](https://github.com/tik-choco-lab/mistlib-examples#readme)
-- [Five-minute tutorial](#five-minute-tutorial)
+Pick the row that matches what you are building. Every path runs the same engine, so browser, Unity and native peers can share a room when they pin the same version and discovery settings.
+
+| You want to | Start here |
+| --- | --- |
+| See two peers exchange a message, with no install | [Five-minute tutorial](#five-minute-tutorial): one HTML file and a local web server |
+| Prototype a small multiplayer game in the browser | [P2P multiplayer games](#p2p-multiplayer-games) |
+| Add MistLib to a web app | [Install](#install) from npm or a pinned CDN URL |
+| Build with Unity | The experimental [mistlib-unity](https://github.com/tik-choco-lab/mistlib-unity#readme) package. To message a browser from Unity, see [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser) |
+| Use Python, C/C++ or another engine | A native library from [Releases](https://github.com/tik-choco-lab/mistlib/releases/latest) and the wrappers and samples in [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme) |
+| See finished apps that use MistLib | [Built with mistlib](#built-with-mistlib) |
+
+Coming from [MistNet](https://github.com/tik-choco-lab/mistnet)? MistNet is the earlier Unity-only library. MistLib is the newer library and also covers browsers and native apps, so start new projects here.
 
 MistLib is a Rust library for building P2P applications with messaging, shared storage, and media. It ships as WebAssembly for browsers and as a native library for engines and desktop apps. Peers discover each other through Nostr relays without a dedicated signaling server.
 
