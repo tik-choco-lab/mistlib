@@ -170,11 +170,32 @@ impl OverlayRouter {
             .filter(|(_, state)| *state == ConnectionState::Connected)
             .map(|(id, _)| id.clone())
             .collect::<HashSet<_>>();
-        self.sync_connected_nodes(&connected);
+        let dropped = self.sync_routing_table(&connected);
+        // A peer in its reconnect grace (`Reconnecting`, e.g. an ICE restart)
+        // is the same session resuming: keep its stream so messages still in
+        // flight keep their order. Any other way of losing the link -- the
+        // session was torn down (including the transport's teardown on
+        // `SignalingType::Rejoin` when the peer restarted under the same
+        // `NodeId`) -- ends the stream.
+        let ended = dropped.into_iter().filter(|id| {
+            !connected_node_states
+                .iter()
+                .any(|(n, state)| n == id && *state == ConnectionState::Reconnecting)
+        });
+        self.reset_outgoing_streams(ended);
         connected
     }
 
+    /// Like [`Self::sync_connection_states`] for callers that only know the
+    /// connected set: every lost direct link ends the outgoing stream.
     pub fn sync_connected_nodes(&self, connected: &HashSet<NodeId>) {
+        let dropped = self.sync_routing_table(connected);
+        self.reset_outgoing_streams(dropped);
+    }
+
+    /// Applies the connected set to the routing table and returns the nodes
+    /// whose direct link was lost since the previous snapshot.
+    fn sync_routing_table(&self, connected: &HashSet<NodeId>) -> Vec<NodeId> {
         let mut rt = self
             .routing_table
             .lock()
@@ -183,9 +204,35 @@ impl OverlayRouter {
         for id in connected {
             rt.on_connected(id.clone());
         }
-        for id in previous {
-            if !connected.contains(&id) {
-                rt.on_disconnected(&id);
+        let dropped: Vec<NodeId> = previous
+            .into_iter()
+            .filter(|id| !connected.contains(id))
+            .collect();
+        for id in &dropped {
+            rt.on_disconnected(id);
+        }
+        dropped
+    }
+
+    /// Restarts our per-destination sequence stream toward `ids` at seq 1.
+    ///
+    /// When a peer restarts under the same `NodeId` and this node speaks
+    /// first, seq N+1 would land in the peer's fresh reorder buffer, which
+    /// expects seq 1, and be held until the gap timeout. Seq 1 is always accepted: the
+    /// receiver treats it as a sender re-baseline, the same path as LRU
+    /// counter eviction. Called after the routing-table lock is released so
+    /// the two locks never nest.
+    fn reset_outgoing_streams(&self, ids: impl IntoIterator<Item = NodeId>) {
+        let mut counters = self
+            .seq_counters
+            .lock()
+            .expect("seq_counters lock poisoned");
+        for id in ids {
+            if counters.remove(&id).is_some() {
+                tracing::debug!(
+                    "[Reorder] direct link to {} ended; reset outgoing counter",
+                    id
+                );
             }
         }
     }
@@ -313,6 +360,61 @@ mod tests {
             1,
             "first reply to a restarted peer must not be held in its reorder buffer"
         );
+    }
+
+    /// The restarted peer may not speak first (e.g. this node pushes to it as
+    /// soon as it reconnects). Losing the direct link to it must restart our
+    /// stream at seq 1 so its fresh reorder buffer delivers immediately.
+    #[test]
+    fn lost_direct_link_resets_our_counter_toward_that_peer() {
+        let server = router();
+        let peer = NodeId("restarting-peer".to_string());
+        let other = NodeId("still-connected".to_string());
+        server.sync_connected_nodes(&HashSet::from([peer.clone(), other.clone()]));
+        for expected in 1..=3 {
+            assert_eq!(next_ordered_seq(&server, &peer).seq, expected);
+        }
+        assert_eq!(next_ordered_seq(&server, &other).seq, 1);
+
+        // The stale connection to `peer` is torn down; `other` stays up.
+        server.sync_connected_nodes(&HashSet::from([other.clone()]));
+
+        let first = next_ordered_seq(&server, &peer);
+        assert_eq!(first.seq, 1, "counter toward a dropped peer must reset");
+        let restarted_peer = router();
+        assert_eq!(
+            restarted_peer
+                .reorder_inbound(&first.from, first.seq, first.content)
+                .len(),
+            1,
+            "first message to a restarted peer must not be held in its reorder buffer"
+        );
+        assert_eq!(
+            next_ordered_seq(&server, &other).seq,
+            2,
+            "peers that stay connected keep their stream"
+        );
+    }
+
+    /// A reconnect grace (ICE restart) is the same session resuming; resetting
+    /// there could let seq 1 overtake older messages still in flight.
+    #[test]
+    fn reconnect_grace_keeps_our_counter_but_teardown_resets_it() {
+        let server = router();
+        let peer = NodeId("blipping-peer".to_string());
+        server.sync_connection_states(&[(peer.clone(), ConnectionState::Connected)]);
+        assert_eq!(next_ordered_seq(&server, &peer).seq, 1);
+        assert_eq!(next_ordered_seq(&server, &peer).seq, 2);
+
+        server.sync_connection_states(&[(peer.clone(), ConnectionState::Reconnecting)]);
+        assert_eq!(next_ordered_seq(&server, &peer).seq, 3);
+
+        server.sync_connection_states(&[(peer.clone(), ConnectionState::Connected)]);
+        assert_eq!(next_ordered_seq(&server, &peer).seq, 4);
+
+        // Torn down (e.g. on Rejoin), then a fresh session starts connecting.
+        server.sync_connection_states(&[(peer.clone(), ConnectionState::Connecting)]);
+        assert_eq!(next_ordered_seq(&server, &peer).seq, 1);
     }
 
     #[test]
