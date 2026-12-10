@@ -29,7 +29,7 @@ a project.
 
 | You run | Peer that matches | Peer that does not match |
 | --- | --- | --- |
-| Browser [five-minute tutorial](README.md#five-minute-tutorial) (CDN `0.8.0-beta.6`) | Another tab or device running the tutorial; the mistlib-examples web demos; the mistlib-examples Unity or Python wrapper after `just fetch 0.8.0-beta.6` | npm `latest` (`0.7.3`); the mistlib-unity package (`0.7.1`) |
+| Browser [five-minute tutorial](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/) or the README [single-file example](README.md#single-file-example) (CDN `0.8.0-beta.6`) | Another tab or device running the same page (the two pages use different rooms and do not meet each other); the mistlib-examples web demos; the mistlib-examples Unity or Python wrapper after `just fetch 0.8.0-beta.6` | npm `latest` (`0.7.3`); the mistlib-unity package (`0.7.1`) |
 | npm `latest` (`0.7.3`) | Native `v0.7.3` release libraries | The tutorial and mistlib-examples (`0.8.0-beta.6`); mistlib-unity (`0.7.1`) |
 | mistlib-unity `0.7.1` | Another Unity project on mistlib-unity `0.7.1`; native `v0.7.1` release libraries | Every current browser path (`0.7.3`, `0.8.0-beta.6`) |
 

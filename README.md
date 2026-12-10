@@ -17,10 +17,12 @@ English · [日本語](README.ja.md) · [简体中文](README.zh.md)
 
 Pick the row that matches what you are building. Every path runs the same engine, so browser, Unity and native peers can share a room when they pin the same version and discovery settings.
 
+The shortest path is read, try, then build: the article [How to build a P2P multiplayer browser game](https://tik-choco.com/en/p2p-multiplayer-game/), the hosted [five-minute tutorial](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/) and [game demo](https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/), then [Install](#install).
+
 | You want to | Start here |
 | --- | --- |
-| See two peers exchange a message, with no install | [Five-minute tutorial](#five-minute-tutorial): one HTML file and a local web server |
-| Prototype a small multiplayer game in the browser | [P2P multiplayer games](#p2p-multiplayer-games) |
+| See two peers exchange a message, with no install | The hosted [five-minute tutorial](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/): open the room link in a second tab or on another device and send a message. Then try the [shared board game demo](https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/) for up to four players |
+| Prototype a small multiplayer game in the browser | The [multiplayer guide](https://tik-choco-lab.github.io/mistlib-examples/examples/web/p2p-multiplayer.html) and the [P2P multiplayer games](#p2p-multiplayer-games) example below |
 | Add MistLib to a web app | [Install](#install) from npm or a pinned CDN URL |
 | Build with Unity | To message a browser, the [mistlib-examples Unity wrapper](https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser) (`MistEngine`, engine 0.8.0-beta.6). For Unity-only projects, the experimental [mistlib-unity](https://github.com/tik-choco-lab/mistlib-unity#readme) package (`MistClient`, engine 0.7.1). They load different engines and are not supported together; see [Unity packages](COMPATIBILITY.md#unity-packages) |
 | Use Python, C/C++ or another engine | A native library from [Releases](https://github.com/tik-choco-lab/mistlib/releases/latest) and the wrappers and samples in [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme) |
@@ -53,7 +55,7 @@ MistLib suits small-group matches and co-op games without a dedicated game serve
 - Competitive games requiring server-authoritative simulation or strong anti-cheat are a poor fit for a peer-only design. The game owns simulation, state validation, and authority.
 - The example requires a common reachable Nostr relay for discovery. Default STUN helps establish direct links. Restrictive NAT or firewalls can require a reachable TURN relay you configure. See [Troubleshooting direct peer connections](#troubleshooting-direct-peer-connections).
 
-Save this as `index.html` and serve it as in the [five-minute tutorial](#five-minute-tutorial). Open it in two tabs with different player IDs and a fresh shared invite code. Use the left and right arrow keys to change your position and see it update in the other tab. For public game demos, see [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme).
+Save this as `index.html` and serve it as in the [single-file example](#single-file-example). Open it in two tabs with different player IDs and a fresh shared invite code. Use the left and right arrow keys to change your position and see it update in the other tab. For public game demos, see [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme).
 
 ```html
 <!doctype html>
@@ -100,7 +102,10 @@ setInterval(() => {
 </script>
 ```
 
-## Five-minute tutorial
+## Single-file example
+
+<a id="five-minute-tutorial"></a>
+The hosted [five-minute tutorial](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/) needs only a browser. This section is the same idea as one HTML file you save and serve yourself, for when you want to read or change the code. It uses its own invite salt and room (`lobby`), so it does not meet the hosted tutorial or the demos.
 
 1. On each device, save the code below as `index.html` in its own directory. In that directory, run `python3 -m http.server 8000 --bind 127.0.0.1` and open `http://localhost:8000` in a modern browser. Start with two tabs on one device if that's easier.
 2. Enter `alice` on one device and `bob` on the other. Pick a fresh shared invite code and enter it on both. Both peers join `lobby` and use the default Nostr relay list.
@@ -160,18 +165,23 @@ try {
 
 ## Install
 
-The stable release channel is `latest`. The five-minute tutorial and mistlib-examples pin `0.8.0-beta.6` from the `beta` channel. Use the same version on both peers.
+Pick the version by which peers you need to reach. Every peer in a room must run the same version.
+
+| Channel | Version | Use it when |
+| --- | --- | --- |
+| `beta` | `0.8.0-beta.6` | Start here. Your app must talk to the hosted tutorial, the game demo, or the mistlib-examples Web, Python or Unity wrappers. The Web wrapper pair is `@tik-choco/mistlib-web@0.3.1-beta.7` |
+| `latest` | `0.7.3` | Every peer is your own app and you prefer the stable channel. It does not connect to the tutorial or the demos |
 
 ```sh
-npm install --save-exact @tik-choco/mistlib@0.7.3
-# Beta
 npm install --save-exact @tik-choco/mistlib@0.8.0-beta.6
+# Stable channel, does not connect to the tutorial or the demos
+npm install --save-exact @tik-choco/mistlib@0.7.3
 ```
 
-Stable CDN import for a browser module.
+CDN import for a browser module, on the same version as the tutorial.
 
 ```js
-import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.7.3/mistlib_wasm.js";
+import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.6/mistlib_wasm.js";
 ```
 
 For engines and desktop apps, grab a native build from
@@ -193,6 +203,19 @@ can talk to each other, and the Unity Editor Play Mode constraints.
 
 Unity, Python and JavaScript wrappers with runnable samples live in
 [**mistlib-examples**](https://github.com/tik-choco-lab/mistlib-examples).
+
+### Verified so far
+
+On one Linux PC (loopback, a local Nostr relay, no STUN or TURN), browser and native peers on the
+released 0.8.0-beta.6 connected and exchanged messages in every trial: 10 trials for each of four
+browser and native pairs here, and 100 per pair with the published Web wrapper in
+mistlib-examples. Rejoining or restarting under the same node ID delays the first messages by about
+8 seconds in every released version, so use a new node ID each time you join. A fix is on
+`develop` and not released yet.
+
+Not evaluated yet: two devices, real networks and NAT, public relays, TURN, the Unity Editor,
+Windows, macOS, and browsers other than Chromium. Details and how to rerun the checks are in
+[CONNECTIVITY.md](CONNECTIVITY.md) and [COMPATIBILITY.md](COMPATIBILITY.md).
 
 ## API
 

@@ -17,10 +17,12 @@
 
 请从与你要构建的内容相符的一行开始。所有方式都使用同一个引擎，因此只要固定相同的版本和发现设置，浏览器、Unity 和原生节点就能加入同一个房间。
 
+最短路径是“阅读 → 试用 → 集成”：先读文章《[如何制作 P2P 多人浏览器游戏](https://tik-choco.com/zh/p2p-multiplayer-game/)》，再用在线的[五分钟教程](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/)（英文、日文）和[游戏演示](https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/)试用，然后进入[安装](#安装)。
+
 | 你想要 | 从这里开始 |
 | --- | --- |
-| 无需安装，让两个节点互发消息 | [五分钟教程](#五分钟教程)：一个 HTML 文件加一个本地 Web 服务器 |
-| 在浏览器中制作小型多人游戏原型 | [P2P 多人游戏](#p2p-多人游戏) |
+| 无需安装，让两个节点互发消息 | 在线的[五分钟教程](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/)（英文、日文）：在另一个标签页或另一台设备上打开房间链接并发送消息。之后可以试试最多 4 人的[共享棋盘游戏演示](https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/) |
+| 在浏览器中制作小型多人游戏原型 | [多人游戏指南](https://tik-choco-lab.github.io/mistlib-examples/examples/web/p2p-multiplayer.html)（英文）和下面的 [P2P 多人游戏](#p2p-多人游戏)示例 |
 | 在 Web 应用中使用 MistLib | 通过 npm 或固定版本的 CDN 地址[安装](#安装) |
 | 使用 Unity | 要与浏览器收发消息，请使用 [mistlib-examples 的 Unity 封装](https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser)（`MistEngine`，引擎 0.8.0-beta.6）。仅在 Unity 之间通信时，可使用实验性的 [mistlib-unity](https://github.com/tik-choco-lab/mistlib-unity#readme) 包（`MistClient`，引擎 0.7.1）。两者加载的引擎不同，不支持互相通信，请参阅 [Unity 包](COMPATIBILITY.md#unity-packages) |
 | 使用 Python、C/C++ 或其他引擎 | [Releases](https://github.com/tik-choco-lab/mistlib/releases/latest) 中的原生库，以及 [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme) 中的封装和示例 |
@@ -53,7 +55,7 @@ MistLib 适用于无需专用游戏服务器的小规模对战或合作游戏。
 - 需要服务器权威模拟或强力反作弊的竞技游戏不适合纯 P2P 架构。游戏需要自行实现模拟、状态校验和权威判定。
 - 此示例依赖双方均可访问的 Nostr 中继发现对方。默认的 STUN 有助于建立直连。受限的 NAT 或防火墙可能需要配置可达的 TURN 中继。参见 [排查对等节点无法直连的问题](#排查对等节点无法直连的问题)。
 
-将以下代码保存为 `index.html`，按[五分钟教程](#五分钟教程)的方法提供页面。在两个标签页中输入不同的玩家 ID 和同一个新邀请码。用左右方向键改变位置，另一个标签页会显示更新。公开游戏演示见 [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme)。
+将以下代码保存为 `index.html`，按[单文件示例](#单文件示例)的方法提供页面。在两个标签页中输入不同的玩家 ID 和同一个新邀请码。用左右方向键改变位置，另一个标签页会显示更新。公开游戏演示见 [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme)。
 
 ```html
 <!doctype html>
@@ -100,7 +102,10 @@ setInterval(() => {
 </script>
 ```
 
-## 五分钟教程
+## 单文件示例
+
+<a id="五分钟教程"></a>
+在线的[五分钟教程](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/)只需要浏览器。本节把同样的内容做成一个 HTML 文件，供你自行保存和提供服务，以便阅读或修改代码。它使用不同的邀请盐值和房间（`lobby`），因此不会与在线教程或演示相互连接。
 
 1. 在每台设备上把下面的代码保存到独立目录中的 `index.html`。在该目录中运行 `python3 -m http.server 8000 --bind 127.0.0.1`，然后用现代浏览器打开 `http://localhost:8000`。也可以先用同一台设备上的两个标签页试用。
 2. 一台输入 `alice`，另一台输入 `bob`。为本次测试新选一个共享邀请码，并在两台设备上输入相同的值。双方都会加入 `lobby` 并使用默认的 Nostr 中继列表。
@@ -160,18 +165,23 @@ try {
 
 ## 安装
 
-稳定版的分发标签为 `latest`。五分钟教程和 mistlib-examples 固定使用 `beta` 渠道的 `0.8.0-beta.6`。双方节点必须使用相同版本。
+请根据需要连接的节点选择版本。同一房间中的所有节点必须使用相同版本。
+
+| 渠道 | 版本 | 适用场景 |
+| --- | --- | --- |
+| `beta` | `0.8.0-beta.6` | 建议从这里开始。需要与在线教程、游戏演示，或 mistlib-examples 的 Web、Python、Unity 封装通信时使用。配套的 Web 封装为 `@tik-choco/mistlib-web@0.3.1-beta.7` |
+| `latest` | `0.7.3` | 所有节点都是你自己的应用，并且希望使用稳定渠道。它无法与教程或演示连接 |
 
 ```sh
-npm install --save-exact @tik-choco/mistlib@0.7.3
-# 测试版
 npm install --save-exact @tik-choco/mistlib@0.8.0-beta.6
+# 稳定渠道，无法与教程或演示连接
+npm install --save-exact @tik-choco/mistlib@0.7.3
 ```
 
-在浏览器模块中通过 CDN 导入稳定版。
+在浏览器模块中通过 CDN 导入与教程相同的版本。
 
 ```js
-import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.7.3/mistlib_wasm.js";
+import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.6/mistlib_wasm.js";
 ```
 
 面向游戏引擎和桌面应用，请从
@@ -193,6 +203,17 @@ import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/
 
 Unity、Python 和 JavaScript 的封装以及可运行的示例位于
 [**mistlib-examples**](https://github.com/tik-choco-lab/mistlib-examples)。
+
+### 已验证的范围
+
+我们在一台 Linux 电脑内（回环网络、本地 Nostr 中继、不使用 STUN 或 TURN）确认：已发布的 0.8.0-beta.6 版本中，
+浏览器节点和原生节点在每次试验中都完成了连接和消息收发。本仓库对浏览器与原生的 4 种组合各试验 10 次，
+mistlib-examples 使用已发布的 Web 封装对每种组合各试验 100 次。在所有已发布版本中，以相同的节点 ID
+重新加入或重启后，最初的消息会延迟约 8 秒，因此每次加入请使用新的节点 ID。修复已在 `develop` 中，尚未发布。
+
+尚未评估：两台设备、真实网络与 NAT、公共中继、TURN、Unity Editor、Windows、macOS，以及 Chromium
+以外的浏览器。详细信息和重新运行的方法请参阅 [CONNECTIVITY.md](CONNECTIVITY.md) 和
+[COMPATIBILITY.md](COMPATIBILITY.md)（英文）。
 
 ## API
 

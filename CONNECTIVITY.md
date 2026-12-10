@@ -138,6 +138,19 @@ also happens across real networks was not measured.
 - Relay outages, packet loss, and long-running sessions in this harness. The release suite
   ([qa/suite.mjs](qa/suite.mjs)) covers some of these for one build at a time.
 
+## Measurements by apps built on MistLib
+
+Apps that embed MistLib measure their own layers. Those numbers are not MistLib SDK results and are
+not repeated here as such.
+
+- MISTL (`tik-choco/mistl` `ec15d20`, `docs/connect-eval.md`) runs two daemons on one machine over
+  loopback, with mistlib Rust crates pinned at `develop` `17cdb6a`. That pin predates the fixes
+  above. MISTL's reconnect improvement (direct-message delivery after a graceful restart, median
+  28.68 s to 0.11 s over 10 trials, and after network off/on, 24.17 s to 0.11 s) came from changes
+  in MISTL's own authentication and acknowledgement handling. Its remaining delay after `kill -9`
+  (about 11 s) matches fix 2 and should be rechecked once MISTL moves its pin past it. Web, Unity,
+  and real networks were not run there either.
+
 ## Run it yourself
 
 You need Linux x86_64, Node.js 22, Python 3, the [GitHub CLI](https://cli.github.com/), and this

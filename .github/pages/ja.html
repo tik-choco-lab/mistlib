@@ -67,16 +67,17 @@
       ピアは WebRTC で直接通信します。mistlib は各ノードの接続数に上限を設け、3D 空間での距離に基づいて、関心領域内の近いピアと各方向に 1 つずつのピアを選びます。参加者が増えても接続数が二次的に増えることはありません。
     </p>
     <div class="copy">
-      <code id="install-cmd">npm install @tik-choco/mistlib</code>
+      <code id="install-cmd">npm install --save-exact @tik-choco/mistlib@__NPM_VERSION__</code>
       <button class="btn" id="copy-btn" type="button" data-copy-target="install-cmd" data-copied-label="コピーしました">コピー</button>
     </div>
     <div class="cta">
-      <a class="btn btn-primary" href="https://github.com/tik-choco-lab/mistlib/blob/main/README.ja.md#5-分チュートリアル">5 分チュートリアル</a>
+      <a class="btn btn-primary" href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/">5 分チュートリアル</a>
+      <a class="btn" href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/?lang=ja">ゲームデモ</a>
       <a class="btn" href="https://github.com/tik-choco-lab/mistlib/blob/main/README.ja.md">ドキュメント</a>
       <a class="btn" href="https://github.com/tik-choco-lab/mistlib-examples#readme">実行できるサンプル</a>
       <a class="btn" href="#apps">TC アプリを試す</a>
     </div>
-    <p>はじめての方は 5 分チュートリアルから。HTML ファイル 1 つをローカルで配信し、2 つのタブで開くとメッセージが届きます。Unity、Python、ネイティブのエンジンで使う場合は<a href="#downloads">入手方法</a>を参照してください。</p>
+    <p>はじめての方は 5 分チュートリアルから。インストールせずにブラウザーで動きます。ルームのリンクを別のタブか別の端末で開き、メッセージを送ってください。ゲームデモでは、同じエンジンで最大 4 人が駒を動かせます。自分のアプリをこれらと接続するには、上のバージョンを導入してください。Unity、Python、ネイティブのエンジンで使う場合は<a href="#downloads">入手方法</a>を参照してください。</p>
   </section>
 
   <section id="features">
@@ -206,7 +207,7 @@ join_room(room);</code></pre>
       <table>
         <thead><tr><th>用途</th><th>入手方法</th></tr></thead>
         <tbody>
-          <tr><td>バンドルする Web アプリ</td><td><code>npm install @tik-choco/mistlib</code></td></tr>
+          <tr><td>バンドルする Web アプリ</td><td><code>npm install --save-exact @tik-choco/mistlib@__NPM_VERSION__</code></td></tr>
           <tr><td>最新ビルド（このサイト）</td><td><code>./pkg/mistlib_wasm.js</code></td></tr>
           <tr><td>Unity</td><td>ブラウザーと通信する場合: <a href="https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser">mistlib-examples の Unity ラッパー</a>（エンジン 0.8.0-beta.6）。Unity 同士のみ: <a href="https://github.com/tik-choco-lab/mistlib-unity#readme">mistlib-unity パッケージ</a>（エンジン 0.7.1）。どちらも実験的</td></tr>
           <tr><td>C/C++、Python、その他のエンジン</td><td><a href="https://github.com/tik-choco-lab/mistlib/releases/latest">リリースからネイティブライブラリを入手</a></td></tr>

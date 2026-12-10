@@ -17,10 +17,12 @@
 
 作りたいものに合う行から始めてください。どの方法も同じエンジンを使うため、バージョンとピア発見の設定をそろえれば、ブラウザー、Unity、ネイティブのピアが同じルームに参加できます。
 
+最短の道筋は「読む → 試す → 組み込む」です。記事「[ブラウザで P2P マルチプレイゲームを作る](https://tik-choco.com/ja/p2p-multiplayer-game/)」を読み、公開中の [5 分チュートリアル](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/)と[ゲームデモ](https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/)で試してから、[導入](#導入)に進みます。
+
 | やりたいこと | 始める場所 |
 | --- | --- |
-| インストールせずに 2 つのピアでメッセージを送り合う | [5 分チュートリアル](#5-分チュートリアル)。HTML ファイル 1 つとローカル Web サーバーで試せます |
-| ブラウザーで小規模なマルチプレイゲームを試作する | [P2P マルチプレイゲーム](#p2p-マルチプレイゲーム) |
+| インストールせずに 2 つのピアでメッセージを送り合う | 公開中の [5 分チュートリアル](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/)。ルームのリンクを別のタブか別の端末で開き、メッセージを送ります。続けて最大 4 人の[共有ボードのゲームデモ](https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/)を試せます |
+| ブラウザーで小規模なマルチプレイゲームを試作する | [マルチプレイ導入ガイド](https://tik-choco-lab.github.io/mistlib-examples/examples/web/p2p-multiplayer.html)（英語）と、下の [P2P マルチプレイゲーム](#p2p-マルチプレイゲーム)の例 |
 | Web アプリに MistLib を組み込む | npm またはバージョンを固定した CDN の URL から[導入](#導入) |
 | Unity で使う | ブラウザーとメッセージを交換するなら [mistlib-examples の Unity ラッパー](https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser)（`MistEngine`、エンジン 0.8.0-beta.6）。Unity 同士だけなら実験的な [mistlib-unity](https://github.com/tik-choco-lab/mistlib-unity#readme) パッケージ（`MistClient`、エンジン 0.7.1）。この 2 つはエンジンが異なり、組み合わせての利用は未対応です。[Unity パッケージ](COMPATIBILITY.md#unity-packages)を参照 |
 | Python、C/C++、その他のエンジンで使う | [Releases](https://github.com/tik-choco-lab/mistlib/releases/latest) のネイティブライブラリと、[mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme) のラッパーとサンプル |
@@ -53,7 +55,7 @@ MistLib は、メッセージング、共有ストレージ、メディアを使
 - サーバーがシミュレーションの最終決定権を持つ構成や、強力なチート対策が必要な競技ゲームには、ピアだけの構成は向きません。シミュレーション、状態の検証、最終決定権の管理はゲーム側で実装します。
 - この例では、ピアの発見に双方がアクセスできる Nostr リレーが必要です。既定の STUN は直接接続を支援します。制約の厳しい NAT やファイアウォールでは、到達可能な TURN リレーの設定が必要になる場合があります。詳細は [ピアが直接接続できないとき](#ピアが直接接続できないとき) を参照してください。
 
-以下を `index.html` として保存し、[5 分チュートリアル](#5-分チュートリアル) と同じ方法で配信します。2 つのタブで異なるプレイヤー ID と、新しい共通の招待コードを入力します。左右の矢印キーで座標を変えると、もう一方のタブにも反映されます。公開ゲームデモは [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme) を参照してください。
+以下を `index.html` として保存し、[1 ファイルの例](#1-ファイルの例)と同じ方法で配信します。2 つのタブで異なるプレイヤー ID と、新しい共通の招待コードを入力します。左右の矢印キーで座標を変えると、もう一方のタブにも反映されます。公開ゲームデモは [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme) を参照してください。
 
 ```html
 <!doctype html>
@@ -100,7 +102,10 @@ setInterval(() => {
 </script>
 ```
 
-## 5 分チュートリアル
+## 1 ファイルの例
+
+<a id="5-分チュートリアル"></a>
+公開中の [5 分チュートリアル](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/)はブラウザーだけで試せます。この節は同じ内容を 1 つの HTML ファイルにしたもので、自分で保存して配信し、コードを読んだり変えたりするときに使います。招待のソルトとルーム（`lobby`）が異なるため、公開中のチュートリアルやデモとは接続しません。
 
 1. 各端末で下のコードを専用ディレクトリに `index.html` として保存します。そのディレクトリで `python3 -m http.server 8000 --bind 127.0.0.1` を実行し、ブラウザで `http://localhost:8000` を開きます。1 台のブラウザでタブを 2 つ開いて試すこともできます。
 2. 一方で `alice`、もう一方で `bob` を入力します。この試行用に招待コードを決め、両方に同じコードを入力します。両方とも `lobby` に参加し、既定の Nostr リレー一覧を使います。
@@ -160,18 +165,23 @@ try {
 
 ## 導入
 
-安定版の配布タグは `latest` です。5 分チュートリアルと mistlib-examples は `beta` チャンネルの `0.8.0-beta.6` に固定しています。接続する両方のピアで同じバージョンを使ってください。
+接続したい相手に合わせてバージョンを選んでください。同じルームのピアはすべて同じバージョンである必要があります。
+
+| チャンネル | バージョン | 使う場面 |
+| --- | --- | --- |
+| `beta` | `0.8.0-beta.6` | まずはこちら。公開中のチュートリアル、ゲームデモ、mistlib-examples の Web・Python・Unity ラッパーと接続する場合。Web ラッパーの組は `@tik-choco/mistlib-web@0.3.1-beta.7` です |
+| `latest` | `0.7.3` | 接続相手がすべて自分のアプリで、安定版のチャンネルを使いたい場合。チュートリアルやデモとは接続しません |
 
 ```sh
-npm install --save-exact @tik-choco/mistlib@0.7.3
-# ベータ版
 npm install --save-exact @tik-choco/mistlib@0.8.0-beta.6
+# 安定版。チュートリアルやデモとは接続しない
+npm install --save-exact @tik-choco/mistlib@0.7.3
 ```
 
-ブラウザのモジュールから安定版を CDN 経由で読み込む例です。
+ブラウザのモジュールから、チュートリアルと同じバージョンを CDN 経由で読み込む例です。
 
 ```js
-import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.7.3/mistlib_wasm.js";
+import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.6/mistlib_wasm.js";
 ```
 
 ゲームエンジンやデスクトップアプリ向けには、
@@ -193,6 +203,18 @@ import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/
 
 Unity・Python・JavaScript のラッパーと動作するサンプルは
 [**mistlib-examples**](https://github.com/tik-choco-lab/mistlib-examples) にある。
+
+### 検証済みの範囲
+
+1 台の Linux PC の中（ループバック、ローカルの Nostr リレー、STUN・TURN なし）で、公開版 0.8.0-beta.6 の
+ブラウザーとネイティブのピアが、すべての試行で接続とメッセージのやり取りに成功しています。このリポジトリでは
+ブラウザーとネイティブの 4 つの組をそれぞれ 10 回、mistlib-examples では公開中の Web ラッパーで各組 100 回
+試しました。公開中のどの版でも、同じノード ID で入り直すか再起動すると最初のメッセージが約 8 秒遅れるため、
+参加するたびに新しいノード ID を使ってください。修正は `develop` にあり、まだリリースしていません。
+
+まだ評価していないもの: 2 台の端末、実際のネットワークと NAT、公開リレー、TURN、Unity Editor、Windows、
+macOS、Chromium 以外のブラウザー。詳細と再実行の手順は [CONNECTIVITY.md](CONNECTIVITY.md) と
+[COMPATIBILITY.md](COMPATIBILITY.md)（英語）にあります。
 
 ## API
 

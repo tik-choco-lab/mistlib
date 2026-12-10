@@ -69,16 +69,17 @@
       per direction — so a crowded world never becomes a quadratic mesh.
     </p>
     <div class="copy">
-      <code id="install-cmd">npm install @tik-choco/mistlib</code>
+      <code id="install-cmd">npm install --save-exact @tik-choco/mistlib@__NPM_VERSION__</code>
       <button class="btn" id="copy-btn" type="button" data-copy-target="install-cmd" data-copied-label="Copied">Copy</button>
     </div>
     <div class="cta">
-      <a class="btn btn-primary" href="https://github.com/tik-choco-lab/mistlib#five-minute-tutorial">Five-minute tutorial</a>
+      <a class="btn btn-primary" href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/">Five-minute tutorial</a>
+      <a class="btn" href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/">Game demo</a>
       <a class="btn" href="https://github.com/tik-choco-lab/mistlib#readme">Documentation</a>
       <a class="btn" href="https://github.com/tik-choco-lab/mistlib-examples#readme">Runnable examples</a>
       <a class="btn" href="#apps">Try TC apps</a>
     </div>
-    <p>New to mistlib? The five-minute tutorial is one HTML file: serve it locally, open it in two tabs and watch a message arrive. For Unity, Python or a native engine, see <a href="#downloads">Every way to get it</a>.</p>
+    <p>New to mistlib? The five-minute tutorial runs in your browser with nothing to install: open the room link in a second tab or on another device and send a message. The game demo shows the same engine moving pieces for up to four players. To connect your own app to them, install the version above. For Unity, Python or a native engine, see <a href="#downloads">Every way to get it</a>.</p>
   </section>
 
   <section id="features">
@@ -211,7 +212,7 @@ join_room(room);</code></pre>
       <table>
         <thead><tr><th>Target</th><th>How</th></tr></thead>
         <tbody>
-          <tr><td>Bundled web app</td><td><code>npm install @tik-choco/mistlib</code></td></tr>
+          <tr><td>Bundled web app</td><td><code>npm install --save-exact @tik-choco/mistlib@__NPM_VERSION__</code></td></tr>
           <tr><td>Latest build, this site</td><td><code>./pkg/mistlib_wasm.js</code></td></tr>
           <tr><td>Unity</td><td>With a browser: <a href="https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser">mistlib-examples Unity wrapper</a> (engine 0.8.0-beta.6). Unity only: <a href="https://github.com/tik-choco-lab/mistlib-unity#readme">mistlib-unity package</a> (engine 0.7.1). Both experimental</td></tr>
           <tr><td>C/C++, Python, other engines</td><td><a href="https://github.com/tik-choco-lab/mistlib/releases/latest">Native library from Releases</a></td></tr>

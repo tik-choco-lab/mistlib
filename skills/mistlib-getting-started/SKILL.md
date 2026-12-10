@@ -16,7 +16,7 @@ Version facts as of 2026-12-10. The source of truth is
 
 | Building | Use | Engine |
 | --- | --- | --- |
-| First message between two browser tabs, nothing to install | The README five-minute tutorial: one HTML file importing `https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.6/mistlib_wasm.js` | 0.8.0-beta.6 |
+| First message between two browser tabs, nothing to install | The hosted [five-minute tutorial](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/). To hand over code, the README single-file example: one HTML file importing `https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.6/mistlib_wasm.js` | 0.8.0-beta.6 |
 | Web app that must talk to the browser demos or the Unity wrapper in mistlib-examples | `npm install --save-exact @tik-choco/mistlib@0.8.0-beta.6` | 0.8.0-beta.6 |
 | Web app on the stable channel only | `npm install --save-exact @tik-choco/mistlib@0.7.3` | 0.7.3 |
 | Native app, C/C++, Python, another engine | The release zip for the same tag from [Releases](https://github.com/tik-choco-lab/mistlib/releases), or the Python wrapper in mistlib-examples (`just fetch 0.8.0-beta.6`) | same as the tag |
@@ -35,13 +35,15 @@ Rules:
 
 Copy a sample rather than writing the setup from scratch:
 
-- Browser, two tabs: the [five-minute tutorial](../../README.md#five-minute-tutorial). Invite salt
+- Browser, two tabs: the README [single-file example](../../README.md#single-file-example). Invite salt
   `mistlib-quickstart`, room `lobby`.
 - Browser game loop: the [P2P multiplayer games](../../README.md#p2p-multiplayer-games) example.
   Invite salt `mistlib-game-example`, room `game`.
 - Web wrapper, Python and more demos: [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme).
-  Its text tutorial uses invite salt `mistlib-text-tutorial` and room `text-chat`. It does not
-  meet the README tutorial, because the salt and room differ.
+  Its hosted [five-minute tutorial](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/) uses invite salt `mistlib-text-tutorial` and room
+  `text-chat`. It does not meet the README single-file example, because the salt and room differ.
+  The hosted [game demo](https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/) and [multiplayer guide](https://tik-choco-lab.github.io/mistlib-examples/examples/web/p2p-multiplayer.html) use the mistlib-examples Web wrapper;
+  the guide installs `@tik-choco/mistlib-web@0.3.1-beta.7` on engine 0.8.0-beta.6.
 
 Keep these properties of the samples when you adapt them:
 

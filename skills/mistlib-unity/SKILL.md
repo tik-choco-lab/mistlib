@@ -76,7 +76,7 @@ Pass when all of these happen, in order:
 Record the time from entering Play Mode to `Connected to`. If a step does not happen within
 30 s, stop and diagnose that step: engine and room (invalid Config Json, empty invite code),
 relays (`"relays": []`, and no local relay running on either side), then discovery (salt, code,
-room, engine version on both sides). Do not use the mistlib README five-minute tutorial for this
+room, engine version on both sides). Do not use the mistlib README single-file example for this
 check; it uses a different salt and room.
 
 ## 3. Check B: repeated Play Mode sessions

@@ -6,7 +6,7 @@ Browser peers use WebRTC. Native peers can also negotiate ICE+QUIC. Nostr relays
 
 ## Install
 
-- npm stable: `npm install --save-exact @tik-choco/mistlib@0.7.3`. The browser examples use beta `0.8.0-beta.6`.
+- npm, to talk to the hosted tutorial, game demo and mistlib-examples wrappers: `npm install --save-exact @tik-choco/mistlib@0.8.0-beta.6` (beta). The stable `npm install --save-exact @tik-choco/mistlib@0.7.3` does not connect to them.
 - CDN: import `https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.6/mistlib_wasm.js` in a browser module and await its default export before calling the Wasm API.
 - Rust: clone the repository and check out a release tag. Build the native library with `cargo build --release -p mistlib-native` from that checkout. For a Cargo path dependency on `mistlib-native`, apply the checkout’s vendored `[patch.crates-io]` entries in your own workspace root, with paths adjusted to the checkout. Engines can also use the C ABI from a prebuilt release.
 
@@ -24,6 +24,10 @@ Browser peers use WebRTC. Native peers can also negotiate ICE+QUIC. Nostr relays
 - Wasm `send_message_in_room(room, target, bytes, delivery)` sends to a peer or broadcasts within the room when `target` is empty. Prefer room-scoped calls for multi-room apps.
 - `update_position(x, y, z)` updates the overlay's area-of-interest position. Exchange game state separately with messages. `storage_add` and `storage_get` handle content-addressed blobs.
 
+## Verified scope
+
+On one Linux machine over loopback (local Nostr relay, no STUN or TURN), browser and native peers on the released 0.8.0-beta.6 connected and exchanged messages in every trial. With every released version, rejoining or restarting under the same node ID delays the first messages by about 8 seconds; use a new node ID per join. The fix is on `develop` and not released. Two devices, real networks and NAT, public relays, TURN, the Unity Editor, Windows, macOS and non-Chromium browsers have not been evaluated. Do not describe loopback results as real-network or Unity results.
+
 ## Multiplayer games
 
 Use a room per match. Send replaceable snapshots with `Delivery.UnreliableOrdered` and ordered events such as ready-up messages with `Delivery.Reliable`. The game implements simulation, state validation, and authority. Small casual matches and co-op can run without a dedicated game server. Large all-to-all matches can hit bandwidth and connection limits. Competitive games that require strong anti-cheat or server authority are a poor fit for a peer-only design.
@@ -32,14 +36,18 @@ Peers using Nostr need a common reachable relay for discovery. Default STUN help
 
 ## Documentation and demos
 
-- [P2P multiplayer game example](https://github.com/tik-choco-lab/mistlib/blob/develop/README.md#p2p-multiplayer-games): Browser code that joins a room and exchanges player positions.
-- [API and configuration](https://github.com/tik-choco-lab/mistlib/blob/develop/README.md#api): Browser and native entry points, delivery modes, and NAT traversal.
-- [Quick start](https://github.com/tik-choco-lab/mistlib/blob/develop/README.md#quick-start): Which path to take for a browser tutorial, games, web apps, Unity, or native engines.
-- [Five-minute tutorial](https://github.com/tik-choco-lab/mistlib/blob/develop/README.md#five-minute-tutorial): A single HTML file that connects two peers and exchanges a message.
+- [Five-minute tutorial](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/): Hosted page. Open the room link in a second tab or on another device and exchange a message. Engine 0.8.0-beta.6, nothing to install.
+- [Game demo](https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/): Hosted shared board for up to four players, same engine version.
+- [Multiplayer guide](https://tik-choco-lab.github.io/mistlib-examples/examples/web/p2p-multiplayer.html): How the game demo is built with the Web wrapper (`@tik-choco/mistlib-web@0.3.1-beta.7` on engine 0.8.0-beta.6).
+- [P2P multiplayer game example](https://github.com/tik-choco-lab/mistlib/blob/main/README.md#p2p-multiplayer-games): Browser code that joins a room and exchanges player positions.
+- [API and configuration](https://github.com/tik-choco-lab/mistlib/blob/main/README.md#api): Browser and native entry points, delivery modes, and NAT traversal.
+- [Quick start](https://github.com/tik-choco-lab/mistlib/blob/main/README.md#quick-start): Which path to take for a browser tutorial, games, web apps, Unity, or native engines.
+- [Single-file example](https://github.com/tik-choco-lab/mistlib/blob/main/README.md#single-file-example): The same first exchange as one HTML file you serve yourself. It uses a different invite salt and room from the hosted tutorial, so the two do not meet.
 - [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme): Runnable examples, Python, Web and Unity wrappers, and a Unity-to-browser sample.
 - [mistlib-unity](https://github.com/tik-choco-lab/mistlib-unity#readme): Experimental Unity Package Manager package for MistLib.
 - [Releases](https://github.com/tik-choco-lab/mistlib/releases): Versioned native libraries and Wasm bundles.
-- [Agent skills](https://github.com/tik-choco-lab/mistlib/blob/develop/skills/README.md): Skills for coding agents: version pinning, the Unity paths, and how to verify a first exchange and repeated Play Mode.
-- [Compatibility](https://github.com/tik-choco-lab/mistlib/blob/develop/COMPATIBILITY.md): Which versions talk to each other and what has been verified.
+- [Agent skills](https://github.com/tik-choco-lab/mistlib/blob/main/skills/README.md): Skills for coding agents: version pinning, the Unity paths, and how to verify a first exchange and repeated Play Mode.
+- [Compatibility](https://github.com/tik-choco-lab/mistlib/blob/main/COMPATIBILITY.md): Which versions talk to each other and what has been verified.
+- [Connection checks](https://github.com/tik-choco-lab/mistlib/blob/main/CONNECTIVITY.md): Loopback measurements of connect, exchange and reconnect per version, and what was not run.
 
 MistNet is the earlier Unity-only library from the same organization. Use MistLib for new projects.
