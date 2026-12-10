@@ -20,7 +20,7 @@ Browser peers use WebRTC. Native peers can also negotiate ICE+QUIC. Nostr relays
 
 ## Verified scope
 
-On one Linux machine over loopback (local Nostr relay, no STUN or TURN), browser and native peers on the released 0.8.0-beta.6 connected and exchanged messages in every trial. In 0.8.0-beta.6 and earlier, rejoining or restarting under the same node ID delays the first messages by about 8 seconds; use a new node ID per join with those versions. Later versions include a fix. Two devices, real networks and NAT, public relays, TURN, the Unity Editor, Windows, macOS and non-Chromium browsers have not been evaluated. Do not describe loopback results as real-network or Unity results.
+On one Linux machine over loopback (local Nostr relay, no STUN or TURN), browser and native peers on the released 0.8.0-beta.6 connected and exchanged messages in every trial. In 0.8.0-beta.6 and earlier, rejoining or restarting under the same node ID delays the first messages by about 8 seconds; use a new node ID per join with those versions. 0.8.0-beta.7 includes the fix; its published npm package and Linux native library were measured the same way (native and Chromium peers, 10 trials each). The hosted tutorial and demos, `@tik-choco/mistlib-web@beta` and mistlib-examples still load 0.8.0-beta.6 and do not meet 0.8.0-beta.7 peers. Two devices, real networks and NAT, public relays, TURN, the Unity Editor, Windows, macOS and non-Chromium browsers have not been evaluated. Do not describe loopback results as real-network or Unity results.
 
 ## Multiplayer games
 

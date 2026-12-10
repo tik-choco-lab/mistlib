@@ -101,7 +101,9 @@ setInterval(() => {
 
 ## Five-minute tutorial
 
-To try MistLib before writing any code, open the [hosted tutorial](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/) instead. The steps below build the same kind of page yourself.
+To try MistLib before writing any code, open the [hosted tutorial](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/) instead. The steps below build the same kind of page yourself. The hosted tutorial and demos still load
+engine 0.8.0-beta.6, so they do not meet a page built from these steps (0.8.0-beta.7). See
+[COMPATIBILITY.md](COMPATIBILITY.md) for which versions meet.
 
 1. On each device, save the code below as `index.html` in its own directory. In that directory, run `python3 -m http.server 8000 --bind 127.0.0.1` and open `http://localhost:8000` in a modern browser. Start with two tabs on one device if that's easier.
 2. Enter `alice` on one device and `bob` on the other. Pick a fresh shared invite code and enter it on both. Both peers join `lobby` and use the default Nostr relay list.
@@ -224,8 +226,10 @@ On one Linux PC (loopback, a local Nostr relay, no STUN or TURN), browser and na
 released 0.8.0-beta.6 connected and exchanged messages in every trial: 10 trials for each of four
 browser and native pairs, and 100 per pair with the published Web wrapper in mistlib-examples.
 Rejoining or restarting under the same node ID delays the first messages by about 8 seconds in
-0.8.0-beta.6 and earlier, so use a new node ID each time you join with those versions. Later
-versions include a fix.
+0.8.0-beta.6 and earlier, so use a new node ID each time you join with those versions.
+0.8.0-beta.7 includes the fix. Its published npm package and Linux native library were measured the
+same way: native and Chromium peers, 10 trials each, delivered within 100 ms after a rejoin or
+restart. The hosted demos, the published Web wrapper and mistlib-examples still load 0.8.0-beta.6.
 
 Not evaluated yet: two devices, real networks and NAT, public relays, TURN, the Unity Editor,
 Windows, macOS, and browsers other than Chromium. Details and how to rerun the checks are in
@@ -321,7 +325,7 @@ with no trailing NUL. Use events to receive neighbor and node information.
 | `void update_position_in_room(const uint8_t* room_ptr, size_t room_len, float x, float y, float z)` | Same, in one room |
 | `void send_message(const uint8_t* target_ptr, size_t target_len, const uint8_t* data_ptr, size_t data_len, uint32_t method)` | Send to one peer, or broadcast with an empty target |
 | `void send_message_in_room(const uint8_t* room_ptr, size_t room_len, const uint8_t* target_ptr, size_t target_len, const uint8_t* data_ptr, size_t data_len, uint32_t method)` | Send through one room. If the room is missing, the library logs and drops the message |
-| `void register_event_callback(EventCallback cb)` | `void cb(uint32_t type, const uint8_t* from, size_t from_len, const uint8_t* data, size_t data_len)`. Pass `NULL` to unregister (after 0.8.0-beta.6); when the call returns, the previous callback is not running and is never called again |
+| `void register_event_callback(EventCallback cb)` | `void cb(uint32_t type, const uint8_t* from, size_t from_len, const uint8_t* data, size_t data_len)`. Pass `NULL` to unregister (0.8.0-beta.7 and later); when the call returns, the previous callback is not running and is never called again |
 | `void register_event_callback_v2(EventCallbackV2 cb)` | `void cb(uint32_t type, const uint8_t* room, size_t room_len, const uint8_t* from, size_t from_len, const uint8_t* data, size_t data_len)`. Both fire if both are registered. `NULL` unregisters it the same way |
 | `uint32_t storage_add(const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len, uint8_t* cid_buffer, size_t cid_buffer_len)` | Store a blob and write its CID. Returns the CID length, or `0` on failure or if the buffer is too small |
 | `uint32_t storage_get(const uint8_t* cid_ptr, size_t cid_len, uint8_t* buffer, size_t buffer_len)` | Fetch a blob. Returns the bytes written, the required length if the buffer is too small, or `0` on failure |

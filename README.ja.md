@@ -101,7 +101,9 @@ setInterval(() => {
 
 ## 5 分チュートリアル
 
-コードを書く前に試すなら、[公開中のチュートリアル](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/) を開いてください。以下は同じようなページを自分で作る手順です。
+コードを書く前に試すなら、[公開中のチュートリアル](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/) を開いてください。以下は同じようなページを自分で作る手順です。公開中のチュートリアルとデモはまだエンジン 0.8.0-beta.6 を読み込むため、
+この手順で作るページ（0.8.0-beta.7）とは接続しません。接続できる版の組み合わせは
+[COMPATIBILITY.md](COMPATIBILITY.md)（英語）を参照してください。
 
 1. 各端末で下のコードを専用ディレクトリに `index.html` として保存します。そのディレクトリで `python3 -m http.server 8000 --bind 127.0.0.1` を実行し、ブラウザで `http://localhost:8000` を開きます。1 台のブラウザでタブを 2 つ開いて試すこともできます。
 2. 一方で `alice`、もう一方で `bob` を入力します。この試行用に招待コードを決め、両方に同じコードを入力します。両方とも `lobby` に参加し、既定の Nostr リレー一覧を使います。
@@ -222,7 +224,10 @@ Unity 用のパッケージは 2 つある。アプリが通信する相手で�
 ブラウザーとネイティブのピアが、すべての試行で接続とメッセージのやり取りに成功しています。ブラウザーと
 ネイティブの 4 つの組をそれぞれ 10 回、mistlib-examples では公開中の Web ラッパーで各組 100 回試しました。
 0.8.0-beta.6 以前の版では、同じノード ID で入り直すか再起動すると最初のメッセージが約 8 秒遅れるため、
-これらの版では参加するたびに新しいノード ID を使ってください。以降の版には修正が入っています。
+これらの版では参加するたびに新しいノード ID を使ってください。0.8.0-beta.7 には修正が入っています。
+公開された 0.8.0-beta.7 の npm パッケージと Linux 用ネイティブライブラリも同じ方法で測定し（ネイティブと
+Chromium のピア、各 10 回）、入り直しや再起動の後も 100 ミリ秒以内に届きました。公開中のデモ、公開中の
+Web ラッパー、mistlib-examples はまだ 0.8.0-beta.6 を読み込みます。
 
 まだ評価していないもの: 2 台の端末、実際のネットワークと NAT、公開リレー、TURN、Unity Editor、Windows、
 macOS、Chromium 以外のブラウザー。詳細と再実行の手順は [CONNECTIVITY.md](CONNECTIVITY.md) と
@@ -318,7 +323,7 @@ WASM で非推奨だが、この版でも動くもの:
 | `void update_position_in_room(const uint8_t* room_ptr, size_t room_len, float x, float y, float z)` | 同上、指定ルームのみ |
 | `void send_message(const uint8_t* target_ptr, size_t target_len, const uint8_t* data_ptr, size_t data_len, uint32_t method)` | 特定のピアへ、または空の target でブロードキャスト |
 | `void send_message_in_room(const uint8_t* room_ptr, size_t room_len, const uint8_t* target_ptr, size_t target_len, const uint8_t* data_ptr, size_t data_len, uint32_t method)` | 指定ルーム経由で送信する。未参加ならログに残して送らない |
-| `void register_event_callback(EventCallback cb)` | `void cb(uint32_t type, const uint8_t* from, size_t from_len, const uint8_t* data, size_t data_len)`。`NULL` を渡すと解除する（0.8.0-beta.6 より後）。戻った時点で旧コールバックは実行中でなく、以後呼ばれない |
+| `void register_event_callback(EventCallback cb)` | `void cb(uint32_t type, const uint8_t* from, size_t from_len, const uint8_t* data, size_t data_len)`。`NULL` を渡すと解除する（0.8.0-beta.7 以降）。戻った時点で旧コールバックは実行中でなく、以後呼ばれない |
 | `void register_event_callback_v2(EventCallbackV2 cb)` | `void cb(uint32_t type, const uint8_t* room, size_t room_len, const uint8_t* from, size_t from_len, const uint8_t* data, size_t data_len)`。両方登録すると両方が呼ばれる。`NULL` で同じように解除する |
 | `uint32_t storage_add(const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len, uint8_t* cid_buffer, size_t cid_buffer_len)` | blob を保存して CID を書き込む。CID の長さを返す。失敗時とバッファ不足時は `0` |
 | `uint32_t storage_get(const uint8_t* cid_ptr, size_t cid_len, uint8_t* buffer, size_t buffer_len)` | blob を取得する。書き込んだバイト数、バッファ不足なら必要な長さ、失敗時は `0` を返す |

@@ -101,7 +101,8 @@ setInterval(() => {
 
 ## 五分钟教程
 
-如果想在写代码之前先试用，请打开[在线教程](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/)。以下步骤是自己制作同类页面的方法。
+如果想在写代码之前先试用，请打开[在线教程](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/)。以下步骤是自己制作同类页面的方法。在线教程和演示目前仍加载引擎 0.8.0-beta.6，因此无法与按这些步骤制作的页面
+（0.8.0-beta.7）连接。哪些版本可以互相连接，请参阅 [COMPATIBILITY.md](COMPATIBILITY.md)（英文）。
 
 1. 在每台设备上把下面的代码保存到独立目录中的 `index.html`。在该目录中运行 `python3 -m http.server 8000 --bind 127.0.0.1`，然后用现代浏览器打开 `http://localhost:8000`。也可以先用同一台设备上的两个标签页试用。
 2. 一台输入 `alice`，另一台输入 `bob`。为本次测试新选一个共享邀请码，并在两台设备上输入相同的值。双方都会加入 `lobby` 并使用默认的 Nostr 中继列表。
@@ -221,7 +222,9 @@ Unity 有两个软件包。请根据应用需要通信的节点来选择。
 我们在一台 Linux 电脑内（回环网络、本地 Nostr 中继、不使用 STUN 或 TURN）确认：已发布的 0.8.0-beta.6 版本中，
 浏览器节点和原生节点在每次试验中都完成了连接和消息收发。对浏览器与原生的 4 种组合各试验 10 次，
 mistlib-examples 使用已发布的 Web 封装对每种组合各试验 100 次。在 0.8.0-beta.6 及更早的版本中，以相同的节点 ID
-重新加入或重启后，最初的消息会延迟约 8 秒，因此使用这些版本时每次加入请使用新的节点 ID。之后的版本已包含修复。
+重新加入或重启后，最初的消息会延迟约 8 秒，因此使用这些版本时每次加入请使用新的节点 ID。0.8.0-beta.7 已包含修复。
+已发布的 0.8.0-beta.7 npm 包和 Linux 原生库也用同样的方法测量过（原生与 Chromium 节点，各 10 次），
+重新加入或重启后消息在 100 毫秒内送达。在线演示、已发布的 Web 封装和 mistlib-examples 仍加载 0.8.0-beta.6。
 
 尚未评估：两台设备、真实网络与 NAT、公共中继、TURN、Unity Editor、Windows、macOS，以及 Chromium
 以外的浏览器。详细信息和重新运行的方法请参阅 [CONNECTIVITY.md](CONNECTIVITY.md) 和
@@ -317,7 +320,7 @@ WASM 中已弃用、但在本版本中仍可使用的函数：
 | `void update_position_in_room(const uint8_t* room_ptr, size_t room_len, float x, float y, float z)` | 同上，仅限指定房间 |
 | `void send_message(const uint8_t* target_ptr, size_t target_len, const uint8_t* data_ptr, size_t data_len, uint32_t method)` | 发送给某个节点，或以空 target 广播 |
 | `void send_message_in_room(const uint8_t* room_ptr, size_t room_len, const uint8_t* target_ptr, size_t target_len, const uint8_t* data_ptr, size_t data_len, uint32_t method)` | 经由指定房间发送；未加入时记录日志且不发送 |
-| `void register_event_callback(EventCallback cb)` | `void cb(uint32_t type, const uint8_t* from, size_t from_len, const uint8_t* data, size_t data_len)`。传入 `NULL` 即取消注册（0.8.0-beta.6 之后）。调用返回时，旧回调已不在执行，之后也不会再被调用 |
+| `void register_event_callback(EventCallback cb)` | `void cb(uint32_t type, const uint8_t* from, size_t from_len, const uint8_t* data, size_t data_len)`。传入 `NULL` 即取消注册（0.8.0-beta.7 及以后）。调用返回时，旧回调已不在执行，之后也不会再被调用 |
 | `void register_event_callback_v2(EventCallbackV2 cb)` | `void cb(uint32_t type, const uint8_t* room, size_t room_len, const uint8_t* from, size_t from_len, const uint8_t* data, size_t data_len)`。两者都注册时都会被调用。同样可传入 `NULL` 取消注册 |
 | `uint32_t storage_add(const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len, uint8_t* cid_buffer, size_t cid_buffer_len)` | 保存数据块并写入 CID。返回 CID 长度；失败或缓冲区不足时返回 `0` |
 | `uint32_t storage_get(const uint8_t* cid_ptr, size_t cid_len, uint8_t* buffer, size_t buffer_len)` | 获取数据块。返回写入的字节数；缓冲区不足时返回所需长度；失败时返回 `0` |

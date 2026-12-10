@@ -5,7 +5,9 @@ with a local Nostr relay. Last run on 2026-12-10. For which packages work togeth
 [COMPATIBILITY.md](COMPATIBILITY.md).
 
 This is a record of that run. "Not yet released" and "`develop`" below describe the state on that
-day; the fixes were released in the first version after 0.8.0-beta.6.
+day; the fixes were released in 0.8.0-beta.7 (commit `8ec9705`, 2026-12-10). The published
+0.8.0-beta.7 files were checked on 2026-12-11; see
+[COMPATIBILITY.md](COMPATIBILITY.md#measured-on-2026-12-11-published-080-beta7).
 
 ## Summary
 
