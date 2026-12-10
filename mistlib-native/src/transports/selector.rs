@@ -831,6 +831,23 @@ impl SignalingHandler for LinkSelector {
                         quic.abandon_pending(&data.sender_id);
                     }
                 }
+                SignalingType::Rejoin => {
+                    // The peer restarted under the same NodeId (see
+                    // `SignalingType::Rejoin`). A killed process never closes
+                    // its QUIC connection, so ours would stay "connected" until
+                    // the idle timeout (about 8 s) and its fresh Request would
+                    // be ignored because a link already exists. Tear the stale
+                    // link down now; WebRTC handles its own peer below.
+                    if let Some(quic) = self.quic() {
+                        if quic.state(&data.sender_id).is_some() {
+                            tracing::info!(
+                                "[LinkSelector] action=rejoin_teardown link=ice_quic peer={}",
+                                data.sender_id.0
+                            );
+                            quic.disconnect(&data.sender_id);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -956,7 +973,7 @@ mod tests {
     /// handled by the other (JSON round trip, like Nostr), unless `drop_quic`
     /// discards ICE+QUIC offers/answers to simulate a silent peer.
     struct PairSignaler {
-        peer: std::sync::OnceLock<std::sync::Weak<LinkSelector>>,
+        peer: std::sync::RwLock<std::sync::Weak<LinkSelector>>,
         drop_quic: bool,
         /// Drop only the first ICE+QUIC offer (a lost signaling message).
         drop_first_offer: std::sync::atomic::AtomicBool,
@@ -984,7 +1001,8 @@ mod tests {
                 let json = serde_json::to_string(data).unwrap();
                 let data: mistlib_core::signaling::SignalingData =
                     serde_json::from_str(&json).unwrap();
-                if let Some(peer) = self.peer.get().and_then(|w| w.upgrade()) {
+                let peer = self.peer.read().unwrap().upgrade();
+                if let Some(peer) = peer {
                     tokio::spawn(async move {
                         let _ = peer.handle_message(MessageContent::Data(data)).await;
                     });
@@ -995,6 +1013,13 @@ mod tests {
 
         async fn close(&self) -> Result<()> {
             Ok(())
+        }
+    }
+
+    impl PairSignaler {
+        /// Delivers everything sent from now on to `peer`.
+        fn point_to(&self, peer: &Arc<LinkSelector>) {
+            *self.peer.write().unwrap() = Arc::downgrade(peer);
         }
     }
 
@@ -1062,8 +1087,8 @@ mod tests {
         });
         let (a, _) = quic_selector("a", sig_a.clone());
         let (b, _) = quic_selector("b", sig_b.clone());
-        sig_a.peer.set(Arc::downgrade(&b)).ok();
-        sig_b.peer.set(Arc::downgrade(&a)).ok();
+        sig_a.point_to(&b);
+        sig_b.point_to(&a);
         let (tx_a, mut rx_a) = mpsc::unbounded_channel();
         let (tx_b, mut rx_b) = mpsc::unbounded_channel();
         a.start(Arc::new(Collect(tx_a))).await.unwrap();
@@ -1141,8 +1166,8 @@ mod tests {
         });
         let (a, _) = quic_selector("a", sig_a.clone());
         let (b, _) = quic_selector("b", sig_b.clone());
-        sig_a.peer.set(Arc::downgrade(&b)).ok();
-        sig_b.peer.set(Arc::downgrade(&a)).ok();
+        sig_a.point_to(&b);
+        sig_b.point_to(&a);
         let (tx_a, _rx_a) = mpsc::unbounded_channel();
         let (tx_b, _rx_b) = mpsc::unbounded_channel();
         a.start(Arc::new(Collect(tx_a))).await.unwrap();
@@ -1376,8 +1401,8 @@ mod tests {
         });
         let (a, _) = quic_selector("a", sig_a.clone());
         let (b, _) = quic_selector("b", sig_b.clone());
-        sig_a.peer.set(Arc::downgrade(&b)).ok();
-        sig_b.peer.set(Arc::downgrade(&a)).ok();
+        sig_a.point_to(&b);
+        sig_b.point_to(&a);
         let (tx_a, _rx_a) = mpsc::unbounded_channel();
         let (tx_b, _rx_b) = mpsc::unbounded_channel();
         a.start(Arc::new(Collect(tx_a))).await.unwrap();
@@ -1398,6 +1423,97 @@ mod tests {
         assert!(!a.quic().unwrap().pinned_to_webrtc(&nb));
     }
 
+    /// b's process is killed and restarted under the same NodeId. The old
+    /// process never closes its QUIC connection, so without a teardown on
+    /// `Rejoin` a keeps the stale link "connected" and ignores the restarted
+    /// peer until the link idles out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejoin_replaces_a_stale_ice_quic_link_with_the_restarted_peer() {
+        let signaler = || {
+            Arc::new(PairSignaler {
+                peer: Default::default(),
+                drop_quic: false,
+                drop_first_offer: Default::default(),
+            })
+        };
+        let (sig_a, sig_b) = (signaler(), signaler());
+        let (a, _) = quic_selector("a", sig_a.clone());
+        let (old_b, _) = quic_selector("b", sig_b.clone());
+        sig_a.point_to(&old_b);
+        sig_b.point_to(&a);
+        let (tx_a, _rx_a) = mpsc::unbounded_channel();
+        let (tx_b, _rx_b) = mpsc::unbounded_channel();
+        a.start(Arc::new(Collect(tx_a))).await.unwrap();
+        old_b.start(Arc::new(Collect(tx_b))).await.unwrap();
+        let (na, nb) = (NodeId("a".into()), NodeId("b".into()));
+        old_b
+            .handle_message(capability_request("a", "b"))
+            .await
+            .unwrap();
+        a.handle_message(capability_request("b", "a"))
+            .await
+            .unwrap();
+        wait_for("first ICE+QUIC link", || {
+            a.get_connection_state(&nb) == ConnectionState::Connected
+                && old_b.get_connection_state(&na) == ConnectionState::Connected
+        })
+        .await;
+
+        // The restarted b. The old one stays alive and silent toward a's
+        // signaling, standing in for a killed process whose link has not
+        // timed out yet.
+        let sig_new_b = signaler();
+        let (new_b, _) = quic_selector("b", sig_new_b.clone());
+        sig_new_b.point_to(&a);
+        sig_a.point_to(&new_b);
+        let (tx_new_b, mut rx_new_b) = mpsc::unbounded_channel();
+        new_b.start(Arc::new(Collect(tx_new_b))).await.unwrap();
+
+        // Nostr injects Rejoin ahead of the restarted peer's first message.
+        a.handle_message(MessageContent::Data(
+            mistlib_core::signaling::SignalingData {
+                sender_id: nb.clone(),
+                receiver_id: na.clone(),
+                room_id: "room".into(),
+                data: "1".into(),
+                signaling_type: SignalingType::Rejoin,
+            },
+        ))
+        .await
+        .unwrap();
+        new_b
+            .handle_message(capability_request("a", "b"))
+            .await
+            .unwrap();
+        a.handle_message(capability_request("b", "a"))
+            .await
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        wait_for("ICE+QUIC link to the restarted peer", || {
+            new_b.get_connection_state(&na) == ConnectionState::Connected
+                && a.get_connection_state(&nb) == ConnectionState::Connected
+        })
+        .await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "reconnect took {:?}; the stale link was not torn down",
+            started.elapsed()
+        );
+        a.send(
+            &nb,
+            Bytes::from_static(b"after-restart"),
+            DeliveryMethod::ReliableOrdered,
+        )
+        .await
+        .unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), rx_new_b.recv())
+            .await
+            .expect("the restarted peer received")
+            .unwrap();
+        assert_eq!(&event.data[..], b"after-restart");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn silent_peer_pins_the_pair_to_webrtc() {
         let sig_a = Arc::new(PairSignaler {
@@ -1412,8 +1528,8 @@ mod tests {
         });
         let (a, _) = quic_selector("a", sig_a.clone());
         let (b, _) = quic_selector("b", sig_b.clone());
-        sig_a.peer.set(Arc::downgrade(&b)).ok();
-        sig_b.peer.set(Arc::downgrade(&a)).ok();
+        sig_a.point_to(&b);
+        sig_b.point_to(&a);
         let nb = NodeId("b".into());
         a.handle_message(capability_request("b", "a"))
             .await

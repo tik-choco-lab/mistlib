@@ -1168,11 +1168,14 @@ impl PeerSharedHandles {
             // A deliberate replacement is not a new failed ICE attempt.
             // Preserve any earlier failure budget, but do not manufacture
             // a cooldown that would block the cooperating Request/Offer.
+            // A peer restart (`rejoin_detected`) is not a failure of the pair
+            // either.
             if !matches!(
                 reason,
                 "remote_connect_request_takeover"
                     | "remote_new_offer_takeover"
                     | "explicit_disconnect"
+                    | "rejoin_detected"
             ) {
                 self.pair_backoff.lock().unwrap().failed(
                     node,

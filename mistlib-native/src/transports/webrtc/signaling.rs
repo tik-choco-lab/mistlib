@@ -1196,6 +1196,18 @@ impl SignalingHandler for WebRtcTransport {
                     )
                     .await;
                 }
+                // The reconnect cooldown (`last_disconnect_at`, about 3 s)
+                // damps a flapping link of one session. The peer is now a
+                // new session, whether we just tore down its stale
+                // connection or it closed the old one itself by leaving the
+                // room. Its Request follows this notification on the same
+                // ordered stream, so clear the cooldown before answering it.
+                // Without this, a peer that leaves and rejoins, or restarts,
+                // waits about 3 s before this (lower-id) side offers.
+                self.last_disconnect_at
+                    .write()
+                    .unwrap()
+                    .remove(&data.sender_id);
                 Ok(())
             }
         }

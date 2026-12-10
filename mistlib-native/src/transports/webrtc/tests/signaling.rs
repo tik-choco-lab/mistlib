@@ -239,6 +239,34 @@ async fn rejoin_tears_down_a_live_peer_session() {
         ConnectionState::Disconnected,
         "B's connection state for A must reflect the teardown, not linger as Connected"
     );
+    assert!(
+        !tb.last_disconnect_at.read().unwrap().contains_key(&id_a),
+        "the restarted peer is a new session: its Request must not wait out the reconnect cooldown"
+    );
+}
+
+/// A peer that left the room closed its old session itself, so the
+/// disconnect armed the reconnect cooldown before its rebind was noticed.
+/// The `Rejoin` that precedes its new Request must clear that cooldown, or the
+/// lower-id side waits about 3 s before offering.
+#[tokio::test]
+async fn rejoin_after_the_old_session_closed_clears_the_reconnect_cooldown() {
+    let t = make_transport();
+    let node = NodeId("left-and-rejoined".to_string());
+    t.last_disconnect_at
+        .write()
+        .unwrap()
+        .insert(node.clone(), std::time::Instant::now());
+
+    let rejoin = MessageContent::Data(SignalingData {
+        sender_id: node.clone(),
+        receiver_id: NodeId("local".to_string()),
+        room_id: String::new(),
+        data: "1".to_string(),
+        signaling_type: SignalingType::Rejoin,
+    });
+    assert!(t.handle_message(rejoin).await.is_ok());
+    assert!(!t.last_disconnect_at.read().unwrap().contains_key(&node));
 }
 
 /// A `Rejoin` for a node with no live peer session at all must be a

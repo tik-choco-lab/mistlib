@@ -79,6 +79,11 @@ version `0.8.0-beta.6`, plus the fixes above):
   `init_with_config` with a new ID → `leave_all_rooms` → register `NULL`.
 - Published versions: npm dist-tags (`latest` 0.7.3, `beta` 0.8.0-beta.6), release assets for
   `v0.7.3` and `v0.8.0-beta.6`, and the mistlib-unity `main` package version (0.7.1).
+- Connecting, exchanging messages, and reconnecting between two peers of the same version, on one
+  machine with a local relay: npm and native releases `0.8.0-beta.6` and `0.7.3`, the native `v0.7.1`
+  engine that mistlib-unity bundles, and `develop`. Native and headless Chromium peers, 10 trials
+  each. Every step passed, but every published version delays messages by 8–9 s after a peer
+  rejoins or restarts. Results, fixes, and how to rerun are in [CONNECTIVITY.md](CONNECTIVITY.md).
 
 ## Not checked
 
@@ -87,4 +92,5 @@ version `0.8.0-beta.6`, plus the fixes above):
 - Windows and macOS native libraries. Only the Linux build was run.
 - Two peers connecting over public Nostr relays (needs two networked hosts), and connections
   between different engine versions.
-- Browser runs of the tutorial or examples.
+- The tutorial page and the examples in a browser. The engine itself was run in headless Chromium,
+  see [CONNECTIVITY.md](CONNECTIVITY.md).

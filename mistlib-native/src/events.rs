@@ -75,11 +75,16 @@ fn reset_storage_senders(ctx: Option<&Arc<SessionCtx>>, room_id: &str, node_id: 
     if let Some(ctx) = ctx {
         if let Some(overlay) = ctx.overlay.as_ref() {
             let senders = crate::storage::WANT_REGISTRY.outstanding_senders();
-            let mut rt = overlay.routing_table.lock().unwrap();
-            affected.extend(senders.into_iter().filter(|sender| {
-                sender != node_id && rt.get_next_hop(sender).as_ref() == Some(node_id)
-            }));
-            rt.on_disconnected(node_id);
+            {
+                let mut rt = overlay.routing_table.lock().unwrap();
+                affected.extend(senders.into_iter().filter(|sender| {
+                    sender != node_id && rt.get_next_hop(sender).as_ref() == Some(node_id)
+                }));
+                rt.on_disconnected(node_id);
+            }
+            // The routing table no longer lists the peer, so the periodic
+            // sync will not see this drop. End the ordered stream now.
+            overlay.on_direct_link_ended(node_id);
         }
     }
     for sender in affected {

@@ -212,6 +212,21 @@ impl OverlayRouter {
         self.reset_outgoing_streams(dropped);
     }
 
+    /// A transport reported a confirmed teardown of the direct link to `id`
+    /// (not a reconnect grace). Ends our outgoing stream toward it right away.
+    ///
+    /// Event-driven callers also remove `id` from the routing table, so the
+    /// periodic [`Self::sync_connection_states`] never sees the link as
+    /// dropped. And a peer that leaves and rejoins a room usually reconnects
+    /// within one tick. Without this, our next message to the peer's fresh
+    /// session would carry seq N+1 into a reorder buffer that expects 1, and
+    /// wait for the gap timeout (8 s).
+    ///
+    /// Must not be called while holding the routing-table lock.
+    pub fn on_direct_link_ended(&self, id: &NodeId) {
+        self.reset_outgoing_streams([id.clone()]);
+    }
+
     /// Applies the connected set to the routing table and returns the nodes
     /// whose direct link was lost since the previous snapshot.
     fn sync_routing_table(&self, connected: &HashSet<NodeId>) -> Vec<NodeId> {
@@ -519,6 +534,41 @@ mod tests {
         a.sync_connected_nodes(&HashSet::new());
 
         assert_eq!(exchange(&a, &b), (1, 1));
+        assert_eq!(exchange(&b, &a), (1, 1));
+        for expected in 2..=4 {
+            assert_eq!(exchange(&a, &b), (expected, 1));
+            assert_eq!(exchange(&b, &a), (expected, 1));
+        }
+    }
+
+    /// A peer leaves its only room and joins again. Its session (and router)
+    /// is rebuilt, and the link is back before this node's next periodic
+    /// sync. The transport's teardown event removes the peer from the routing
+    /// table, so the periodic sync never sees a drop; the event itself must
+    /// end our stream. Otherwise our next message carries the old stream's
+    /// seq into the peer's fresh reorder buffer and waits for the gap timeout.
+    #[test]
+    fn teardown_event_resets_stream_even_when_the_tick_never_sees_the_drop() {
+        let a = named_router("a");
+        let old_b = named_router("b");
+        a.sync_connection_states(&[(old_b.local_node_id.clone(), ConnectionState::Connected)]);
+        for _ in 0..3 {
+            exchange(&a, &old_b);
+            exchange(&old_b, &a);
+        }
+
+        // Transport teardown event, as in mistlib-native/mistlib-wasm events.rs.
+        a.routing_table
+            .lock()
+            .unwrap()
+            .on_disconnected(&old_b.local_node_id);
+        a.on_direct_link_ended(&old_b.local_node_id);
+        // The rejoined peer is already connected by the next periodic sync.
+        let b = named_router("b");
+        a.sync_connection_states(&[(b.local_node_id.clone(), ConnectionState::Connected)]);
+
+        // This node speaks first after the reconnect (the race seen in the field).
+        assert_eq!(exchange(&a, &b), (1, 1), "held in the fresh reorder buffer");
         assert_eq!(exchange(&b, &a), (1, 1));
         for expected in 2..=4 {
             assert_eq!(exchange(&a, &b), (expected, 1));
