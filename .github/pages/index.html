@@ -69,7 +69,7 @@
       per direction — so a crowded world never becomes a quadratic mesh.
     </p>
     <div class="copy">
-      <code id="install-cmd">npm install @tik-choco/mistlib</code>
+      <code id="install-cmd">npm install --save-exact @tik-choco/mistlib@__NPM_VERSION__</code>
       <button class="btn" id="copy-btn" type="button" data-copy-target="install-cmd" data-copied-label="Copied">Copy</button>
     </div>
     <div class="cta">
@@ -77,7 +77,7 @@
       <a class="btn" href="https://github.com/tik-choco-lab/mistlib#readme">Documentation</a>
       <a class="btn" href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/demos.html">Browser demos</a>
     </div>
-    <p>New here? Open the <a href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/">hosted five-minute tutorial</a> — nothing to install — and select <strong>Room link</strong> to watch two tabs or devices exchange messages. To build the same page yourself, follow the <a href="#quickstart">quickstart below</a>. For Unity, Python, or the JavaScript wrapper, go to the <a href="https://github.com/tik-choco-lab/mistlib-examples">runnable examples</a>.</p>
+    <p>New here? Open the <a href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/">hosted five-minute tutorial</a> — nothing to install — and select <strong>Room link</strong> to watch two tabs or devices exchange messages. The hosted tutorial and demos are deployed separately and run their own engine version, so they only talk to peers on that version. To build your own page, follow the <a href="#quickstart">quickstart below</a>: it and the install command above both load <strong>__VERSION__</strong>. <a href="#downloads">Every way to get it</a> lists the version each channel installs and what it can talk to.</p>
   </section>
 
   <section id="features">
@@ -210,12 +210,14 @@ try {
     <h2>Every way to get it</h2>
     <div class="scroller">
       <table>
-        <thead><tr><th>Target</th><th>How</th></tr></thead>
+        <thead><tr><th>Target</th><th>How</th><th>Engine and peers</th></tr></thead>
         <tbody>
-          <tr><td>Bundled web app</td><td><code>npm install @tik-choco/mistlib</code></td></tr>
-          <tr><td>Latest build, this site</td><td><code>./pkg/mistlib_wasm.js</code></td></tr>
-          <tr><td>Unity, Python, JavaScript wrapper</td><td><a href="https://github.com/tik-choco-lab/mistlib-examples">Wrappers and samples in mistlib-examples</a></td></tr>
-          <tr><td>C/C++ and other engines</td><td><a href="https://github.com/tik-choco-lab/mistlib/releases/latest">Native library from Releases</a></td></tr>
+          <tr><td>Bundled web app</td><td><code>npm install --save-exact @tik-choco/mistlib@__NPM_VERSION__</code></td><td>__NPM_VERSION__. Talks to the quickstart above, the CDN URL below and native __VERSION__</td></tr>
+          <tr><td>Web page without a build</td><td><code>https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@__NPM_VERSION__/mistlib_wasm.js</code></td><td>__NPM_VERSION__, same peers as the npm row</td></tr>
+          <tr><td>This site's build</td><td><code>./pkg/mistlib_wasm.js</code></td><td>__NPM_VERSION__ until the next stable release replaces it. Do not depend on it</td></tr>
+          <tr><td>C/C++ and other engines</td><td><a href="https://github.com/tik-choco-lab/mistlib/releases/tag/__VERSION__">Native library from the __VERSION__ release</a></td><td>__NPM_VERSION__, same peers as the npm row</td></tr>
+          <tr><td>Hosted tutorial and browser demos</td><td><a href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/demos.html">Browser demos</a></td><td>Their own version, which can differ from __NPM_VERSION__. See <a href="https://github.com/tik-choco-lab/mistlib/blob/main/COMPATIBILITY.md#which-combinations-can-talk-to-each-other">which combinations can talk to each other</a></td></tr>
+          <tr><td>Unity, Python, JavaScript wrapper</td><td><a href="https://github.com/tik-choco-lab/mistlib-examples">Wrappers and samples in mistlib-examples</a></td><td>The engine each wrapper pins. See <a href="https://github.com/tik-choco-lab/mistlib/blob/main/COMPATIBILITY.md#which-combinations-can-talk-to-each-other">which combinations can talk to each other</a></td></tr>
         </tbody>
       </table>
     </div>
@@ -226,6 +228,7 @@ try {
       <br>For a no-build setup, import from
       <code>https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@__NPM_VERSION__/mistlib_wasm.js</code>.
     </p>
+    <p class="note" id="npm-tags">Installing without a version follows the npm <code>latest</code> or <code>beta</code> tag, which can load a different engine from this page. Every peer in a room must load the same engine: check <code>get_version()</code> on each one.</p>
   </section>
 
 </main>

@@ -67,7 +67,7 @@
       节点通过 WebRTC 直接通信。mistlib 限制每个节点的连接数，并根据 3D 空间中的距离选择连接对象：兴趣区域内最近的一批节点，以及每个方向各一个节点。即使参与者增多，连接总数也不会呈平方增长。
     </p>
     <div class="copy">
-      <code id="install-cmd">npm install @tik-choco/mistlib</code>
+      <code id="install-cmd">npm install --save-exact @tik-choco/mistlib@__NPM_VERSION__</code>
       <button class="btn" id="copy-btn" type="button" data-copy-target="install-cmd" data-copied-label="已复制">复制</button>
     </div>
     <div class="cta">
@@ -75,7 +75,7 @@
       <a class="btn" href="https://github.com/tik-choco-lab/mistlib/blob/main/README.zh.md">文档</a>
       <a class="btn" href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/demos.html">浏览器演示</a>
     </div>
-    <p>初次使用？打开无需安装的<a href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/">在线五分钟教程</a>，选择 <strong>Room link</strong>，即可看到两个标签页或设备互发消息。要自己制作同样的页面，请按照<a href="#quickstart">下面的快速入门</a>操作；如需使用 Unity、Python 或 JavaScript 封装，请查看<a href="https://github.com/tik-choco-lab/mistlib-examples">可运行的示例</a>。</p>
+    <p>初次使用？打开无需安装的<a href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/">在线五分钟教程</a>，选择 <strong>Room link</strong>，即可看到两个标签页或设备互发消息。在线教程和演示单独部署，运行各自的引擎版本，只能与相同版本的节点通信。要制作自己的页面，请按照<a href="#quickstart">下面的快速入门</a>操作：快速入门和上面的安装命令都加载 <strong>__VERSION__</strong>。各分发渠道安装的版本及可通信的对象见<a href="#downloads">获取方式</a>。</p>
   </section>
 
   <section id="features">
@@ -205,12 +205,14 @@ try {
     <h2>获取方式</h2>
     <div class="scroller">
       <table>
-        <thead><tr><th>用途</th><th>获取方式</th></tr></thead>
+        <thead><tr><th>用途</th><th>获取方式</th><th>引擎与通信对象</th></tr></thead>
         <tbody>
-          <tr><td>使用打包工具的 Web 应用</td><td><code>npm install @tik-choco/mistlib</code></td></tr>
-          <tr><td>最新构建（本站）</td><td><code>./pkg/mistlib_wasm.js</code></td></tr>
-          <tr><td>Unity、Python、JavaScript 封装</td><td><a href="https://github.com/tik-choco-lab/mistlib-examples">mistlib-examples 中的封装与示例</a></td></tr>
-          <tr><td>C/C++ 及其他引擎</td><td><a href="https://github.com/tik-choco-lab/mistlib/releases/latest">从发布页面获取原生库</a></td></tr>
+          <tr><td>使用打包工具的 Web 应用</td><td><code>npm install --save-exact @tik-choco/mistlib@__NPM_VERSION__</code></td><td>__NPM_VERSION__。可与上面的快速入门、下面的 CDN URL 及原生 __VERSION__ 通信</td></tr>
+          <tr><td>无需构建的 Web 页面</td><td><code>https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@__NPM_VERSION__/mistlib_wasm.js</code></td><td>__NPM_VERSION__，通信对象与 npm 一行相同</td></tr>
+          <tr><td>本站构建</td><td><code>./pkg/mistlib_wasm.js</code></td><td>在下一个稳定版替换之前为 __NPM_VERSION__。请勿依赖</td></tr>
+          <tr><td>C/C++ 及其他引擎</td><td><a href="https://github.com/tik-choco-lab/mistlib/releases/tag/__VERSION__">从 __VERSION__ 发布页面获取原生库</a></td><td>__NPM_VERSION__，通信对象与 npm 一行相同</td></tr>
+          <tr><td>在线教程和浏览器演示</td><td><a href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/demos.html">浏览器演示</a></td><td>运行各自的版本，可能与 __NPM_VERSION__ 不同。请参阅<a href="https://github.com/tik-choco-lab/mistlib/blob/main/COMPATIBILITY.md#which-combinations-can-talk-to-each-other">可互相通信的组合</a></td></tr>
+          <tr><td>Unity、Python、JavaScript 封装</td><td><a href="https://github.com/tik-choco-lab/mistlib-examples">mistlib-examples 中的封装与示例</a></td><td>各封装固定的引擎版本。请参阅<a href="https://github.com/tik-choco-lab/mistlib/blob/main/COMPATIBILITY.md#which-combinations-can-talk-to-each-other">可互相通信的组合</a></td></tr>
         </tbody>
       </table>
     </div>
@@ -219,6 +221,7 @@ try {
       <br>无需构建时，请从以下 URL 导入：
       <code>https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@__NPM_VERSION__/mistlib_wasm.js</code>
     </p>
+    <p class="note" id="npm-tags">不指定版本安装时，会安装 npm <code>latest</code> 或 <code>beta</code> 标签对应的版本，其引擎可能与本页不同。同一房间中的所有节点必须加载相同的引擎，请在每个节点上检查 <code>get_version()</code>。</p>
   </section>
 
 </main>

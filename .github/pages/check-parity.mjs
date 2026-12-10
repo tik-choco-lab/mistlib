@@ -4,6 +4,12 @@ const wasmManifest = readFileSync(new URL('../../mistlib-wasm/Cargo.toml', impor
 const wasmVersion = wasmManifest.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
 if (!wasmVersion) throw new Error('Missing mistlib-wasm package version.');
 const pinnedImport = `https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@${wasmVersion}/mistlib_wasm.js`;
+// The deployed page replaces __NPM_VERSION__ and __VERSION__ with the release it was built from.
+// Every install path it offers must load that same engine, so a reader who copies any of them
+// gets peers that can talk to the quickstart. Unpinned npm tags move independently of the page.
+const pinnedInstall = 'npm install --save-exact @tik-choco/mistlib@__NPM_VERSION__';
+const releaseLink = 'https://github.com/tik-choco-lab/mistlib/releases/tag/__VERSION__';
+const compatibility = 'https://github.com/tik-choco-lab/mistlib/blob/main/COMPATIBILITY.md#which-combinations-can-talk-to-each-other';
 
 const documentation = {
   'index.html': 'https://github.com/tik-choco-lab/mistlib#readme',
@@ -60,6 +66,26 @@ function readPage(file) {
           (!elementIds.has(attribute(tag, 'data-copy-status')) ||
            !attribute(tag, 'data-copied-message') || !attribute(tag, 'data-failed-message'))))) {
     throw new Error(`${file}: every copy button needs an existing target, a copied label, and localized status messages`);
+  }
+
+  const text = html.replace(/<[^>]+>/g, ' ');
+  const installs = [...text.matchAll(/npm\s+(?:install|i|add)\b[^\n]*?@tik-choco\/mistlib\S*/g)].map(([command]) => command);
+  const cdnUrls = [...text.matchAll(/https:\/\/cdn\.jsdelivr\.net\/npm\/@tik-choco\/mistlib\S*/g)].map(([url]) => url);
+  // The bare release list is fine as a navigation link; a specific release must be this page's.
+  const releaseHrefs = externalHrefs.filter(href => /github\.com\/tik-choco-lab\/mistlib\/releases\//.test(href));
+  const downloads = html.match(/<section\b[^>]*\bid="downloads"[^>]*>([\s\S]*?)<\/section>/)?.[1] ?? '';
+  if (installCommand[0] !== pinnedInstall || !installs.length || installs.some(command => command !== pinnedInstall) ||
+      !downloads.includes(`<code>${pinnedInstall}</code>`)) {
+    throw new Error(`${file}: every npm install command, including #install-cmd and the downloads table, must be "${pinnedInstall}"`);
+  }
+  if (!cdnUrls.length || cdnUrls.some(url => !url.startsWith(pinnedImport.replace(wasmVersion, '__NPM_VERSION__')))) {
+    throw new Error(`${file}: every jsDelivr URL must use @__NPM_VERSION__`);
+  }
+  if (!releaseHrefs.length || releaseHrefs.some(href => href !== releaseLink)) {
+    throw new Error(`${file}: native release links must point to ${releaseLink}, not releases/latest`);
+  }
+  if (!downloads.includes(`href="${compatibility}"`)) {
+    throw new Error(`${file}: the downloads section must link to the COMPATIBILITY.md table for versions it does not pin`);
   }
 
   return { sectionIds, externalHrefs, installCommand, codeBlocks, versionLabel, copyTargets };

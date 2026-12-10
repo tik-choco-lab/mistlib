@@ -67,7 +67,7 @@
       ピアは WebRTC で直接通信します。mistlib は各ノードの接続数に上限を設け、3D 空間での距離に基づいて、関心領域内の近いピアと各方向に 1 つずつのピアを選びます。参加者が増えても接続数が二次的に増えることはありません。
     </p>
     <div class="copy">
-      <code id="install-cmd">npm install @tik-choco/mistlib</code>
+      <code id="install-cmd">npm install --save-exact @tik-choco/mistlib@__NPM_VERSION__</code>
       <button class="btn" id="copy-btn" type="button" data-copy-target="install-cmd" data-copied-label="コピーしました">コピー</button>
     </div>
     <div class="cta">
@@ -75,7 +75,7 @@
       <a class="btn" href="https://github.com/tik-choco-lab/mistlib/blob/main/README.ja.md">ドキュメント</a>
       <a class="btn" href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/demos.html">ブラウザーデモ</a>
     </div>
-    <p>初めての方は、インストール不要の <a href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/">公開中の 5 分チュートリアル</a> を開き、<strong>Room link</strong> を選んでください。2 つのタブや端末でメッセージを交換する様子を確認できます。同じページを自分で作るには <a href="#quickstart">下のクイックスタート</a> を、Unity、Python、JavaScript ラッパーを使う場合は <a href="https://github.com/tik-choco-lab/mistlib-examples">実行できるサンプル</a> を参照してください。</p>
+    <p>初めての方は、インストール不要の <a href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/">公開中の 5 分チュートリアル</a> を開き、<strong>Room link</strong> を選んでください。2 つのタブや端末でメッセージを交換する様子を確認できます。公開中のチュートリアルとデモは別に配信されていて、独自のエンジン版で動くため、同じ版のピアとしか通信できません。自分のページを作るには <a href="#quickstart">下のクイックスタート</a> に従ってください。クイックスタートと上のインストールコマンドは、どちらも <strong>__VERSION__</strong> を読み込みます。配布チャネルごとの導入版と通信できる相手は <a href="#downloads">入手方法</a> にまとめています。</p>
   </section>
 
   <section id="features">
@@ -205,12 +205,14 @@ try {
     <h2>入手方法</h2>
     <div class="scroller">
       <table>
-        <thead><tr><th>用途</th><th>入手方法</th></tr></thead>
+        <thead><tr><th>用途</th><th>入手方法</th><th>エンジンと通信相手</th></tr></thead>
         <tbody>
-          <tr><td>バンドルする Web アプリ</td><td><code>npm install @tik-choco/mistlib</code></td></tr>
-          <tr><td>最新ビルド（このサイト）</td><td><code>./pkg/mistlib_wasm.js</code></td></tr>
-          <tr><td>Unity、Python、JavaScript ラッパー</td><td><a href="https://github.com/tik-choco-lab/mistlib-examples">mistlib-examples のラッパーとサンプル</a></td></tr>
-          <tr><td>C/C++ や他のエンジン</td><td><a href="https://github.com/tik-choco-lab/mistlib/releases/latest">リリースからネイティブライブラリを入手</a></td></tr>
+          <tr><td>バンドルする Web アプリ</td><td><code>npm install --save-exact @tik-choco/mistlib@__NPM_VERSION__</code></td><td>__NPM_VERSION__。上のクイックスタート、下の CDN URL、ネイティブ __VERSION__ と通信できます</td></tr>
+          <tr><td>ビルドしない Web ページ</td><td><code>https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@__NPM_VERSION__/mistlib_wasm.js</code></td><td>__NPM_VERSION__。通信相手は npm の行と同じです</td></tr>
+          <tr><td>このサイトのビルド</td><td><code>./pkg/mistlib_wasm.js</code></td><td>次の安定版で置き換わるまでは __NPM_VERSION__。依存しないでください</td></tr>
+          <tr><td>C/C++ や他のエンジン</td><td><a href="https://github.com/tik-choco-lab/mistlib/releases/tag/__VERSION__">__VERSION__ のリリースからネイティブライブラリを入手</a></td><td>__NPM_VERSION__。通信相手は npm の行と同じです</td></tr>
+          <tr><td>公開中のチュートリアルとブラウザーデモ</td><td><a href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/demos.html">ブラウザーデモ</a></td><td>独自の版で動き、__NPM_VERSION__ と異なる場合があります。<a href="https://github.com/tik-choco-lab/mistlib/blob/main/COMPATIBILITY.md#which-combinations-can-talk-to-each-other">通信できる組み合わせ</a> を参照してください</td></tr>
+          <tr><td>Unity、Python、JavaScript ラッパー</td><td><a href="https://github.com/tik-choco-lab/mistlib-examples">mistlib-examples のラッパーとサンプル</a></td><td>各ラッパーが固定するエンジン。<a href="https://github.com/tik-choco-lab/mistlib/blob/main/COMPATIBILITY.md#which-combinations-can-talk-to-each-other">通信できる組み合わせ</a> を参照してください</td></tr>
         </tbody>
       </table>
     </div>
@@ -219,6 +221,7 @@ try {
       <br>ビルドせずに使う場合は、次の URL からインポートしてください。
       <code>https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@__NPM_VERSION__/mistlib_wasm.js</code>
     </p>
+    <p class="note" id="npm-tags">バージョンを指定せずにインストールすると npm の <code>latest</code> または <code>beta</code> タグの版が入り、このページと異なるエンジンになる場合があります。同じルームのピアはすべて同じエンジンを読み込む必要があります。各ピアで <code>get_version()</code> を確認してください。</p>
   </section>
 
 </main>
