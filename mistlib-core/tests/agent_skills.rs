@@ -8,7 +8,10 @@
 //!   the skills, READMEs and llms.txt matches COMPATIBILITY.md;
 //! - the Unity skill names both packages with their versions and APIs, and keeps the first
 //!   exchange (check A) and repeated Play Mode (check B) as separate checks;
-//! - the READMEs and llms.txt point at the skills.
+//! - the READMEs and llms.txt point at the skills;
+//! - CONNECTIVITY.md and AGENTS.md follow the same pins, and their relative links resolve;
+//! - the three crates share one version, and COMPATIBILITY.md publishes it as the npm `latest`
+//!   or `beta` version, so the documents never lag behind the code they describe.
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -19,6 +22,9 @@ const SKILLS: &str = "skills";
 const COMPATIBILITY: &str = "COMPATIBILITY.md";
 const GUIDES: [&str; 4] = ["README.md", "README.ja.md", "README.zh.md", "llms.txt"];
 const UNITY_SKILL: &str = "mistlib-unity";
+/// Other documents whose pins and relative links are checked.
+const DOCUMENTS: [&str; 2] = ["CONNECTIVITY.md", "AGENTS.md"];
+const CRATES: [&str; 3] = ["mistlib-core", "mistlib-native", "mistlib-wasm"];
 
 /// Versions published in COMPATIBILITY.md.
 #[derive(Debug, PartialEq)]
@@ -346,6 +352,55 @@ fn check(root: &Path) -> Vec<String> {
             problems.push(format!("{guide}: does not link to skills/README.md"));
         }
     }
+    for document in DOCUMENTS {
+        let file = root.join(document);
+        let text = read(&file);
+        problems.extend(link_problems(document, &file, &text));
+        problems.extend(pin_problems(document, &text, &v));
+    }
+    let crates: Vec<(String, Option<String>)> = CRATES
+        .iter()
+        .map(|name| {
+            let manifest = format!("{name}/Cargo.toml");
+            let version = package_version(&read(&root.join(&manifest)));
+            (manifest, version)
+        })
+        .collect();
+    problems.extend(crate_version_problems(&crates, &v));
+    problems
+}
+
+/// The `version` of the `[package]` table in a Cargo manifest.
+fn package_version(manifest: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+        } else if in_package {
+            if let Some(value) = line.strip_prefix("version") {
+                let value = value.trim_start().strip_prefix('=')?.trim();
+                return Some(value.trim_matches('"').to_string());
+            }
+        }
+    }
+    None
+}
+
+/// The crates must share one version that COMPATIBILITY.md lists as published on npm.
+/// The release process rewrites the pins and COMPATIBILITY.md in the commit that bumps the crates.
+fn crate_version_problems(crates: &[(String, Option<String>)], v: &Versions) -> Vec<String> {
+    let mut problems = Vec::new();
+    let published = [v.npm_latest.as_str(), v.npm_beta.as_str()];
+    for (manifest, version) in crates {
+        match version {
+            None => problems.push(format!("{manifest}: no [package] version")),
+            Some(version) if !published.contains(&version.as_str()) => problems.push(format!(
+                "{manifest}: version {version} is not the npm latest or beta version in \
+                 {COMPATIBILITY} {published:?}"
+            )),
+            Some(_) => {}
+        }
+    }
     problems
 }
 
@@ -412,6 +467,24 @@ fn detects_stale_pins() {
     let stale = "@tik-choco/mistlib@0.9.0 `just fetch 1.0.0` \
         com.tik-choco.mistlib#v0.9.0 `MistLib 1.0.0 initialized`";
     assert_eq!(pin_problems("stale", stale, &v).len(), 4);
+}
+
+#[test]
+fn crate_versions_must_be_published_in_compatibility() {
+    let v = versions(FIXTURE).expect("fixture versions");
+    assert_eq!(
+        package_version("[package]\nname = \"x\"\nversion = \"1.0.0\"\n[dependencies]\n"),
+        Some("1.0.0".to_string())
+    );
+    assert_eq!(
+        package_version("[dependencies]\nserde = { version = \"1.0\" }\n"),
+        None
+    );
+    let crate_at = |version: Option<&str>| ("x/Cargo.toml".to_string(), version.map(String::from));
+    let current = [crate_at(Some("1.1.0-beta.1")), crate_at(Some("1.0.0"))];
+    assert!(crate_version_problems(&current, &v).is_empty());
+    let drifted = [crate_at(Some("1.1.0-beta.2")), crate_at(None)];
+    assert_eq!(crate_version_problems(&drifted, &v).len(), 2);
 }
 
 #[test]

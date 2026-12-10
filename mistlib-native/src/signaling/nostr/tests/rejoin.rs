@@ -8,7 +8,9 @@
 
 use super::super::NostrSignaler;
 use super::{config, data, recv_available};
-use mistlib_core::signaling::nostr::build_message_event_with_sequence_and_joined_at;
+use mistlib_core::signaling::nostr::{
+    build_message_event_with_sequence_and_joined_at, NostrCrypto,
+};
 use mistlib_core::signaling::{MessageContent, SignalingType};
 use mistlib_core::types::NodeId;
 use tokio::sync::mpsc;
@@ -19,6 +21,7 @@ const OLD_EPOCH: u64 = 1_000;
 /// [`OLD_EPOCH`] via an ordinary `Request` message (the only message type
 /// that can establish a first-time binding without needing
 /// `requested_pubkeys` pre-populated), draining the message it delivers.
+/// Returns the seed event's `created_at`.
 async fn seed_initial_binding(
     alice: &NostrSignaler,
     old_bob: &NostrSignaler,
@@ -27,7 +30,7 @@ async fn seed_initial_binding(
     room_id: &str,
     tx: &mpsc::Sender<MessageContent>,
     rx: &mut mpsc::Receiver<MessageContent>,
-) {
+) -> u64 {
     let old_bob_identity = old_bob.current_identity().await;
     let alice_identity = alice.current_identity().await;
     let first = build_message_event_with_sequence_and_joined_at(
@@ -40,6 +43,7 @@ async fn seed_initial_binding(
         Some(OLD_EPOCH),
     )
     .unwrap();
+    let created_at = first.created_at;
     alice.process_event(first, tx.clone()).await.unwrap();
     assert_eq!(
         alice.discovery_table.lock().await.pubkey_for_node(bob_id),
@@ -49,6 +53,7 @@ async fn seed_initial_binding(
     // Drain the Request delivery itself; every test below only cares about
     // what happens on the *next* message.
     let _ = rx.recv().await;
+    created_at
 }
 
 /// Scenario 1: a peer known as `(node B, pubkey P1, epoch E1)` sends a
@@ -288,7 +293,8 @@ async fn rejoin_with_equal_or_older_epoch_is_rejected_and_emits_no_rejoin() {
     alice.set_room_id(room_id).await.unwrap();
     let (tx, mut rx) = mpsc::channel(8);
 
-    seed_initial_binding(&alice, &old_bob, &bob_id, &alice_id, room_id, &tx, &mut rx).await;
+    let seed_created_at =
+        seed_initial_binding(&alice, &old_bob, &bob_id, &alice_id, room_id, &tx, &mut rx).await;
 
     for (label, candidate_epoch) in [("equal", OLD_EPOCH), ("older", OLD_EPOCH - 1)] {
         let impostor_bob = NostrSignaler::new(bob_id.clone(), config());
@@ -309,6 +315,16 @@ async fn rejoin_with_equal_or_older_epoch_is_rejected_and_emits_no_rejoin() {
             Some(candidate_epoch),
         )
         .unwrap();
+        // A later `created_at` with an equal epoch is a newer binding and wins by design
+        // (`DiscoveryTable::bind_node_with_stamp`). Pin the attempt to the seed's second so
+        // the test does not depend on whether the wall clock ticked in between.
+        let mut attempt = attempt;
+        attempt.created_at = seed_created_at;
+        attempt.refresh_id();
+        attempt.sig = impostor_bob
+            .crypto
+            .sign_event(&impostor_identity, &attempt)
+            .unwrap();
 
         assert!(
             alice.process_event(attempt, tx.clone()).await.is_err(),
