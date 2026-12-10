@@ -22,9 +22,11 @@
 | 无需安装，让两个节点互发消息 | [五分钟教程](#五分钟教程)：一个 HTML 文件加一个本地 Web 服务器 |
 | 在浏览器中制作小型多人游戏原型 | [P2P 多人游戏](#p2p-多人游戏) |
 | 在 Web 应用中使用 MistLib | 通过 npm 或固定版本的 CDN 地址[安装](#安装) |
-| 使用 Unity | 实验性的 [mistlib-unity](https://github.com/tik-choco-lab/mistlib-unity#readme) 包。Unity 与浏览器之间收发消息请参阅 [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser) |
+| 使用 Unity | 要与浏览器收发消息，请使用 [mistlib-examples 的 Unity 封装](https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser)（`MistEngine`，引擎 0.8.0-beta.6）。仅在 Unity 之间通信时，可使用实验性的 [mistlib-unity](https://github.com/tik-choco-lab/mistlib-unity#readme) 包（`MistClient`，引擎 0.7.1）。两者加载的引擎不同，不支持互相通信，请参阅 [Unity 包](COMPATIBILITY.md#unity-packages) |
 | 使用 Python、C/C++ 或其他引擎 | [Releases](https://github.com/tik-choco-lab/mistlib/releases/latest) 中的原生库，以及 [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme) 中的封装和示例 |
 | 查看使用 MistLib 的成品应用 | [使用 mistlib 的应用](#使用-mistlib-的应用) |
+
+使用 AI 编程代理？让它读取 [llms.txt](llms.txt)，或安装[面向代理的 Skills](skills/README.md)。其中说明了如何固定版本、Unity 的两条路径，以及如何确认第一次消息交换。
 
 以前使用 [MistNet](https://github.com/tik-choco-lab/mistnet)？MistNet 是较早的仅支持 Unity 的库。MistLib 是之后推出的库，同时支持浏览器和原生应用，新项目请使用 MistLib。
 

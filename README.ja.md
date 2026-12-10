@@ -22,9 +22,11 @@
 | インストールせずに 2 つのピアでメッセージを送り合う | [5 分チュートリアル](#5-分チュートリアル)。HTML ファイル 1 つとローカル Web サーバーで試せます |
 | ブラウザーで小規模なマルチプレイゲームを試作する | [P2P マルチプレイゲーム](#p2p-マルチプレイゲーム) |
 | Web アプリに MistLib を組み込む | npm またはバージョンを固定した CDN の URL から[導入](#導入) |
-| Unity で使う | 実験的な [mistlib-unity](https://github.com/tik-choco-lab/mistlib-unity#readme) パッケージ。Unity とブラウザー間のメッセージ交換は [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser) を参照 |
+| Unity で使う | ブラウザーとメッセージを交換するなら [mistlib-examples の Unity ラッパー](https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser)（`MistEngine`、エンジン 0.8.0-beta.6）。Unity 同士だけなら実験的な [mistlib-unity](https://github.com/tik-choco-lab/mistlib-unity#readme) パッケージ（`MistClient`、エンジン 0.7.1）。この 2 つはエンジンが異なり、組み合わせての利用は未対応です。[Unity パッケージ](COMPATIBILITY.md#unity-packages)を参照 |
 | Python、C/C++、その他のエンジンで使う | [Releases](https://github.com/tik-choco-lab/mistlib/releases/latest) のネイティブライブラリと、[mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme) のラッパーとサンプル |
 | MistLib を使った完成アプリを見る | [mistlib を使っているもの](#mistlib-を使っているもの) |
+
+AI コーディングエージェントを使う場合は、[llms.txt](llms.txt) を読ませるか、[エージェント向け Skills](skills/README.md) を導入してください。バージョンの固定、Unity の 2 つの経路、最初のメッセージ交換の確認方法をまとめています。
 
 [MistNet](https://github.com/tik-choco-lab/mistnet) を使っていた場合: MistNet は以前の Unity 専用ライブラリです。MistLib はその後に作られた、ブラウザーとネイティブアプリにも対応するライブラリです。新しいプロジェクトでは MistLib を使ってください。
 

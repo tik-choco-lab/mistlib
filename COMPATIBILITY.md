@@ -40,6 +40,30 @@ which pins the same `0.8.0-beta.6` engine as the browser tutorial.
 Matching versions is not enough. Both peers also need the same discovery settings: the same room,
 `inviteSalt` and `inviteCode`, and at least one Nostr relay that both peers can reach.
 
+## Unity packages
+
+Two Unity packages exist. They share the package name `com.tik-choco.mistlib`, have different C#
+APIs, and load different engines. Install only one per project.
+
+| | mistlib-examples Unity wrapper | mistlib-unity |
+| --- | --- | --- |
+| Recommended for | Unity that talks to a browser, the tutorials, the web demos or Python. **The default** | Unity-only projects that want a Git URL install with a released engine bundled |
+| Package version | `0.2.0` | `0.7.1` |
+| Engine | `0.8.0-beta.6`, from `just fetch 0.8.0-beta.6` | `0.7.1`, bundled |
+| C# API | `MistLib.MistEngine` component (`MistEngine.I`) | `TikChoco.MistLib.MistClient`, `MistRuntimeHost` |
+| Install | Checkout of the `develop` branch, **Install package from disk**, `wrappers/unity/MistLib/package.json` | Git URL `https://github.com/tik-choco-lab/mistlib-unity.git?path=Packages/com.tik-choco.mistlib#v0.7.1` |
+| Play Mode exit handling | On `develop`: leaves every room, then waits up to 5 s for a late `RoomJoinFailed` | `0.7.1`: `MistClient` leaves every room before a script reload. Disposing a client still initialized when Play Mode ends is unreleased |
+
+Use the wrapper's `develop` branch: its Play Mode exit handling is not on `main` yet.
+
+The [mistlib-unity skill](skills/mistlib-unity/SKILL.md) gives an agent the same choice and two
+separate acceptance checks. Neither has been run in a Unity Editor by the project yet:
+
+| Check | What it shows | Status |
+| --- | --- | --- |
+| A. Clean Unity project → browser, first exchange | Install, engine load, discovery and a message round trip with the mistlib-examples text tutorial | Not run |
+| B. Repeated Play Mode | Three sessions with domain reload and three without, each reconnecting and completing a round trip, with no crash or late callback after exit | Not run. The call order was replayed through the C ABI (see [What was checked](#what-was-checked)) |
+
 ## Unity Editor: repeated Play Mode sessions
 
 The Unity Editor keeps a native plug-in loaded until the Editor quits. A second Play Mode session
@@ -87,8 +111,9 @@ version `0.8.0-beta.6`, plus the fixes above):
 
 ## Not checked
 
-- Running inside the Unity Editor. No Unity installation was available. Editor behavior on
-  domain reload is inferred from the C ABI replay above.
+- Running inside the Unity Editor, including checks A and B in [Unity packages](#unity-packages).
+  No Unity installation was available. Editor behavior on domain reload is inferred from the C ABI
+  replay above.
 - Windows and macOS native libraries. Only the Linux build was run.
 - Two peers connecting over public Nostr relays (needs two networked hosts), and connections
   between different engine versions.

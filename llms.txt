@@ -10,6 +10,12 @@ Browser peers use WebRTC. Native peers can also negotiate ICE+QUIC. Nostr relays
 - CDN: import `https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.6/mistlib_wasm.js` in a browser module and await its default export before calling the Wasm API.
 - Rust: clone the repository and check out a release tag. Build the native library with `cargo build --release -p mistlib-native` from that checkout. For a Cargo path dependency on `mistlib-native`, apply the checkout’s vendored `[patch.crates-io]` entries in your own workspace root, with paths adjusted to the checkout. Engines can also use the C ABI from a prebuilt release.
 
+## Unity
+
+- To talk to a browser, use the mistlib-examples Unity wrapper: `MistLib.MistEngine`, engine `0.8.0-beta.6` from `just fetch 0.8.0-beta.6`, installed from disk from the `develop` branch.
+- For Unity-only projects, mistlib-unity `0.7.1` (`TikChoco.MistLib.MistClient`, engine 0.7.1 bundled) is an alternative. It is not supported with any current browser path.
+- Both packages are named `com.tik-choco.mistlib`. Install only one. Leave the node ID empty so each Play Mode session gets a new one.
+
 ## Main API
 
 - `init_with_config(id, json)` initializes a node. Use a distinct ID per peer and matching discovery settings.
@@ -33,5 +39,7 @@ Peers using Nostr need a common reachable relay for discovery. Default STUN help
 - [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme): Runnable examples, Python, Web and Unity wrappers, and a Unity-to-browser sample.
 - [mistlib-unity](https://github.com/tik-choco-lab/mistlib-unity#readme): Experimental Unity Package Manager package for MistLib.
 - [Releases](https://github.com/tik-choco-lab/mistlib/releases): Versioned native libraries and Wasm bundles.
+- [Agent skills](https://github.com/tik-choco-lab/mistlib/blob/develop/skills/README.md): Skills for coding agents: version pinning, the Unity paths, and how to verify a first exchange and repeated Play Mode.
+- [Compatibility](https://github.com/tik-choco-lab/mistlib/blob/develop/COMPATIBILITY.md): Which versions talk to each other and what has been verified.
 
 MistNet is the earlier Unity-only library from the same organization. Use MistLib for new projects.

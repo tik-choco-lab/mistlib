@@ -22,9 +22,11 @@ Pick the row that matches what you are building. Every path runs the same engine
 | See two peers exchange a message, with no install | [Five-minute tutorial](#five-minute-tutorial): one HTML file and a local web server |
 | Prototype a small multiplayer game in the browser | [P2P multiplayer games](#p2p-multiplayer-games) |
 | Add MistLib to a web app | [Install](#install) from npm or a pinned CDN URL |
-| Build with Unity | The experimental [mistlib-unity](https://github.com/tik-choco-lab/mistlib-unity#readme) package. To message a browser from Unity, see [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser) |
+| Build with Unity | To message a browser, the [mistlib-examples Unity wrapper](https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser) (`MistEngine`, engine 0.8.0-beta.6). For Unity-only projects, the experimental [mistlib-unity](https://github.com/tik-choco-lab/mistlib-unity#readme) package (`MistClient`, engine 0.7.1). They load different engines and are not supported together; see [Unity packages](COMPATIBILITY.md#unity-packages) |
 | Use Python, C/C++ or another engine | A native library from [Releases](https://github.com/tik-choco-lab/mistlib/releases/latest) and the wrappers and samples in [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme) |
 | See finished apps that use MistLib | [Built with mistlib](#built-with-mistlib) |
+
+Using an AI coding agent? Point it at [llms.txt](llms.txt), or install the [agent skills](skills/README.md). They cover version pinning, the two Unity paths, and how to verify a first message exchange.
 
 Coming from [MistNet](https://github.com/tik-choco-lab/mistnet)? MistNet is the earlier Unity-only library. MistLib is the newer library and also covers browsers and native apps, so start new projects here.
 
