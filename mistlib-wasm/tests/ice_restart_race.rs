@@ -36,6 +36,10 @@ impl Peer {
             inbound_activity: disconnect_grace::InboundActivity::new(),
         }
     }
+
+    fn signaled_sdp(&self, sdp: &str) -> String {
+        sdp.to_owned()
+    }
 }
 
 async fn send_negotiation_reliably(

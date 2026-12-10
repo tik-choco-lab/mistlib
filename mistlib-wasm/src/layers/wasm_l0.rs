@@ -23,6 +23,7 @@
 use crate::app::{Session, WasmEngineEventHandler};
 use crate::layers::wasm_l1::WasmL1Transport;
 use crate::signaling::{WasmBootstrapSignaler, WasmNostrSignaler, WasmWebSocketSignaler};
+use crate::transport::peer_relay::RelayedTransport;
 use crate::transport::webrtc::WasmWebRtcTransport;
 use async_trait::async_trait;
 use mistlib_core::config::{Config, SignalingMode};
@@ -352,11 +353,22 @@ pub(crate) async fn run_leave(
 }
 
 fn teardown_session(session: &Session) {
+    if let Some(relayed) = &session.relayed {
+        relayed.relay().close();
+    }
     session.webrtc.close_all_peer_connections();
     session.engine.leave_room();
 }
 
 async fn teardown_session_and_wait(session: &Session) {
+    if let Some(relayed) = &session.relayed {
+        let in_use = !relayed.relay().stats().relayed_peers.is_empty();
+        relayed.relay().close();
+        if in_use {
+            // Let the sealed goodbyes leave before their links close.
+            gloo_timers::future::TimeoutFuture::new(50).await;
+        }
+    }
     session.webrtc.close_all_peer_connections();
     session.engine.leave_room_and_wait().await;
 }
@@ -461,9 +473,32 @@ async fn build_session(
         local_id.clone(),
     ));
 
+    // WebSocket signaling has no per-peer keys, so circuits could never open.
+    let relayed = (config.peer_relay.enabled && config.signaling.mode != SignalingMode::WebSocket)
+        .then(|| {
+            Arc::new(RelayedTransport::new(
+                webrtc.clone(),
+                routed_signaler.clone() as Arc<dyn Signaler>,
+                &config,
+                local_id.clone(),
+                room_id.clone(),
+            ))
+        });
+    if let Some(relayed) = &relayed {
+        router_arc
+            .routing_table
+            .lock()
+            .unwrap()
+            .set_sealed_peers(relayed.relay().sealed_peers());
+    }
+    let network_transport: Arc<dyn mistlib_core::transport::Transport> = match &relayed {
+        Some(relayed) => relayed.clone(),
+        None => webrtc.clone(),
+    };
+
     let ctx = RunningContext {
         transport: overlay_transport.clone(),
-        network_transport: Some(webrtc.clone() as Arc<dyn mistlib_core::transport::Transport>),
+        network_transport: Some(network_transport),
         signaling_handler: ws_signaling_handler,
         p2p_signaling_handler: Some(p2p_signaling_handler),
         signaling_dispatch: Some(overlay_transport.clone() as Arc<dyn Signaler>),
@@ -511,6 +546,7 @@ async fn build_session(
     Ok(Session {
         engine,
         webrtc,
+        relayed,
         l1_transport: l1,
     })
 }

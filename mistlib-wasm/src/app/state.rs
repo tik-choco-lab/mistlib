@@ -71,6 +71,16 @@ pub(crate) fn session_webrtc(room_id: &str) -> Option<Arc<WasmWebRtcTransport>> 
     SESSIONS.with(|s| s.borrow().get(room_id).map(|sess| sess.webrtc.clone()))
 }
 
+pub(crate) fn session_relayed(
+    room_id: &str,
+) -> Option<Arc<crate::transport::peer_relay::RelayedTransport>> {
+    SESSIONS.with(|s| {
+        s.borrow()
+            .get(room_id)
+            .and_then(|sess| sess.relayed.clone())
+    })
+}
+
 pub(crate) fn insert_session(room_id: String, session: Session) {
     SESSIONS.with(|s| {
         s.borrow_mut().insert(room_id, session);

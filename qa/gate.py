@@ -31,12 +31,93 @@ def load(path):
                       parse_constant=lambda value: (_ for _ in ()).throw(ValueError(f"invalid number {value}")))
 
 
+def summarize_advisory(path, identity, expected_cases, commit, version, policy_path, native_sha, package_sha):
+    """Describe a record-only browser report. Never raises and never affects authorization.
+
+    A missing, failed, stale or malformed report is reported as such so it is visible in the
+    run summary, but only the required reports decide whether a candidate may be published.
+    """
+    summary = {"id": identity, "status": "missing"}
+    if path is None:
+        return summary
+    try:
+        report = load(path)
+        problems = []
+        if report.get("id") != identity:
+            problems.append("report id differs from its file name")
+        if report.get("schema") != 1:
+            problems.append("unknown report schema")
+        if report.get("commit") != commit or report.get("version") != version:
+            problems.append("stale report")
+        if report.get("policySha256") != sha256(policy_path):
+            problems.append("different policy")
+        if report.get("allowDirty", False) is not False:
+            problems.append("development-only run")
+        if report.get("nativeSha256") != native_sha or report.get("packageSha256") != package_sha:
+            problems.append("different artifacts")
+        cases = report.get("cases")
+        cases = cases if type(cases) is list else []
+        by_id = {}
+        for case in cases:
+            if type(case) is dict and type(case.get("id")) is str:
+                if case["id"] in by_id:
+                    problems.append(f"duplicate case {case['id']}")
+                by_id[case["id"]] = case
+        # A case is excluded only with a recorded reason; anything else that did not pass failed.
+        excluded = {key: case for key, case in by_id.items() if case.get("notApplicable") is True and
+                    case.get("passed") is not True and type(case.get("reason")) is str and case["reason"].strip()}
+        passed = sorted(key for key, case in by_id.items() if case.get("passed") is True and not case.get("error"))
+        failed = sorted(key for key in by_id if key not in excluded and key not in passed and key in expected_cases)
+        not_run = sorted(expected_cases - set(by_id))
+        summary.update({
+            "browserVersion": report.get("browserVersion") if type(report.get("browserVersion")) is str else None,
+            "expectedCases": len(expected_cases), "passedCases": len([key for key in passed if key in expected_cases]),
+            "failedCases": failed, "notRunCases": not_run,
+            "notApplicable": [{"id": key, "reason": excluded[key]["reason"]} for key in sorted(excluded) if key in expected_cases],
+            "unexpectedCases": sorted(set(by_id) - expected_cases),
+            "problems": problems, "error": report.get("error") if type(report.get("error")) is str else None,
+        })
+        if problems or summary["unexpectedCases"]:
+            summary["status"] = "invalid"
+        elif failed or not_run or summary["error"] or report.get("passed") is not True:
+            summary["status"] = "failed"
+        else:
+            summary["status"] = "passed-with-exclusions" if excluded else "passed"
+    except Exception as error:  # Advisory evidence must never be able to stop the gate.
+        summary.update({"status": "invalid", "problems": [f"unreadable report: {error}"]})
+    return summary
+
+
+def render_advisory(advisory):
+    """Markdown for the run summary."""
+    if not advisory:
+        return ""
+    lines = ["### Record-only browsers (do not block publication)", "",
+             "| Report | Status | Passed | Failed | Not run | Not applicable |", "| --- | --- | --- | --- | --- | --- |"]
+    for identity, item in sorted(advisory.items()):
+        lines.append(f"| {identity} | {item['status']} | {item.get('passedCases', 0)}/{item.get('expectedCases', '?')} | "
+                     f"{len(item.get('failedCases', []))} | {len(item.get('notRunCases', []))} | {len(item.get('notApplicable', []))} |")
+    for identity, item in sorted(advisory.items()):
+        details = [("Failed", item.get("failedCases", [])), ("Not run", item.get("notRunCases", [])),
+                   ("Problems", item.get("problems", []))]
+        details += [("Not applicable", [f"{entry['id']}: {entry['reason']}" for entry in item.get("notApplicable", [])])]
+        for title, values in details:
+            if values:
+                lines += ["", f"**{identity} — {title}**", ""] + [f"- {value}" for value in values]
+    return "\n".join(lines) + "\n"
+
+
 def evaluate(dist, reports, commit, version, policy_path):
     policy = load(policy_path)
     require(policy.get("schema") == 1, "unknown policy schema")
     for field in ("nativeTargets", "browsers", "phases"):
         values = policy.get(field)
         require(type(values) is list and len(values) > 0 and len(values) == len(set(values)), f"empty/duplicate policy {field}")
+    advisory_browsers = policy.get("advisoryBrowsers", [])
+    require(type(advisory_browsers) is list and len(advisory_browsers) == len(set(advisory_browsers)) and
+            all(type(name) is str for name in advisory_browsers), "invalid policy advisoryBrowsers")
+    # A browser is either required or record-only, never both: record-only can't weaken a required one.
+    require(not set(advisory_browsers) & set(policy["browsers"]), "browser cannot be both required and advisory")
     require(set(policy["phases"]) == {"delivery", "aoi", "multi-room", "leave-rejoin", "relay-outage", "peer-restart", "storage", "storage-wan", "soak"}, "incomplete phase policy")
     for field in ("messagesPerDirection", "connectionDeadlineMs", "deliveryDeadlineMs", "negativeObservationMs", "soakSeconds", "rejoinCycles"):
         require(number(policy.get(field), 1), f"invalid policy {field}")
@@ -82,9 +163,13 @@ def evaluate(dist, reports, commit, version, policy_path):
         require(metadata.get("type") == "module" and metadata.get("main") == "mistlib_wasm.js" and
                 metadata.get("types") == "mistlib_wasm.d.ts", "broken npm JavaScript/TypeScript entrypoints")
     required_reports = {f"native-{target}" for target in policy["nativeTargets"]} | {f"browser-{browser}" for browser in policy["browsers"]}
+    advisory_files = {f"browser-{browser}": None for browser in advisory_browsers}
     seen = set()
     verified_reports = {}
     for path in reports.glob("*.json"):
+        if path.stem in advisory_files:
+            advisory_files[path.stem] = path  # Judged separately; cannot fail the gate.
+            continue
         report = load(path)
         identity = report.get("id")
         require(identity in required_reports and identity not in seen, f"unexpected/duplicate report {identity}")
@@ -118,6 +203,8 @@ def evaluate(dist, reports, commit, version, policy_path):
         require(all(info.get("version") == version and info.get("commit") == commit and info.get("dirty") is False and info.get("profile") == "release" for info in infos), f"wrong loaded build {identity}")
         require({info.get("target") for info in infos} == ({target, "wasm32-unknown-unknown"} if browser else {target}), f"wrong loaded target {identity}")
         for case in cases:
+            # "Not applicable" exists only for record-only browsers; a required report cannot use it.
+            require("notApplicable" not in case, f"required report excludes a case {identity}/{case.get('id')}")
             require(case.get("passed") is True and number(case.get("durationMs"), 0.001), f"failed/unmeasured case {identity}/{case.get('id')}")
             require(not case.get("error"), f"case contains an error {identity}/{case.get('id')}")
             phase = case["id"].split("/")[1]
@@ -178,10 +265,18 @@ def evaluate(dist, reports, commit, version, policy_path):
                 require(number(metrics.get("observedMs"), policy["soakSeconds"] * 1000) and number(metrics.get("samples"), 2), "insufficient soak samples")
         verified_reports[identity] = report
     require(seen == required_reports, f"missing reports: {sorted(required_reports - seen)}")
+    advisory = {}
+    for identity, path in advisory_files.items():
+        expected = {f"{pair}/{phase}" for pair in ["browser-browser", "browser-native", "native-browser"] for phase in policy["phases"]}
+        expected.add("native-native-browser/mixed-room")
+        wasm = manifests["wasm"]
+        advisory[identity] = summarize_advisory(path, identity, expected, commit, version, policy_path,
+                                                manifests["native-linux-x86_64"]["binarySha256"], wasm["files"][wasm["package"]])
     # Includes only shipping files; publishers recheck these immediately before use.
     files = {name: digest for manifest in manifests.values() for name, digest in manifest["files"].items()}
+    # "advisory" is informational: verify.py ignores it when deciding whether a receipt may publish.
     return {"schema": 1, "passed": True, "commit": commit, "version": version,
-            "policySha256": sha256(policy_path), "files": files, "reports": verified_reports}
+            "policySha256": sha256(policy_path), "files": files, "reports": verified_reports, "advisory": advisory}
 
 
 def main():
@@ -189,12 +284,18 @@ def main():
     for key in ("dist", "reports", "commit", "version", "out"):
         parser.add_argument(f"--{key}", required=True)
     parser.add_argument("--policy", default=str(Path(__file__).with_name("policy.json")))
+    parser.add_argument("--summary", help="append a Markdown summary of record-only browsers (e.g. $GITHUB_STEP_SUMMARY)")
     args = parser.parse_args()
     output = Path(args.out)
     output.unlink(missing_ok=True)  # A failed rerun must not leave a successful receipt behind.
     result = evaluate(Path(args.dist), Path(args.reports), args.commit, args.version, Path(args.policy))
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(result, indent=2) + "\n")
+    text = render_advisory(result["advisory"])
+    print(text)
+    if args.summary and text:
+        with open(args.summary, "a") as summary:
+            summary.write(text)
 
 
 if __name__ == "__main__":

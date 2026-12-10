@@ -359,6 +359,7 @@ mod join_state_tests {
         Session {
             engine,
             webrtc,
+            relayed: None,
             l1_transport,
         }
     }

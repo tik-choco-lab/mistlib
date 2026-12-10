@@ -146,7 +146,7 @@ pub(super) async fn trigger_ice_restart(
         room_id,
         negotiation_delivery,
         SignalingType::Offer,
-        sdp,
+        peer.signaled_sdp(&sdp),
     )
     .await;
 }

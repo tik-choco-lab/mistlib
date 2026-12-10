@@ -10,18 +10,6 @@ const documentation = {
   'ja.html': 'https://github.com/tik-choco-lab/mistlib/blob/main/README.ja.md',
   'zh.html': 'https://github.com/tik-choco-lab/mistlib/blob/main/README.zh.md',
 };
-// The hosted tutorial page shows English and Japanese on one page, so every language links to it.
-const tutorial = {
-  'index.html': 'https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/',
-  'ja.html': 'https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/',
-  'zh.html': 'https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/',
-};
-// The game demo picks its language from `?lang=`.
-const gameDemo = {
-  'index.html': 'https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/',
-  'ja.html': 'https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/?lang=ja',
-  'zh.html': 'https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/?lang=zh',
-};
 
 function attribute(tag, name) {
   return tag.match(new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i'))
@@ -61,9 +49,8 @@ function readPage(file) {
     throw new Error(`${file}: every section must have a unique ID`);
   }
   if (installCommand.length !== 1 || !installCommand[0] || !codeBlocks.length ||
-      versionLabel.length !== 1 || !versionLabel[0] || !externalHrefs.includes(documentation[file]) ||
-      !externalHrefs.includes(tutorial[file]) || !externalHrefs.includes(gameDemo[file])) {
-    throw new Error(`${file}: missing or invalid install command, code block, version label, documentation link, tutorial link, or game demo link`);
+      versionLabel.length !== 1 || !versionLabel[0] || !externalHrefs.includes(documentation[file])) {
+    throw new Error(`${file}: missing or invalid install command, code block, version label, or documentation link`);
   }
 
   if (!copyTargets.includes('install-cmd') || !copyTargets.includes('quickstart-code') ||
@@ -84,9 +71,7 @@ for (const file of ['ja.html', 'zh.html']) {
   const expected = {
     ...english,
     externalHrefs: english.externalHrefs
-      .map(href => href === documentation['index.html'] ? documentation[file]
-        : href === tutorial['index.html'] ? tutorial[file]
-        : href === gameDemo['index.html'] ? gameDemo[file] : href)
+      .map(href => href === documentation['index.html'] ? documentation[file] : href)
       .sort(),
   };
   for (const field of Object.keys(expected)) {

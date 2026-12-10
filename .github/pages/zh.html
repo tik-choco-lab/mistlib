@@ -67,17 +67,15 @@
       节点通过 WebRTC 直接通信。mistlib 限制每个节点的连接数，并根据 3D 空间中的距离选择连接对象：兴趣区域内最近的一批节点，以及每个方向各一个节点。即使参与者增多，连接总数也不会呈平方增长。
     </p>
     <div class="copy">
-      <code id="install-cmd">npm install --save-exact @tik-choco/mistlib@__NPM_VERSION__</code>
+      <code id="install-cmd">npm install @tik-choco/mistlib</code>
       <button class="btn" id="copy-btn" type="button" data-copy-target="install-cmd" data-copied-label="已复制">复制</button>
     </div>
     <div class="cta">
-      <a class="btn btn-primary" href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/">五分钟教程</a>
-      <a class="btn" href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/?lang=zh">游戏演示</a>
+      <a class="btn btn-primary" href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/">五分钟上手</a>
       <a class="btn" href="https://github.com/tik-choco-lab/mistlib/blob/main/README.zh.md">文档</a>
-      <a class="btn" href="https://github.com/tik-choco-lab/mistlib-examples#readme">可运行的示例</a>
-      <a class="btn" href="#apps">试用 TC 应用</a>
+      <a class="btn" href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/demos.html">浏览器演示</a>
     </div>
-    <p>初次使用？五分钟教程无需安装，直接在浏览器中运行（页面为英文和日文）：在另一个标签页或另一台设备上打开房间链接并发送消息。游戏演示使用同一引擎，最多 4 人移动棋子。要让你自己的应用与它们连接，请安装上面的版本。如需在 Unity、Python 或原生引擎中使用，请参阅<a href="#downloads">获取方式</a>。</p>
+    <p>初次使用？打开无需安装的<a href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/">在线五分钟教程</a>，选择 <strong>Room link</strong>，即可看到两个标签页或设备互发消息。要自己制作同样的页面，请按照<a href="#quickstart">下面的快速入门</a>操作；如需使用 Unity、Python 或 JavaScript 封装，请查看<a href="https://github.com/tik-choco-lab/mistlib-examples">可运行的示例</a>。</p>
   </section>
 
   <section id="features">
@@ -116,7 +114,7 @@
       TC 系列是一组使用 mistlib 在节点之间共享状态的浏览器应用。
     </p>
     <div class="apps">
-      <a class="app-chip" href="https://tik-choco.github.io/tc-vrsns2/">TC Space</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-space/">TC Space</a>
       <a class="app-chip" href="https://tik-choco.github.io/tc-town/">TC Town</a>
       <a class="app-chip" href="https://tik-choco.github.io/tc-chat/">TC Chat</a>
       <a class="app-chip" href="https://tik-choco.github.io/tc-vrm-viewer/">TC Avatar</a>
@@ -141,60 +139,62 @@
     <span class="copy-status" id="sample-copy-status" role="status" aria-live="polite"></span>
     <button class="btn" id="copy-sample-btn" type="button" data-copy-target="quickstart-code" data-copy-status="sample-copy-status" data-copied-label="已复制" data-copied-message="代码已复制到剪贴板。" data-failed-message="无法复制。请选中代码后手动复制。" aria-label="复制快速开始代码">复制</button>
   </div>
-<pre><code id="quickstart-code">import init, {
-  init_with_config, join_room, update_position, send_message,
-  register_event_callback, MistEvent, Delivery,
-} from "@tik-choco/mistlib";
-
-await init();
-
-init_with_config("alice", JSON.stringify({
-  signaling: {
-    mode: "nostr",
-    nostr: {
-      relays: ["wss://relay.example.com"],
-      inviteSalt: "my-app",          // peers sharing a salt and code find each other
-      inviteCode: "a-shared-secret", // pick your own, the built-ins are placeholders
-    },
-  },
-  aoiRange: 20.0,
-}));
-
-const room = "lobby";
+<pre><code id="quickstart-code">&lt;!doctype html&gt;
+&lt;meta charset="utf-8"&gt;
+&lt;title&gt;MistLib quickstart&lt;/title&gt;
+&lt;pre id="log"&gt;&lt;/pre&gt;
+&lt;script type="module"&gt;
+const output = document.querySelector("#log");
+const log = (message) =&gt; { output.textContent += message + "\n"; };
+const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-register_event_callback((eventType, fromId, payload, roomId) =&gt; {
-  if (roomId !== room) return;
+try {
+  const nodeId = prompt("Peer ID (alice or bob)")?.trim();
+  const inviteCode = prompt("Shared invite code")?.trim();
+  if (!nodeId || !inviteCode) throw new Error("Enter a peer ID and invite code.");
 
-  switch (eventType) {
-    case MistEvent.RoomJoined:
-      console.log(`Joined ${roomId}. Waiting for a peer…`);
-      update_position(0.0, 1.5, 0.0);
-      break;
-    case MistEvent.PeerConnected:
-      console.log(`Peer connected: ${fromId}. Sending hello…`);
-      send_message(fromId, new TextEncoder().encode("hello"), Delivery.Reliable);
-      break;
-    case MistEvent.Raw:
-      console.log(`Received from ${fromId}: ${decoder.decode(payload)}`);
-      break;
-    case MistEvent.RoomJoinFailed:
-      console.error(`Could not join ${roomId}: ${decoder.decode(payload)}`);
-      break;
-  }
-});
+  const {
+    default: init, init_with_config, join_room_async, send_message_in_room,
+    register_event_callback, MistEvent, Delivery,
+  } = await import("https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@__NPM_VERSION__/mistlib_wasm.js");
+  await init();
+  const ready = init_with_config(nodeId, JSON.stringify({
+    signaling: { mode: "nostr", nostr: { inviteSalt: "mistlib-quickstart", inviteCode } },
+  }));
+  if (!ready) throw new Error("Invalid MistLib configuration.");
 
-join_room(room);</code></pre>
+  const room = "lobby";
+  register_event_callback((event, fromId, payload, roomId) =&gt; {
+    if (roomId !== room) return;
+    if (event === MistEvent.PeerConnected) {
+      log(`Connected to ${fromId}. Sending hello…`);
+      try {
+        send_message_in_room(room, fromId, encoder.encode("hello"), Delivery.Reliable);
+      } catch (error) {
+        log(`Send failed: ${error}`);
+      }
+    } else if (event === MistEvent.Raw) {
+      log(`Received from ${fromId}: ${decoder.decode(payload)}`);
+    }
+  });
+
+  log(`Joining ${room}…`);
+  await join_room_async(room);
+  log(`Joined ${room}. Waiting for a peer…`);
+} catch (error) {
+  log(`MistLib error: ${error}`);
+}
+&lt;/script&gt;</code></pre>
 </div>
     <p class="note">
-      在两个浏览器标签页中运行示例。第一个标签页使用 <code>alice</code> 作为节点 ID，
-      第二个标签页将 <code>init_with_config</code> 的第一个参数改为 <code>bob</code>。
-      两个标签页都加入 <code>lobby</code>，使用 <code>nostr</code> 信令模式，并使用相同的
-      <code>relays</code> 列表、<code>inviteSalt</code>（<code>my-app</code>）和 <code>inviteCode</code>（<code>a-shared-secret</code>）。
-      在两个标签页中，将 <code>wss://relay.example.com</code> 替换为可用的 Nostr 中继地址。
-      各标签页的控制台会显示已加入房间，正在等待对端连接。连接后，Alice 的标签页应显示
-      <code>Received from bob: hello</code>，Bob 的标签页应显示 <code>Received from alice: hello</code>。
-      如果加入房间失败，控制台会显示原因。
+      将代码保存为空目录中的 <code>index.html</code>，在该目录中运行
+      <code>python3 -m http.server 8000 --bind 127.0.0.1</code>，然后在两个浏览器标签页中打开
+      <code>http://localhost:8000</code>。在一个标签页中输入 <code>alice</code>，另一个中输入 <code>bob</code>，
+      并在两边输入同一个新的邀请码。页面使用默认的 Nostr 中继列表，无需任何配置。
+      连接后，Alice 的标签页显示 <code>Received from bob: hello</code>，Bob 的标签页显示 <code>Received from alice: hello</code>。
+      如果标签页一直停在 <code>Joining lobby…</code>，请检查浏览器能否访问互联网。
+      在其他设备上试用或在受限网络中排查问题，请参阅 <a href="https://github.com/tik-choco-lab/mistlib/blob/main/README.zh.md">README 中的“五分钟教程”</a>。
     </p>
     <p class="note">
       每次化身移动时，请调用 <code>update_position</code>。网络拓扑和兴趣区域会根据位置更新。
@@ -207,10 +207,10 @@ join_room(room);</code></pre>
       <table>
         <thead><tr><th>用途</th><th>获取方式</th></tr></thead>
         <tbody>
-          <tr><td>使用打包工具的 Web 应用</td><td><code>npm install --save-exact @tik-choco/mistlib@__NPM_VERSION__</code></td></tr>
+          <tr><td>使用打包工具的 Web 应用</td><td><code>npm install @tik-choco/mistlib</code></td></tr>
           <tr><td>最新构建（本站）</td><td><code>./pkg/mistlib_wasm.js</code></td></tr>
-          <tr><td>Unity</td><td>与浏览器通信：<a href="https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser">mistlib-examples 的 Unity 封装</a>（引擎 0.8.0-beta.6）。仅 Unity 之间：<a href="https://github.com/tik-choco-lab/mistlib-unity#readme">mistlib-unity 包</a>（引擎 0.7.1）。两者均为实验性</td></tr>
-          <tr><td>C/C++、Python 及其他引擎</td><td><a href="https://github.com/tik-choco-lab/mistlib/releases/latest">从发布页面获取原生库</a></td></tr>
+          <tr><td>Unity、Python、JavaScript 封装</td><td><a href="https://github.com/tik-choco-lab/mistlib-examples">mistlib-examples 中的封装与示例</a></td></tr>
+          <tr><td>C/C++ 及其他引擎</td><td><a href="https://github.com/tik-choco-lab/mistlib/releases/latest">从发布页面获取原生库</a></td></tr>
         </tbody>
       </table>
     </div>

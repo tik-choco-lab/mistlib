@@ -5,9 +5,11 @@ use bytes::Bytes;
 use std::sync::Arc;
 
 pub mod bulk_pacing;
+pub mod peer_relay;
 pub mod reliable_unordered;
 pub mod send;
 pub mod track_audience;
+pub mod track_id;
 
 #[derive(Debug, Clone)]
 pub struct NetworkEvent {

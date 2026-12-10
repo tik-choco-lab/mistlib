@@ -77,6 +77,27 @@ pub(super) async fn build_session_context(room_id: String, local_id: NodeId) -> 
         );
         link_selector = link_selector.with_ice_quic(quic);
     }
+    // WebSocket signaling has no per-peer keys, so circuits could never open.
+    if (config.peer_relay.enabled || config.peer_relay.serve)
+        && config.signaling.mode != SignalingMode::WebSocket
+    {
+        link_selector = link_selector.with_peer_relay(
+            &config,
+            local_id.clone(),
+            room_id.clone(),
+            routed_signaler.clone() as Arc<dyn Signaler>,
+            Arc::new(crate::runtime::TokioRuntime::new(
+                ENGINE.runtime.handle().clone(),
+            )),
+        );
+        if let Some(relay) = link_selector.peer_relay() {
+            router
+                .routing_table
+                .lock()
+                .unwrap()
+                .set_sealed_peers(relay.sealed_peers());
+        }
+    }
     let link_selector = Arc::new(link_selector);
     let ws_signaling_handler = Arc::new(RoutedSignalingHandler::new(
         routed_signaler.clone(),
@@ -128,7 +149,8 @@ fn build_signaler(config: &Config, local_id: &NodeId) -> Arc<BootstrapSignaler> 
                 .expect("Nostr signaling mode requires validated Nostr config");
             Arc::new(BootstrapSignaler::Nostr(Arc::new(
                 NostrSignaler::new(local_id.clone(), nostr_config)
-                    .with_local_relay_preference(config.signaling.mode == SignalingMode::NostrAuto),
+                    .with_local_relay_preference(config.signaling.mode == SignalingMode::NostrAuto)
+                    .with_respond_to_all(config.peer_relay.serve),
             )))
         }
     }

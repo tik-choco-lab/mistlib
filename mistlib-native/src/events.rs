@@ -29,13 +29,15 @@ pub fn dispatch_event(message_type: u32, room_id: &str, from: &NodeId, data: &[u
     }
 }
 
-async fn mark_connected(ctx: &Arc<SessionCtx>, node_id: NodeId) {
+async fn mark_connected(ctx: &Arc<SessionCtx>, node_id: NodeId, announce: bool) {
     ctx.ensure_node_registered(&node_id);
     if let Some(overlay) = ctx.overlay.as_ref() {
         let mut rt = overlay.routing_table.lock().unwrap();
         rt.on_connected(node_id.clone());
     }
-    dispatch_event(EVENT_PEER_CONNECTED, &ctx.room_id, &node_id, b"joined");
+    if announce {
+        dispatch_event(EVENT_PEER_CONNECTED, &ctx.room_id, &node_id, b"joined");
+    }
 }
 
 /// Marks `node_id` connected within a specific room's session. This is the
@@ -44,8 +46,35 @@ async fn mark_connected(ctx: &Arc<SessionCtx>, node_id: NodeId) {
 pub fn on_connected_internal(room_id: String, node_id: NodeId) {
     ENGINE.runtime.spawn(async move {
         if let Some(ctx) = ENGINE.get_session(&room_id).await {
-            mark_connected(&ctx, node_id).await;
+            // Already connected to the application through the peer relay.
+            let announce =
+                peer_relay(Some(&ctx)).is_none_or(|relay| relay.note_direct_connected(&node_id));
+            mark_connected(&ctx, node_id, announce).await;
         }
+    });
+}
+
+fn peer_relay(
+    ctx: Option<&Arc<SessionCtx>>,
+) -> Option<&mistlib_core::transport::peer_relay::PeerRelay> {
+    ctx?.link_selector.as_ref()?.peer_relay()
+}
+
+/// The peer relay reached `node_id` without a direct link (SPEC-26).
+pub(crate) fn on_relay_connected(room_id: String, node_id: NodeId) {
+    ENGINE.runtime.spawn(async move {
+        if let Some(ctx) = ENGINE.get_session(&room_id).await {
+            mark_connected(&ctx, node_id, true).await;
+        }
+    });
+}
+
+/// The relayed peer is gone and has no direct link either.
+pub(crate) fn on_relay_disconnected(room_id: String, node_id: NodeId) {
+    ENGINE.runtime.spawn(async move {
+        let ctx = ENGINE.get_session(&room_id).await;
+        mark_disconnected(ctx.as_ref(), &room_id, &node_id).await;
+        request_immediate_rebalance(ctx);
     });
 }
 
@@ -55,7 +84,7 @@ pub fn on_connected_internal(room_id: String, node_id: NodeId) {
 pub fn on_connected_primary(node_id: NodeId) {
     ENGINE.runtime.spawn(async move {
         if let Some(ctx) = ENGINE.primary_session().await {
-            mark_connected(&ctx, node_id).await;
+            mark_connected(&ctx, node_id, true).await;
         } else {
             tracing::debug!("on_connected: no active session, dropping notification");
         }
@@ -64,6 +93,9 @@ pub fn on_connected_primary(node_id: NodeId) {
 
 async fn mark_disconnected(ctx: Option<&Arc<SessionCtx>>, room_id: &str, node_id: &NodeId) {
     reset_storage_senders(ctx, room_id, node_id);
+    if let Some(signaler) = ctx.and_then(|ctx| ctx.bootstrap_signaler.as_ref()) {
+        mistlib_core::signaling::Signaler::note_peer_disconnected(signaler.as_ref(), node_id).await;
+    }
     mistlib_core::stats::STATS.remove_rtt(node_id);
     dispatch_event(EVENT_PEER_DISCONNECTED, room_id, node_id, b"left");
 }
@@ -82,9 +114,8 @@ fn reset_storage_senders(ctx: Option<&Arc<SessionCtx>>, room_id: &str, node_id: 
                 }));
                 rt.on_disconnected(node_id);
             }
-            // The routing table no longer lists the peer, so the periodic
-            // sync will not see this drop. End the ordered stream now.
-            overlay.on_direct_link_ended(node_id);
+            // The periodic routing sync cannot see this drop any more.
+            overlay.end_outgoing_stream(node_id);
         }
     }
     for sender in affected {
@@ -114,6 +145,12 @@ pub(crate) async fn reset_storage_after_teardown(room_id: &str, node_id: &NodeId
 pub fn on_disconnected_internal(room_id: String, node_id: NodeId) {
     ENGINE.runtime.spawn(async move {
         let ctx = ENGINE.get_session(&room_id).await;
+        if peer_relay(ctx.as_ref()).is_some_and(|relay| !relay.note_direct_disconnected(&node_id)) {
+            // Still connected through the peer relay; only storage frames in
+            // flight on the direct link may be lost.
+            crate::storage::WANT_REGISTRY.sender_reset(&node_id, &room_id);
+            return;
+        }
         mark_disconnected(ctx.as_ref(), &room_id, &node_id).await;
 
         // Trigger an immediate re-selection instead of waiting for the next
@@ -168,12 +205,12 @@ pub(crate) mod tests {
     pub(crate) static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
     static CALLBACK_STATE: LazyLock<(Mutex<CallbackState>, Condvar)> =
         LazyLock::new(|| (Mutex::new(CallbackState::default()), Condvar::new()));
-    const FFI_TEST_PEER_PREFIX: &str = "ffi-dispatch-order-test-peer-";
-    const RUST_TEST_PEER: &str = "rust-dispatch-test-peer";
 
     type RustCallbackSeen = Vec<(u32, String, Vec<u8>)>;
     static RUST_CALLBACK_STATE: LazyLock<(Mutex<RustCallbackSeen>, Condvar)> =
         LazyLock::new(|| (Mutex::new(Vec::new()), Condvar::new()));
+    const FFI_TEST_PEER_PREFIX: &str = "ffi-callback-order-";
+    const RUST_TEST_PEER: &str = "rust-callback-test-peer";
 
     #[test]
     fn transport_disconnect_notifies_storage_even_without_a_session_or_host_callback() {
@@ -270,9 +307,7 @@ pub(crate) mod tests {
         data_len: usize,
     ) {
         let from =
-            String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(from_ptr, from_len) })
-                .to_string();
-        // Other tests can enqueue events on the shared dispatcher in parallel.
+            String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(from_ptr, from_len) });
         if !from.starts_with(FFI_TEST_PEER_PREFIX) {
             return;
         }
@@ -280,7 +315,9 @@ pub(crate) mod tests {
 
         let should_block = {
             let (lock, _) = &*CALLBACK_STATE;
-            let mut state = lock.lock().unwrap();
+            let Ok(mut state) = lock.lock() else {
+                return;
+            };
             let should_block = state.block_next;
             state.block_next = false;
             should_block
@@ -291,9 +328,10 @@ pub(crate) mod tests {
         }
 
         let (lock, cvar) = &*CALLBACK_STATE;
-        let mut state = lock.lock().unwrap();
-        state.seen.push((message_type, from, data));
-        cvar.notify_all();
+        if let Ok(mut state) = lock.lock() {
+            state.seen.push((message_type, from.into_owned(), data));
+            cvar.notify_all();
+        }
     }
 
     #[test]
@@ -351,12 +389,6 @@ pub(crate) mod tests {
         }
         ENGINE.global_callback.set(Some(blocking_test_callback));
 
-        dispatch_event(
-            EVENT_PEER_DISCONNECTED,
-            "other-room",
-            &NodeId("other-peer".to_string()),
-            b"left",
-        );
         for index in 0..5u32 {
             let from = NodeId(format!("{FFI_TEST_PEER_PREFIX}{index}"));
             let payload = format!("payload-{index}");
@@ -373,12 +405,11 @@ pub(crate) mod tests {
         drop(state);
         ENGINE.global_callback.set(None);
 
-        assert_eq!(seen.len(), 5, "timed out waiting for queued FFI events");
-        for index in 0..5u32 {
-            let event = &seen[index as usize];
-            assert_eq!(event.0, EVENT_RAW + index);
-            assert_eq!(event.1, format!("{FFI_TEST_PEER_PREFIX}{index}"));
-            assert_eq!(event.2, format!("payload-{index}").as_bytes());
+        assert_eq!(seen.len(), 5, "expected five queued FFI events");
+        for (index, (code, from, data)) in seen.iter().enumerate() {
+            assert_eq!(*code, EVENT_RAW + index as u32);
+            assert_eq!(*from, format!("{FFI_TEST_PEER_PREFIX}{index}"));
+            assert_eq!(data, format!("payload-{index}").as_bytes());
         }
     }
 }

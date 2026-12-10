@@ -1,6 +1,7 @@
 """Reproduce the release consumers locally without publishing or minting a receipt."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import platform
@@ -12,11 +13,15 @@ import zipfile
 
 from package import BINARIES, ROOT, version
 
+# Required browsers first, then record-only ones; all come from the release policy.
+POLICY = json.loads((Path(__file__).with_name("policy.json")).read_text())
+BROWSERS = POLICY["browsers"] + POLICY.get("advisoryBrowsers", [])
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["native", "browser"])
-    parser.add_argument("--browser", choices=["chromium", "firefox"], default="chromium")
+    parser.add_argument("mode", choices=["native", "browser", "peer-relay"])
+    parser.add_argument("--browser", choices=BROWSERS, default="chromium")
     parser.add_argument("--soak-seconds", type=int, default=15)
     args = parser.parse_args()
     targets = {("Linux", "x86_64"): "linux-x86_64", ("Windows", "AMD64"): "windows-x86_64",
@@ -37,13 +42,18 @@ def main():
     run("cargo", "build", "--release", "--locked", "-p", "mistlib-native")
     dist = ROOT / "dist" / "qa-local"
     run(sys.executable, "qa/package.py", "native", "--binary", ROOT / "target" / "release" / BINARIES[target], "--target", target, "--out", dist)
-    if args.mode == "browser":
+    if args.mode != "native":
         run("wasm-pack", "build", "mistlib-wasm", "--target", "web", "--release", "--", "--locked")
         run(sys.executable, "qa/package.py", "wasm", "--pkg", "mistlib-wasm/pkg", "--out", dist)
         run("node", "qa/node_modules/playwright/cli.js", "install", args.browser)
     with tempfile.TemporaryDirectory(prefix="mistlib-qa-unpack-") as temp:
         with zipfile.ZipFile(dist / f"mistlib-native-{target}-v{version()}.zip") as archive:
             archive.extractall(temp)
+        if args.mode == "peer-relay":
+            run("node", "qa/peer_relay.mjs", "--native", Path(temp) / BINARIES[target], "--browser", args.browser,
+                "--package", dist / f"tik-choco-mistlib-{version()}.tgz",
+                "--out", ROOT / "qa" / "results" / f"peer-relay-{args.browser}.json")
+            return
         command = ["node", "qa/suite.mjs", "--native", Path(temp) / BINARIES[target], "--target", target,
                    "--commit", env["MISTLIB_BUILD_COMMIT"], "--version", version(), "--soak-seconds", args.soak_seconds,
                    "--allow-dirty", "--out", ROOT / "qa" / "results" / f"local-{args.browser if args.mode == 'browser' else target}.json"]

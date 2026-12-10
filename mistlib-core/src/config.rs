@@ -26,6 +26,55 @@ pub struct Config {
     pub webrtc: WebRtcConfig,
     #[serde(default)]
     pub storage: StorageConfig,
+    #[serde(default)]
+    pub peer_relay: PeerRelayConfig,
+}
+
+/// SPEC-26 peer relay: E2E-encrypted forwarding through a native room member.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PeerRelayConfig {
+    /// Endpoint side: use a relay when a direct connection does not come up.
+    #[serde(rename = "use")]
+    pub enabled: bool,
+    /// Relay side (native only): forward circuits between direct neighbours.
+    pub serve: bool,
+    pub fallback_delay_ms: u32,
+    pub max_circuits: u32,
+    pub max_circuits_per_peer: u32,
+    pub max_bytes_per_second: u32,
+    pub max_bytes_per_second_per_peer: u32,
+}
+
+impl Default for PeerRelayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            serve: false,
+            fallback_delay_ms: 5000,
+            max_circuits: 16,
+            max_circuits_per_peer: 4,
+            max_bytes_per_second: 2_000_000,
+            max_bytes_per_second_per_peer: 1_000_000,
+        }
+    }
+}
+
+impl PeerRelayConfig {
+    pub fn validate(&self) -> Result<(), MistError> {
+        if self.serve
+            && (self.max_circuits == 0
+                || self.max_circuits_per_peer == 0
+                || self.max_bytes_per_second == 0
+                || self.max_bytes_per_second_per_peer == 0)
+        {
+            return Err(MistError::Config(
+                "peerRelay limits and rates must be greater than zero when serve is enabled"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -353,6 +402,7 @@ impl Config {
                 sctp_congestion: SctpCongestion::default(),
             },
             storage: StorageConfig::default(),
+            peer_relay: PeerRelayConfig::default(),
         }
     }
 
@@ -365,6 +415,7 @@ impl Config {
                         "invalid signaling configuration".to_string(),
                     ));
                 }
+                new_config.peer_relay.validate()?;
                 *self = new_config;
                 return Ok(());
             }

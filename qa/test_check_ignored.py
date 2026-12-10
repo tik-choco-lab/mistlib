@@ -1,7 +1,8 @@
 import json
+import subprocess
 import unittest
 
-from check_ignored import check, ignored_identities
+from check_ignored import NEXTEST_HINT, check, ignored_identities, require_nextest
 
 
 LISTING = json.loads('''{
@@ -56,3 +57,24 @@ class IgnoredTest(unittest.TestCase):
                        {"schema": 1, "tests": [LIBRARY, LIBRARY]}):
             with self.subTest(policy=policy), self.assertRaisesRegex(ValueError, "invalid ignored-test policy"):
                 check(LISTING, policy)
+
+
+class RequireNextestTest(unittest.TestCase):
+    def test_present(self):
+        calls = []
+        require_nextest(".", run=lambda *args, **kwargs: calls.append(args[0]))
+        self.assertEqual(calls, [["cargo", "nextest", "--version"]])
+
+    def test_missing_subcommand(self):
+        def run(*args, **kwargs):
+            raise subprocess.CalledProcessError(101, args[0])
+        with self.assertRaises(ValueError) as error:
+            require_nextest(".", run=run)
+        self.assertEqual(str(error.exception), NEXTEST_HINT)
+        self.assertIn("cargo install cargo-nextest", NEXTEST_HINT)
+
+    def test_missing_cargo(self):
+        def run(*args, **kwargs):
+            raise FileNotFoundError("cargo")
+        with self.assertRaisesRegex(ValueError, "cargo-nextest is required"):
+            require_nextest(".", run=run)

@@ -67,17 +67,15 @@
       ピアは WebRTC で直接通信します。mistlib は各ノードの接続数に上限を設け、3D 空間での距離に基づいて、関心領域内の近いピアと各方向に 1 つずつのピアを選びます。参加者が増えても接続数が二次的に増えることはありません。
     </p>
     <div class="copy">
-      <code id="install-cmd">npm install --save-exact @tik-choco/mistlib@__NPM_VERSION__</code>
+      <code id="install-cmd">npm install @tik-choco/mistlib</code>
       <button class="btn" id="copy-btn" type="button" data-copy-target="install-cmd" data-copied-label="コピーしました">コピー</button>
     </div>
     <div class="cta">
-      <a class="btn btn-primary" href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/">5 分チュートリアル</a>
-      <a class="btn" href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/?lang=ja">ゲームデモ</a>
+      <a class="btn btn-primary" href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/">5 分で試す</a>
       <a class="btn" href="https://github.com/tik-choco-lab/mistlib/blob/main/README.ja.md">ドキュメント</a>
-      <a class="btn" href="https://github.com/tik-choco-lab/mistlib-examples#readme">実行できるサンプル</a>
-      <a class="btn" href="#apps">TC アプリを試す</a>
+      <a class="btn" href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/demos.html">ブラウザーデモ</a>
     </div>
-    <p>はじめての方は 5 分チュートリアルから。インストールせずにブラウザーで動きます。ルームのリンクを別のタブか別の端末で開き、メッセージを送ってください。ゲームデモでは、同じエンジンで最大 4 人が駒を動かせます。自分のアプリをこれらと接続するには、上のバージョンを導入してください。Unity、Python、ネイティブのエンジンで使う場合は<a href="#downloads">入手方法</a>を参照してください。</p>
+    <p>初めての方は、インストール不要の <a href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/">公開中の 5 分チュートリアル</a> を開き、<strong>Room link</strong> を選んでください。2 つのタブや端末でメッセージを交換する様子を確認できます。同じページを自分で作るには <a href="#quickstart">下のクイックスタート</a> を、Unity、Python、JavaScript ラッパーを使う場合は <a href="https://github.com/tik-choco-lab/mistlib-examples">実行できるサンプル</a> を参照してください。</p>
   </section>
 
   <section id="features">
@@ -116,7 +114,7 @@
       TC シリーズは、mistlib を使ってピア間で状態を共有するブラウザーアプリです。
     </p>
     <div class="apps">
-      <a class="app-chip" href="https://tik-choco.github.io/tc-vrsns2/">TC Space</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-space/">TC Space</a>
       <a class="app-chip" href="https://tik-choco.github.io/tc-town/">TC Town</a>
       <a class="app-chip" href="https://tik-choco.github.io/tc-chat/">TC Chat</a>
       <a class="app-chip" href="https://tik-choco.github.io/tc-vrm-viewer/">TC Avatar</a>
@@ -141,60 +139,62 @@
     <span class="copy-status" id="sample-copy-status" role="status" aria-live="polite"></span>
     <button class="btn" id="copy-sample-btn" type="button" data-copy-target="quickstart-code" data-copy-status="sample-copy-status" data-copied-label="コピーしました" data-copied-message="コードをクリップボードにコピーしました。" data-failed-message="コピーできませんでした。コードを選択して手動でコピーしてください。" aria-label="クイックスタートのコードをコピー">コピー</button>
   </div>
-<pre><code id="quickstart-code">import init, {
-  init_with_config, join_room, update_position, send_message,
-  register_event_callback, MistEvent, Delivery,
-} from "@tik-choco/mistlib";
-
-await init();
-
-init_with_config("alice", JSON.stringify({
-  signaling: {
-    mode: "nostr",
-    nostr: {
-      relays: ["wss://relay.example.com"],
-      inviteSalt: "my-app",          // peers sharing a salt and code find each other
-      inviteCode: "a-shared-secret", // pick your own, the built-ins are placeholders
-    },
-  },
-  aoiRange: 20.0,
-}));
-
-const room = "lobby";
+<pre><code id="quickstart-code">&lt;!doctype html&gt;
+&lt;meta charset="utf-8"&gt;
+&lt;title&gt;MistLib quickstart&lt;/title&gt;
+&lt;pre id="log"&gt;&lt;/pre&gt;
+&lt;script type="module"&gt;
+const output = document.querySelector("#log");
+const log = (message) =&gt; { output.textContent += message + "\n"; };
+const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-register_event_callback((eventType, fromId, payload, roomId) =&gt; {
-  if (roomId !== room) return;
+try {
+  const nodeId = prompt("Peer ID (alice or bob)")?.trim();
+  const inviteCode = prompt("Shared invite code")?.trim();
+  if (!nodeId || !inviteCode) throw new Error("Enter a peer ID and invite code.");
 
-  switch (eventType) {
-    case MistEvent.RoomJoined:
-      console.log(`Joined ${roomId}. Waiting for a peer…`);
-      update_position(0.0, 1.5, 0.0);
-      break;
-    case MistEvent.PeerConnected:
-      console.log(`Peer connected: ${fromId}. Sending hello…`);
-      send_message(fromId, new TextEncoder().encode("hello"), Delivery.Reliable);
-      break;
-    case MistEvent.Raw:
-      console.log(`Received from ${fromId}: ${decoder.decode(payload)}`);
-      break;
-    case MistEvent.RoomJoinFailed:
-      console.error(`Could not join ${roomId}: ${decoder.decode(payload)}`);
-      break;
-  }
-});
+  const {
+    default: init, init_with_config, join_room_async, send_message_in_room,
+    register_event_callback, MistEvent, Delivery,
+  } = await import("https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@__NPM_VERSION__/mistlib_wasm.js");
+  await init();
+  const ready = init_with_config(nodeId, JSON.stringify({
+    signaling: { mode: "nostr", nostr: { inviteSalt: "mistlib-quickstart", inviteCode } },
+  }));
+  if (!ready) throw new Error("Invalid MistLib configuration.");
 
-join_room(room);</code></pre>
+  const room = "lobby";
+  register_event_callback((event, fromId, payload, roomId) =&gt; {
+    if (roomId !== room) return;
+    if (event === MistEvent.PeerConnected) {
+      log(`Connected to ${fromId}. Sending hello…`);
+      try {
+        send_message_in_room(room, fromId, encoder.encode("hello"), Delivery.Reliable);
+      } catch (error) {
+        log(`Send failed: ${error}`);
+      }
+    } else if (event === MistEvent.Raw) {
+      log(`Received from ${fromId}: ${decoder.decode(payload)}`);
+    }
+  });
+
+  log(`Joining ${room}…`);
+  await join_room_async(room);
+  log(`Joined ${room}. Waiting for a peer…`);
+} catch (error) {
+  log(`MistLib error: ${error}`);
+}
+&lt;/script&gt;</code></pre>
 </div>
     <p class="note">
-      サンプルをブラウザーの 2 つのタブで実行します。最初のタブではピア ID に <code>alice</code> を使い、
-      もう一方では <code>init_with_config</code> の第 1 引数を <code>bob</code> に変更します。
-      両方のタブで <code>lobby</code> に参加し、シグナリングモードに <code>nostr</code> を使います。
-      <code>relays</code> のリスト、<code>inviteSalt</code>（<code>my-app</code>）、<code>inviteCode</code>（<code>a-shared-secret</code>）をそろえ、
-      <code>wss://relay.example.com</code> を実際に使える Nostr リレーの URL に置き換えてください。
-      各タブのコンソールには、ルームに参加してピアの接続を待っていることが表示されます。
+      コードを空のディレクトリに <code>index.html</code> として保存し、そのディレクトリで
+      <code>python3 -m http.server 8000 --bind 127.0.0.1</code> を実行して、
+      <code>http://localhost:8000</code> をブラウザーの 2 つのタブで開きます。一方のタブに <code>alice</code>、
+      もう一方に <code>bob</code> を入力し、両方に同じ新しい招待コードを入力します。既定の Nostr リレー一覧を使うため、設定は不要です。
       接続後、Alice のタブには <code>Received from bob: hello</code>、Bob のタブには <code>Received from alice: hello</code> と表示されます。
-      ルームへの参加に失敗した場合は、コンソールに理由が表示されます。
+      <code>Joining lobby…</code> のまま進まない場合は、ブラウザーがインターネットに接続できるか確認してください。
+      別の端末での確認や、制限の厳しいネットワークでの対処は <a href="https://github.com/tik-choco-lab/mistlib/blob/main/README.ja.md">README の「5 分チュートリアル」</a> を参照してください。
     </p>
     <p class="note">
       アバターが移動するたびに <code>update_position</code> を呼び出してください。位置情報に基づいてネットワークの接続構成と関心領域が更新されます。
@@ -207,10 +207,10 @@ join_room(room);</code></pre>
       <table>
         <thead><tr><th>用途</th><th>入手方法</th></tr></thead>
         <tbody>
-          <tr><td>バンドルする Web アプリ</td><td><code>npm install --save-exact @tik-choco/mistlib@__NPM_VERSION__</code></td></tr>
+          <tr><td>バンドルする Web アプリ</td><td><code>npm install @tik-choco/mistlib</code></td></tr>
           <tr><td>最新ビルド（このサイト）</td><td><code>./pkg/mistlib_wasm.js</code></td></tr>
-          <tr><td>Unity</td><td>ブラウザーと通信する場合: <a href="https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser">mistlib-examples の Unity ラッパー</a>（エンジン 0.8.0-beta.6）。Unity 同士のみ: <a href="https://github.com/tik-choco-lab/mistlib-unity#readme">mistlib-unity パッケージ</a>（エンジン 0.7.1）。どちらも実験的</td></tr>
-          <tr><td>C/C++、Python、その他のエンジン</td><td><a href="https://github.com/tik-choco-lab/mistlib/releases/latest">リリースからネイティブライブラリを入手</a></td></tr>
+          <tr><td>Unity、Python、JavaScript ラッパー</td><td><a href="https://github.com/tik-choco-lab/mistlib-examples">mistlib-examples のラッパーとサンプル</a></td></tr>
+          <tr><td>C/C++ や他のエンジン</td><td><a href="https://github.com/tik-choco-lab/mistlib/releases/latest">リリースからネイティブライブラリを入手</a></td></tr>
         </tbody>
       </table>
     </div>

@@ -86,6 +86,21 @@ impl InvitePskCrypto {
         Ok(output)
     }
 
+    /// SPEC-26 peer-relay link secret. Symmetric like `pair_key`, but HKDF
+    /// with its own label so it never equals a signaling message key.
+    pub fn peer_link_secret(
+        &self,
+        local: &TemporarySignalingIdentity,
+        remote_pubkey: &str,
+    ) -> Result<[u8; 32]> {
+        let pair = self.pair_key(local, remote_pubkey)?;
+        let hk = Hkdf::<Sha256>::new(Some(b"mist-peer-relay-link-secret:v1"), &pair);
+        let mut output = [0u8; 32];
+        hk.expand(&pair_context(&local.public_key, remote_pubkey), &mut output)
+            .map_err(|_| MistError::Signaling("failed to derive peer link secret".to_string()))?;
+        Ok(output)
+    }
+
     fn decrypt_legacy_hex(
         &self,
         receiver: &TemporarySignalingIdentity,

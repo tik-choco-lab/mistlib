@@ -22,8 +22,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{
-    MediaStream, MessageEvent, RtcDataChannel, RtcPeerConnection, RtcPeerConnectionIceEvent,
-    RtcTrackEvent,
+    MessageEvent, RtcDataChannel, RtcPeerConnection, RtcPeerConnectionIceEvent, RtcTrackEvent,
 };
 
 async fn send_candidate_once(
@@ -186,6 +185,11 @@ pub struct Peer {
     /// instead of re-reading a state snapshot that's already stale by the
     /// time it acts on it.
     pub negotiating: tokio::sync::Mutex<()>,
+    /// Logical id of every local track ever attached to this PC, by sender.
+    /// Entries outlive an unpublish: RFC 8829 keeps a section's msid stable.
+    pub(super) sent_track_ids: Mutex<Vec<(web_sys::RtcRtpSender, String)>>,
+    /// Remote tracks reported as added and not yet reported as removed.
+    pub(super) remote_tracks: Mutex<Vec<super::remote_tracks::RemoteTrack>>,
     /// Original SDP of the last applied answer. Chrome adds trickled ICE
     /// candidates to remoteDescription.sdp, so that getter cannot identify
     /// an exact retransmission. Scoped to this Peer and replaced per answer.
@@ -256,6 +260,8 @@ impl Peer {
             reliable_send_gate: tokio::sync::Mutex::new(()),
             bulk_send_gate: tokio::sync::Mutex::new(()),
             negotiating: tokio::sync::Mutex::new(()),
+            sent_track_ids: Mutex::new(Vec::new()),
+            remote_tracks: Mutex::new(Vec::new()),
             applied_answer_sdp: Mutex::new(None),
             needs_track_reconcile: std::sync::atomic::AtomicBool::new(false),
             negotiated_max_message_bytes: AtomicU32::new(0),
@@ -600,6 +606,7 @@ impl Peer {
         };
         drop(waiters);
 
+        self.remove_all_remote_tracks();
         self.pc.close();
 
         let dropped = self.clear_send_queue();
@@ -1049,34 +1056,11 @@ impl Peer {
             .set_ondatachannel(Some(ondatachannel.as_ref().unchecked_ref()));
         ondatachannel.forget();
 
-        let remote_id_track = remote_id.clone();
+        let peer_track = Arc::downgrade(self);
         let ontrack = Closure::wrap(Box::new(move |ev: RtcTrackEvent| {
-            let track = ev.track();
-            let track_id = track.id();
-            let kind = track.kind();
-            let streams = ev.streams();
-            let stream = streams.get(0).dyn_into::<MediaStream>().ok();
-
-            crate::app::emit_media_track_added(
-                remote_id_track.clone(),
-                track_id.clone(),
-                kind.clone(),
-                track.clone(),
-                stream,
-            );
-
-            let remote_id_ended = remote_id_track.clone();
-            let track_id_ended = track_id.clone();
-            let kind_ended = kind.clone();
-            let onended = Closure::wrap(Box::new(move |_ev: web_sys::Event| {
-                crate::app::emit_media_track_removed(
-                    remote_id_ended.clone(),
-                    track_id_ended.clone(),
-                    kind_ended.clone(),
-                );
-            }) as Box<dyn FnMut(web_sys::Event)>);
-            track.set_onended(Some(onended.as_ref().unchecked_ref()));
-            onended.forget();
+            if let Some(peer) = peer_track.upgrade() {
+                peer.add_remote_track(&ev, &remote_id, &room_id);
+            }
         }) as Box<dyn FnMut(RtcTrackEvent)>);
         self.pc.set_ontrack(Some(ontrack.as_ref().unchecked_ref()));
         ontrack.forget();

@@ -316,3 +316,84 @@ fn explicit_legacy_storage_transfer_disables_pipeline() {
         &super::StorageTransferConfig::default()
     ));
 }
+
+#[test]
+fn peer_relay_defaults_in_rust_flat_and_full_json() {
+    let expected = super::PeerRelayConfig {
+        enabled: true,
+        serve: false,
+        fallback_delay_ms: 5000,
+        max_circuits: 16,
+        max_circuits_per_peer: 4,
+        max_bytes_per_second: 2_000_000,
+        max_bytes_per_second_per_peer: 1_000_000,
+    };
+    assert_eq!(super::PeerRelayConfig::default(), expected);
+    assert_eq!(
+        serde_json::from_str::<super::PeerRelayConfig>("{}").unwrap(),
+        expected
+    );
+    let mut full = serde_json::to_value(Config::default()).unwrap();
+    assert_eq!(full["peerRelay"]["use"], serde_json::json!(true));
+    assert_eq!(
+        full["peerRelay"]["fallbackDelayMs"],
+        serde_json::json!(5000)
+    );
+    full.as_object_mut().unwrap().remove("peerRelay");
+    let mut config = Config::default();
+    config.update_from_json(&full.to_string()).unwrap();
+    assert_eq!(config.peer_relay, expected);
+    config.update_from_json(r#"{"aoiRange":20}"#).unwrap();
+    assert_eq!(config.peer_relay, expected);
+}
+
+#[test]
+fn peer_relay_flat_and_full_overrides_round_trip() {
+    let mut config = Config::default();
+    config
+        .update_from_json(r#"{"peerRelay":{"use":false,"serve":true,"maxCircuits":3}}"#)
+        .unwrap();
+    assert!(!config.peer_relay.enabled);
+    assert!(config.peer_relay.serve);
+    assert_eq!(config.peer_relay.max_circuits, 3);
+    assert_eq!(config.peer_relay.max_circuits_per_peer, 4);
+    let mut reloaded = Config::default();
+    reloaded.update_from_json(&config.to_json_string()).unwrap();
+    assert_eq!(reloaded.peer_relay, config.peer_relay);
+
+    let mut full = serde_json::to_value(Config::default()).unwrap();
+    full["peerRelay"] = serde_json::json!({"serve": true, "maxBytesPerSecond": 5});
+    let mut config = Config::default();
+    config.update_from_json(&full.to_string()).unwrap();
+    assert!(config.peer_relay.serve);
+    assert_eq!(config.peer_relay.max_bytes_per_second, 5);
+}
+
+#[test]
+fn peer_relay_zero_limits_are_rejected_only_when_serving() {
+    for key in [
+        "maxCircuits",
+        "maxCircuitsPerPeer",
+        "maxBytesPerSecond",
+        "maxBytesPerSecondPerPeer",
+    ] {
+        let mut relay = serde_json::json!({"serve": true});
+        relay[key] = serde_json::json!(0);
+        let flat = serde_json::json!({ "peerRelay": relay.clone() });
+        let mut full = serde_json::to_value(Config::default()).unwrap();
+        full["peerRelay"] = relay.clone();
+        for json in [flat, full] {
+            let mut config = Config::default();
+            let err = config
+                .update_from_json(&json.to_string())
+                .expect_err("zero limit must be rejected while serving");
+            assert!(err.to_string().contains("greater than zero"), "{key}");
+            assert_eq!(config.peer_relay, super::PeerRelayConfig::default());
+        }
+        relay["serve"] = serde_json::json!(false);
+        let mut config = Config::default();
+        config
+            .update_from_json(&serde_json::json!({ "peerRelay": relay }).to_string())
+            .unwrap();
+    }
+}

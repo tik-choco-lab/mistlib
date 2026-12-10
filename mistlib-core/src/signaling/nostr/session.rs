@@ -5,6 +5,8 @@ use crate::signaling::{SignalingData, SignalingType};
 use std::collections::HashMap;
 
 pub const DEFAULT_MAX_DISCOVERY_RESPONDERS_PER_PEER: usize = 2;
+/// Unidentified members asked per `Signaler::resolve_peer_key` call.
+pub const KEY_RESOLVE_REQUESTS: usize = 2;
 
 /// Bounded reorder tolerance for `accept_message_order`.
 ///

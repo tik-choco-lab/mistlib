@@ -64,6 +64,7 @@ async fn failed_and_closed_ice_callbacks_can_reenter_the_running_engine() {
             crate::app::Session {
                 engine: engine.clone(),
                 webrtc: transport.clone(),
+                relayed: None,
                 l1_transport: Arc::new(crate::layers::wasm_l1::WasmL1Transport::new(
                     overlay,
                     engine.node_store.clone(),

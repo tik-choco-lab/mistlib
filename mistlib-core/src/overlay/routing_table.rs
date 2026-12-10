@@ -1,18 +1,35 @@
 use crate::types::NodeId;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
+
+/// SPEC-26: peers whose traffic must stay end-to-end sealed (peer relay).
+pub type SealedPeers = Arc<RwLock<HashSet<NodeId>>>;
 
 #[derive(Default)]
 pub struct RoutingTable {
     pub connected_nodes: HashSet<NodeId>,
     routes: HashMap<NodeId, NodeId>,
+    sealed: SealedPeers,
 }
 
 impl RoutingTable {
     pub fn new() -> Self {
-        Self {
-            connected_nodes: HashSet::new(),
-            routes: HashMap::new(),
-        }
+        Self::default()
+    }
+
+    pub fn set_sealed_peers(&mut self, sealed: SealedPeers) {
+        self.sealed = sealed;
+    }
+
+    /// A sealed peer that is not a direct neighbour never resolves to another
+    /// next hop: plaintext multi-hop would bypass the E2E-encrypted relay link.
+    pub fn is_sealed(&self, node: &NodeId) -> bool {
+        !self.connected_nodes.contains(node)
+            && self
+                .sealed
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(node)
     }
 
     pub fn on_connected(&mut self, id: NodeId) {
@@ -26,7 +43,7 @@ impl RoutingTable {
     }
 
     pub fn add_route(&mut self, target: NodeId, next_hop: NodeId) {
-        if target == next_hop || self.connected_nodes.contains(&target) {
+        if target == next_hop || self.connected_nodes.contains(&target) || self.is_sealed(&target) {
             return;
         }
         self.routes.insert(target, next_hop);
@@ -39,6 +56,9 @@ impl RoutingTable {
     pub fn get_next_hop(&self, node: &NodeId) -> Option<NodeId> {
         if self.connected_nodes.contains(node) {
             return Some(node.clone());
+        }
+        if self.is_sealed(node) {
+            return None;
         }
         self.routes
             .get(node)
@@ -144,5 +164,28 @@ mod tests {
 
         assert_eq!(table.get_next_hop(&NodeId("peer-x".into())), None);
         assert_eq!(table.get_next_hop(&NodeId("peer-y".into())), None);
+    }
+
+    #[test]
+    fn sealed_peer_never_resolves_to_another_hop_until_directly_connected() {
+        let mut table = RoutingTable::new();
+        let relay = NodeId("relay".into());
+        let target = NodeId("peer-c".into());
+        let sealed = super::SealedPeers::default();
+        table.set_sealed_peers(sealed.clone());
+        table.on_connected(relay.clone());
+        table.add_route(target.clone(), relay.clone());
+        sealed.write().unwrap().insert(target.clone());
+        assert_eq!(table.get_next_hop(&target), None);
+        // Learning cannot install a plaintext route while sealed.
+        table.remove_route(&target);
+        table.add_route(target.clone(), relay.clone());
+        sealed.write().unwrap().clear();
+        assert_eq!(table.get_next_hop(&target), None);
+        table.add_route(target.clone(), relay.clone());
+        assert_eq!(table.get_next_hop(&target), Some(relay.clone()));
+        sealed.write().unwrap().insert(target.clone());
+        table.on_connected(target.clone());
+        assert_eq!(table.get_next_hop(&target), Some(target));
     }
 }

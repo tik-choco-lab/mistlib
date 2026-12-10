@@ -1,5 +1,6 @@
 pub(crate) mod ice_quic;
 pub mod media_packet;
+mod peer_relay;
 pub(crate) mod selector;
 pub mod webrtc;
 

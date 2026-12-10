@@ -128,6 +128,13 @@ pub struct DiscoveryTable {
     node_to_pubkey: HashMap<NodeId, NodeBinding>,
     superseded: HashMap<String, u64>,
     binding_stamps: HashMap<NodeId, (u64, u64)>,
+    /// Pubkeys of nodes whose connection to us ended, with the entry's expiry
+    /// at that moment. They stay bound (a reconnect still works) but stop
+    /// counting as discovery responders: a node that restarts several times
+    /// under new identities (Unity Play Mode, browser reloads) would otherwise
+    /// fill the responder slots with identities that left, and no live member
+    /// would answer its next discovery until those entries expire.
+    departed: HashMap<String, u64>,
 }
 
 impl DiscoveryTable {
@@ -160,6 +167,14 @@ impl DiscoveryTable {
         self.sweep_expired(now);
         if self.is_superseded(&signaling_pubkey) {
             return;
+        }
+        // A newer discovery shows the identity is alive again.
+        if self
+            .departed
+            .get(&signaling_pubkey)
+            .is_some_and(|marked| expires_at > *marked)
+        {
+            self.departed.remove(&signaling_pubkey);
         }
         let expires_at = self
             .by_pubkey
@@ -411,6 +426,21 @@ impl DiscoveryTable {
             .collect()
     }
 
+    /// Live identities whose node id is still unknown, newest first.
+    pub fn unbound_pubkeys(&mut self) -> Vec<String> {
+        self.sweep_expired(now_unix_seconds());
+        let bound: std::collections::HashSet<_> =
+            self.node_to_pubkey.values().map(|b| &b.pubkey).collect();
+        let mut keys: Vec<_> = self
+            .by_pubkey
+            .iter()
+            .filter(|(key, _)| !bound.contains(key) && !self.superseded.contains_key(*key))
+            .map(|(key, entry)| (std::cmp::Reverse(entry.expires_at), key.clone()))
+            .collect();
+        keys.sort();
+        keys.into_iter().map(|(_, key)| key).collect()
+    }
+
     pub fn is_superseded(&self, pubkey: &str) -> bool {
         self.superseded.contains_key(pubkey)
     }
@@ -467,9 +497,31 @@ impl DiscoveryTable {
         else {
             return;
         };
+        self.departed.remove(&pubkey);
         if let Some(entry) = self.by_pubkey.get_mut(&pubkey) {
             entry.expires_at = entry.expires_at.max(now.saturating_add(ttl_seconds));
         }
+    }
+
+    /// The connection to `node_id` ended. Its identity keeps its binding but
+    /// no longer takes a discovery responder slot until it shows new signs of
+    /// life (a newer discovery or `touch_node`). Unbound nodes are ignored.
+    pub fn mark_node_departed(&mut self, node_id: &NodeId) {
+        self.sweep_expired(now_unix_seconds());
+        let Some(pubkey) = self
+            .node_to_pubkey
+            .get(node_id)
+            .map(|binding| binding.pubkey.clone())
+        else {
+            return;
+        };
+        if let Some(entry) = self.by_pubkey.get(&pubkey) {
+            self.departed.insert(pubkey, entry.expires_at);
+        }
+    }
+
+    pub fn is_departed(&self, pubkey: &str) -> bool {
+        self.departed.contains_key(pubkey)
     }
 
     pub fn active_pubkeys(&mut self) -> Vec<String> {
@@ -493,6 +545,7 @@ impl DiscoveryTable {
         let mut ranked: Vec<(String, String)> = self
             .by_pubkey
             .values()
+            .filter(|entry| !self.departed.contains_key(&entry.signaling_pubkey))
             .map(|entry| (entry.topology_rank.clone(), entry.signaling_pubkey.clone()))
             .collect();
 
@@ -516,7 +569,7 @@ impl DiscoveryTable {
             return Vec::new();
         };
 
-        let mut responders = Vec::with_capacity(limit);
+        let mut responders = Vec::with_capacity(limit.min(ranked.len()));
         for offset in 1..ranked.len() {
             let index = (subject_index + ranked.len() - offset) % ranked.len();
             let pubkey = &ranked[index].1;
@@ -544,6 +597,8 @@ impl DiscoveryTable {
             .retain(|_, binding| self.by_pubkey.contains_key(&binding.pubkey));
         self.binding_stamps
             .retain(|node, _| self.node_to_pubkey.contains_key(node));
+        self.departed
+            .retain(|pubkey, _| self.by_pubkey.contains_key(pubkey));
     }
 
     pub fn clear(&mut self) {
@@ -551,6 +606,7 @@ impl DiscoveryTable {
         self.node_to_pubkey.clear();
         self.superseded.clear();
         self.binding_stamps.clear();
+        self.departed.clear();
     }
 }
 
@@ -559,6 +615,72 @@ mod tests {
     use super::{now_unix_seconds, BindOutcome, DiscoveryTable};
     use crate::types::NodeId;
     use std::time::Duration;
+
+    /// Two identities that left sit between the newcomer and the only live
+    /// member in rank order, so with two responder slots nobody live answers.
+    fn table_with_departed_neighbors(expires: u64) -> DiscoveryTable {
+        let mut table = DiscoveryTable::default();
+        for (node, pubkey, rank) in [("old-1", "pk-old-1", "b"), ("old-2", "pk-old-2", "c")] {
+            table
+                .bind_node_checked_with_rank(
+                    NodeId(node.into()),
+                    pubkey.into(),
+                    expires,
+                    rank.into(),
+                )
+                .unwrap();
+        }
+        table
+    }
+
+    #[test]
+    fn departed_identities_do_not_take_discovery_responder_slots() {
+        let expires = now_unix_seconds() + 600;
+        let mut table = table_with_departed_neighbors(expires);
+        let responders = table.responder_pubkeys_for("pk-new", "d", "pk-live", "a", 2);
+        assert!(!responders.contains(&"pk-live".to_string()));
+
+        table.mark_node_departed(&NodeId("old-1".into()));
+        table.mark_node_departed(&NodeId("old-2".into()));
+        let responders = table.responder_pubkeys_for("pk-new", "d", "pk-live", "a", 2);
+        assert_eq!(responders, vec!["pk-live".to_string()]);
+        // The binding stays, so the departed node can still reconnect.
+        assert_eq!(
+            table.pubkey_for_node(&NodeId("old-1".into())),
+            Some("pk-old-1".to_string())
+        );
+    }
+
+    #[test]
+    fn departed_identity_counts_again_after_new_signs_of_life() {
+        let expires = now_unix_seconds() + 600;
+        let mut table = table_with_departed_neighbors(expires);
+        table.mark_node_departed(&NodeId("old-1".into()));
+        table.mark_node_departed(&NodeId("old-2".into()));
+
+        // A replay of the same discovery does not revive it; a refresh does.
+        table.insert_pubkey_with_rank("pk-old-1".into(), expires, "b".into());
+        assert!(table.is_departed("pk-old-1"));
+        table.insert_pubkey_with_rank("pk-old-1".into(), expires + 300, "b".into());
+        assert!(!table.is_departed("pk-old-1"));
+        // Live traffic from the node also revives it.
+        table.touch_node(&NodeId("old-2".into()), 600);
+        assert!(!table.is_departed("pk-old-2"));
+
+        let responders = table.responder_pubkeys_for("pk-new", "d", "pk-live", "a", 2);
+        assert_eq!(
+            responders,
+            vec!["pk-old-2".to_string(), "pk-old-1".to_string()]
+        );
+    }
+
+    #[test]
+    fn marking_an_unbound_node_departed_is_a_noop() {
+        let mut table = DiscoveryTable::default();
+        table.insert_pubkey("pk-anon".into(), now_unix_seconds() + 600);
+        table.mark_node_departed(&NodeId("unknown".into()));
+        assert!(!table.is_departed("pk-anon"));
+    }
 
     #[test]
     fn touch_node_renews_entry_past_its_original_expiry() {
@@ -614,6 +736,16 @@ mod tests {
 
         let responders = table.responder_pubkeys_for("d", "04", "c", "03", 2);
         assert_eq!(responders, vec!["c".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn unlimited_responders_include_every_other_peer() {
+        let mut table = DiscoveryTable::default();
+        for key in ["a", "b"] {
+            table.insert_pubkey_with_rank(key.into(), u64::MAX, key.into());
+        }
+        let responders = table.responder_pubkeys_for("d", "d", "c", "c", usize::MAX);
+        assert_eq!(responders, vec!["c", "b", "a"]);
     }
 
     #[test]
@@ -832,6 +964,19 @@ mod tests {
 #[cfg(test)]
 mod courtesy_tests {
     use super::*;
+    #[test]
+    fn unbound_pubkeys_lists_only_live_unidentified_peers_newest_first() {
+        let mut table = DiscoveryTable::default();
+        let now = now_unix_seconds();
+        table.insert_pubkey("old".into(), now + 10);
+        table.insert_pubkey("new".into(), now + 20);
+        table.insert_pubkey("dead".into(), now - 1);
+        table.bind_node(NodeId("known".into()), "bound".into(), now + 30);
+        assert_eq!(table.unbound_pubkeys(), vec!["new", "old"]);
+        table.bind_node(NodeId("peer".into()), "new".into(), now + 20);
+        assert_eq!(table.unbound_pubkeys(), vec!["old"]);
+    }
+
     #[test]
     fn latest_binding_wins_and_retired_discovery_cannot_reappear() {
         let mut table = DiscoveryTable::default();

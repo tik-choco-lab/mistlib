@@ -54,13 +54,13 @@ impl Transport for OverlayTransport {
         data: Bytes,
         method: DeliveryMethod,
     ) -> crate::error::Result<()> {
-        let next_hop = self
-            .router
-            .routing_table
-            .lock()
-            .unwrap()
-            .get_next_hop(to)
-            .ok_or_else(|| crate::error::MistError::RouteNotFound(to.clone()))?;
+        let next_hop = {
+            let rt = self.router.routing_table.lock().unwrap();
+            // A sealed peer is addressed directly; the relay link queues it.
+            rt.get_next_hop(to)
+                .or_else(|| rt.is_sealed(to).then(|| to.clone()))
+        }
+        .ok_or_else(|| crate::error::MistError::RouteNotFound(to.clone()))?;
         let content = MessageContent::Raw(data.clone());
         let lane = crate::action::SendLane::classify(&content, to.is_broadcast());
         // Max-width varints bound the actual envelope without consuming a seq.
@@ -167,6 +167,17 @@ impl OverlayTransport {
 
         let rt = self.router.routing_table.lock().unwrap();
         rt.get_next_hop(to).is_some()
+    }
+
+    /// Whether `to` is its own next hop, rather than reached through a learned route.
+    pub fn is_neighbor(&self, to: &NodeId) -> bool {
+        let rt = self.router.routing_table.lock().unwrap();
+        rt.get_next_hop(to).as_ref() == Some(to)
+    }
+
+    /// SPEC-26: signaling for a sealed peer must not be multi-hopped in plaintext.
+    pub fn is_sealed(&self, to: &NodeId) -> bool {
+        self.router.routing_table.lock().unwrap().is_sealed(to)
     }
 }
 

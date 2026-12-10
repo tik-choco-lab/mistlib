@@ -1,4 +1,5 @@
-use super::{MEDIA_EVENT_CALLBACK, MEDIA_EVENT_TRACK_ADDED, MEDIA_EVENT_TRACK_REMOVED};
+use super::MEDIA_EVENT_CALLBACK;
+use crate::transport::webrtc::{share_track, WasmWebRtcTransport};
 use mistlib_core::types::NodeId;
 use wasm_bindgen::prelude::*;
 use web_sys::{MediaStream, MediaStreamTrack};
@@ -9,51 +10,30 @@ pub fn register_media_event_callback(callback: &js_sys::Function) {
     });
 }
 
-pub fn emit_media_track_added(
+/// Reports a remote track to the host as
+/// `callback(event, from, trackId, kind, track, stream, roomId)`.
+pub fn emit_media_track_event(
+    event_type: u32,
     from: NodeId,
     track_id: String,
     kind: String,
     track: MediaStreamTrack,
     stream: Option<MediaStream>,
+    room_id: String,
 ) {
     let callback = MEDIA_EVENT_CALLBACK.with(|cb| cb.borrow().as_ref().cloned());
     if let Some(f) = callback {
         wasm_bindgen_futures::spawn_local(async move {
-            let event_type = JsValue::from_f64(MEDIA_EVENT_TRACK_ADDED as f64);
-            let from_js = JsValue::from_str(&from.0);
-            let track_id_js = JsValue::from_str(&track_id);
-            let kind_js = JsValue::from_str(&kind);
-            let stream_js = stream.map(JsValue::from).unwrap_or(JsValue::UNDEFINED);
-            let _ = f.call6(
-                &JsValue::NULL,
-                &event_type,
-                &from_js,
-                &track_id_js,
-                &kind_js,
-                &JsValue::from(track),
-                &stream_js,
+            let args = js_sys::Array::of5(
+                &JsValue::from(event_type),
+                &JsValue::from_str(&from.0),
+                &JsValue::from_str(&track_id),
+                &JsValue::from_str(&kind),
+                &track,
             );
-        });
-    }
-}
-
-pub fn emit_media_track_removed(from: NodeId, track_id: String, kind: String) {
-    let callback = MEDIA_EVENT_CALLBACK.with(|cb| cb.borrow().as_ref().cloned());
-    if let Some(f) = callback {
-        wasm_bindgen_futures::spawn_local(async move {
-            let event_type = JsValue::from_f64(MEDIA_EVENT_TRACK_REMOVED as f64);
-            let from_js = JsValue::from_str(&from.0);
-            let track_id_js = JsValue::from_str(&track_id);
-            let kind_js = JsValue::from_str(&kind);
-            let _ = f.call6(
-                &JsValue::NULL,
-                &event_type,
-                &from_js,
-                &track_id_js,
-                &kind_js,
-                &JsValue::UNDEFINED,
-                &JsValue::UNDEFINED,
-            );
+            args.push(&stream.map_or(JsValue::UNDEFINED, JsValue::from));
+            args.push(&JsValue::from_str(&room_id));
+            let _ = f.apply(&JsValue::NULL, &args);
         });
     }
 }
@@ -72,7 +52,7 @@ pub fn register_local_track(track_id: String, track: MediaStreamTrack) -> Result
     }
     for webrtc in transports {
         webrtc
-            .register_local_track(track_id.clone(), track.clone())
+            .register_local_track(track_id.clone(), share_track(&track))
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
     }
     Ok(())
@@ -138,50 +118,63 @@ pub fn set_local_track_encoding(
     Ok(())
 }
 
-pub fn publish_local_track(track_id: String) -> Result<(), JsValue> {
+/// Applies one change to every session at once, so later calls see it, then
+/// renegotiates in the background. Fails only if no session knows the track:
+/// rooms joined after the registration do not have it.
+fn change_publication(
+    track_id: &str,
+    change: impl Fn(
+        &WasmWebRtcTransport,
+        &str,
+    ) -> mistlib_core::error::Result<crate::transport::webrtc::ChangedPeers>,
+) -> Result<(), JsValue> {
     let transports = crate::app::all_session_webrtc_transports();
     if transports.is_empty() {
         return Err(JsValue::from_str("WebRTC transport is not initialized"));
     }
+    let mut applied = false;
     for webrtc in transports {
-        let track_id = track_id.clone();
-        wasm_bindgen_futures::spawn_local(async move {
-            if let Err(err) = webrtc.publish_local_track(&track_id).await {
-                tracing::error!("Failed to publish local track {}: {}", track_id, err);
-            }
-        });
+        if let Ok(changed) = change(&webrtc, track_id) {
+            applied = true;
+            wasm_bindgen_futures::spawn_local(async move {
+                webrtc.renegotiate_changed_peers(changed).await;
+            });
+        }
     }
-    Ok(())
+    if applied {
+        Ok(())
+    } else {
+        Err(JsValue::from_str(&format!(
+            "Unknown local track: {track_id}"
+        )))
+    }
+}
+
+pub fn publish_local_track(track_id: String) -> Result<(), JsValue> {
+    change_publication(&track_id, WasmWebRtcTransport::start_publishing)
 }
 
 pub fn unpublish_local_track(track_id: String) -> Result<(), JsValue> {
-    let transports = crate::app::all_session_webrtc_transports();
-    if transports.is_empty() {
-        return Err(JsValue::from_str("WebRTC transport is not initialized"));
-    }
-    for webrtc in transports {
-        let track_id = track_id.clone();
-        wasm_bindgen_futures::spawn_local(async move {
-            if let Err(err) = webrtc.unpublish_local_track(&track_id).await {
-                tracing::error!("Failed to unpublish local track {}: {}", track_id, err);
-            }
-        });
-    }
-    Ok(())
+    stop_publication(&track_id, WasmWebRtcTransport::stop_publishing)
 }
 
 pub fn remove_local_track(track_id: String) -> Result<(), JsValue> {
-    let transports = crate::app::all_session_webrtc_transports();
-    if transports.is_empty() {
+    stop_publication(&track_id, WasmWebRtcTransport::forget_local_track)
+}
+
+/// Stopping stays idempotent for hosts: cleanup code may run twice.
+fn stop_publication(
+    track_id: &str,
+    stop: impl Fn(
+        &WasmWebRtcTransport,
+        &str,
+    ) -> mistlib_core::error::Result<crate::transport::webrtc::ChangedPeers>,
+) -> Result<(), JsValue> {
+    if crate::app::all_session_webrtc_transports().is_empty() {
         return Err(JsValue::from_str("WebRTC transport is not initialized"));
     }
-    for webrtc in transports {
-        let track_id = track_id.clone();
-        wasm_bindgen_futures::spawn_local(async move {
-            if let Err(err) = webrtc.remove_local_track(&track_id).await {
-                tracing::error!("Failed to remove local track {}: {}", track_id, err);
-            }
-        });
+    if change_publication(track_id, stop).is_err() {
+        tracing::warn!("Ignoring stop of unknown local track {track_id}");
     }
     Ok(())
 }

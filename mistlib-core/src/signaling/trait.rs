@@ -86,9 +86,28 @@ pub trait Signaler: HostSendSync {
     /// [`DiscoveryTable::touch_node`]: crate::signaling::nostr::DiscoveryTable::touch_node
     async fn note_peer_alive(&self, _peer: &NodeId) {}
 
+    /// The application saw `peer` disconnect (no direct or relayed link is
+    /// left). The Nostr signaler stops counting the peer's identity as a
+    /// discovery responder until it shows new signs of life, so identities
+    /// that left do not keep live members from answering a newcomer.
+    /// Signalers without a discovery table keep the default no-op.
+    async fn note_peer_disconnected(&self, _peer: &NodeId) {}
+
     /// Periodic bootstrap maintenance with the transport's actual connected
     /// peer count. Default is inert; Nostr uses it for bounded alternate probes.
     async fn maintain_bootstrap(&self, _connected_peers: usize) {}
+
+    /// SPEC-26: a secret only this node and `peer` can compute, used to
+    /// authenticate peer-relay circuits. `None` when the peer's signaling key
+    /// is not verified (and always for signalers without per-peer keys).
+    async fn peer_link_secret(&self, _peer: &NodeId) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// SPEC-26: `peer_link_secret` was missing or rejected by `peer`. Discovery
+    /// only identifies some members to each other, and a restarted peer has a
+    /// new key, so ask members of unknown identity who they are.
+    async fn resolve_peer_key(&self, _peer: &NodeId) {}
 
     async fn close(&self) -> Result<()>;
 }

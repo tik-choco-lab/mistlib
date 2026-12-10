@@ -58,3 +58,34 @@ fn decrypt_accepts_legacy_v2_unpadded_payload() {
         .unwrap();
     assert_eq!(decoded, plaintext);
 }
+
+#[test]
+fn peer_link_secret_is_symmetric_private_to_the_pair_and_separate_from_pair_key() {
+    let identity = |byte| {
+        TemporarySignalingIdentity::from_secret_key(SignalingSecretKey::from_bytes_for_tests(
+            [byte; 32],
+        ))
+    };
+    let (alice, bob, carol) = (identity(1), identity(2), identity(3));
+    let crypto = InvitePskCrypto::new("salt", "invite");
+    let ab = crypto.peer_link_secret(&alice, &bob.public_key).unwrap();
+    assert_eq!(
+        ab,
+        crypto.peer_link_secret(&bob, &alice.public_key).unwrap()
+    );
+    assert_ne!(ab, crypto.pair_key(&alice, &bob.public_key).unwrap());
+    // A third room member with the same invite code only reaches its own pairs.
+    for other in [&alice, &bob] {
+        assert_ne!(
+            ab,
+            crypto.peer_link_secret(&carol, &other.public_key).unwrap()
+        );
+    }
+    let other_room = InvitePskCrypto::new("salt", "other-invite");
+    assert_ne!(
+        ab,
+        other_room
+            .peer_link_secret(&alice, &bob.public_key)
+            .unwrap()
+    );
+}

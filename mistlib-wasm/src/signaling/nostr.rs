@@ -7,7 +7,8 @@ use mistlib_core::signaling::nostr::{
     DedupeCache, DiscoveryTable, InvitePskCrypto, NostrCodecConfig, TemporarySignalingIdentity,
 };
 use mistlib_core::signaling::nostr::{
-    DiscoveryBootstrap, DiscoveryExchanges, DiscoveryOutbox, DiscoveryPriority, TARGET_PEERS,
+    DiscoveryBootstrap, DiscoveryExchanges, DiscoveryOutbox, DiscoveryPriority,
+    KEY_RESOLVE_REQUESTS, TARGET_PEERS,
 };
 use mistlib_core::signaling::{MessageContent, Signaler, SignalingData, SignalingType};
 use mistlib_core::stats::STATS;
@@ -652,8 +653,53 @@ impl Signaler for WasmNostrSignaler {
             .touch_node(peer, self.codec_config.ttl_seconds);
     }
 
+    async fn note_peer_disconnected(&self, peer: &NodeId) {
+        self.discovery_table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mark_node_departed(peer);
+    }
+
     async fn peer_retry_token(&self, peer: &NodeId) -> Option<String> {
         self.discovery_table.lock().unwrap().retry_token(peer)
+    }
+
+    async fn peer_link_secret(&self, peer: &NodeId) -> Option<[u8; 32]> {
+        let pubkey = self
+            .discovery_table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pubkey_for_node(peer)?;
+        self.crypto
+            .peer_link_secret(&self.current_identity(), &pubkey)
+            .ok()
+    }
+
+    async fn resolve_peer_key(&self, _peer: &NodeId) {
+        let Some(room_id) = self.room_id() else {
+            return;
+        };
+        let unbound = self
+            .discovery_table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unbound_pubkeys();
+        // Shares the per-identity and per-session budgets of discovery.
+        let reserved: Vec<_> = {
+            let mut exchanges = self.exchanges.lock().unwrap_or_else(|e| e.into_inner());
+            unbound
+                .into_iter()
+                .filter(|pubkey| exchanges.request(pubkey, web_time::Instant::now()))
+                .take(KEY_RESOLVE_REQUESTS)
+                .collect()
+        };
+        for pubkey in reserved {
+            self.requested_pubkeys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(pubkey.clone());
+            self.queue_request(&pubkey, &room_id, DiscoveryPriority::Ordinary);
+        }
     }
 
     async fn retry_peer(&self, peer: &NodeId) -> mistlib_core::error::Result<()> {

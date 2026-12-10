@@ -293,7 +293,7 @@ async fn local_track_encoding_survives_replacement_and_updates_negotiated_sender
     transport
         .set_local_track_encoding(track_id, initial.clone())
         .unwrap();
-    transport.publish_local_track(track_id).await.unwrap();
+    transport.start_publishing(track_id).unwrap();
     transport
         .register_local_track(track_id.into(), replacement.clone())
         .unwrap();

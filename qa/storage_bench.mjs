@@ -16,7 +16,9 @@ export const ROOT = fileURLToPath(new URL('../', import.meta.url));
 export const profiles = JSON.parse(await readFile(new URL('./storage_profiles.json', import.meta.url)));
 // Preserve the historical `all` matrix (including ordering and seeds).
 const defaultPairs = ['chromium-chromium', 'firefox-firefox', 'chromium-firefox', 'native-browser', 'browser-native'];
-export const pairs = [...defaultPairs, 'native-native'];
+// WebKit pairs are explicit only (the default matrix and its seeds stay as they were).
+export const pairs = [...defaultPairs, 'native-native', 'webkit-webkit', 'chromium-webkit'];
+export const browsers = ['chromium', 'firefox', 'webkit'];
 
 export function deepMerge(base, override) {
   const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -52,7 +54,7 @@ export function cells(args) {
   const result = [];
   const repeat = Number(args.repeat || 1);
   assert(Number.isInteger(repeat) && repeat > 0, 'repeat must be a positive integer');
-  assert(['chromium', 'firefox'].includes(args.browser || 'chromium'), 'unsupported mixed browser');
+  assert(browsers.includes(args.browser || 'chromium'), 'unsupported mixed browser');
   const seed = Number(args.seed ?? 0x19a50001);
   assert(Number.isInteger(seed) && seed > 0 && seed <= 0xffffffff, 'seed must be a nonzero uint32');
   assert(['forward', 'reverse', 'both'].includes(args.direction || 'both'), 'invalid direction');
@@ -170,7 +172,7 @@ export async function main(argv = process.argv.slice(2), dependencies = {}) {
   if (args.help) {
     console.log(`Usage: just bench storage [--pair ${pairs.join('|')}|all]
   [--profile ${Object.keys(profiles).join('|')}|all] [--size 4MiB,32MiB] [--repeat N]
-  [--browser chromium|firefox] [--no-build | --artifacts DIR] [--out FILE.jsonl]
+  [--browser ${browsers.join('|')}] [--no-build | --artifacts DIR] [--out FILE.jsonl]
   [--timeout auto|SECONDS] [--config-override '{"experimental":{}}'] [--label TEXT]
   [--seed UINT32] [--max-seconds N] [--direction forward|reverse|both] [--dry-run]
 Browser pairs run both directions with fresh stores; mixed and native-native pairs run the named direction.

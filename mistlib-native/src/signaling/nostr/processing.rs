@@ -5,7 +5,6 @@ use mistlib_core::signaling::nostr::{
     accept_sender_for_payload as accept_nostr_sender_for_payload, decode_discovery_event,
     decode_message_event, is_broadcast_sentinel_message, is_room_mailbox_message,
     record_discovery_and_should_request, MessageOrderAcceptance,
-    DEFAULT_MAX_DISCOVERY_RESPONDERS_PER_PEER,
 };
 use mistlib_core::signaling::{MessageContent, SignalingData, SignalingType};
 use tokio::sync::mpsc;
@@ -197,7 +196,7 @@ impl NostrSignaler {
                     &decoded,
                     &room_id,
                     &identity.public_key,
-                    DEFAULT_MAX_DISCOVERY_RESPONDERS_PER_PEER,
+                    self.max_responders,
                 )
             };
             if !self.session_is_current(session_epoch) {

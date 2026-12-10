@@ -13,26 +13,23 @@
 
 </div>
 
+MistLib は、メッセージング、共有ストレージ、メディアを使った P2P アプリを開発するための Rust ライブラリです。ブラウザ向けには WebAssembly、ゲームエンジンやデスクトップアプリ向けにはネイティブライブラリを提供します。ピアの発見には Nostr リレーを使うため、専用のシグナリングサーバーを運用する必要はありません。
+
+この README の対象は **mistlib v0.8.0-beta.7**。
+
 ## すぐ試す
 
-作りたいものに合う行から始めてください。どの方法も同じエンジンを使うため、バージョンとピア発見の設定をそろえれば、ブラウザー、Unity、ネイティブのピアが同じルームに参加できます。
+作りたいものに合う行から始めてください。
 
-最短の道筋は「読む → 試す → 組み込む」です。記事「[ブラウザで P2P マルチプレイゲームを作る](https://tik-choco.com/ja/p2p-multiplayer-game/)」を読み、公開中の [5 分チュートリアル](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/)と[ゲームデモ](https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/)で試してから、[導入](#導入)に進みます。
-
-| やりたいこと | 始める場所 |
+| やりたいこと | 入口 |
 | --- | --- |
-| インストールせずに 2 つのピアでメッセージを送り合う | 公開中の [5 分チュートリアル](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/)。ルームのリンクを別のタブか別の端末で開き、メッセージを送ります。続けて最大 4 人の[共有ボードのゲームデモ](https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/)を試せます |
-| ブラウザーで小規模なマルチプレイゲームを試作する | [マルチプレイ導入ガイド](https://tik-choco-lab.github.io/mistlib-examples/examples/web/p2p-multiplayer.html)（英語）と、下の [P2P マルチプレイゲーム](#p2p-マルチプレイゲーム)の例 |
-| Web アプリに MistLib を組み込む | npm またはバージョンを固定した CDN の URL から[導入](#導入) |
-| Unity で使う | ブラウザーとメッセージを交換するなら [mistlib-examples の Unity ラッパー](https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser)（`MistEngine`、エンジン 0.8.0-beta.6）。Unity 同士だけなら実験的な [mistlib-unity](https://github.com/tik-choco-lab/mistlib-unity#readme) パッケージ（`MistClient`、エンジン 0.7.1）。この 2 つはエンジンが異なり、組み合わせての利用は未対応です。[Unity パッケージ](COMPATIBILITY.md#unity-packages)を参照 |
-| Python、C/C++、その他のエンジンで使う | [Releases](https://github.com/tik-choco-lab/mistlib/releases/latest) のネイティブライブラリと、[mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme) のラッパーとサンプル |
-| MistLib を使った完成アプリを見る | [mistlib を使っているもの](#mistlib-を使っているもの) |
-
-AI コーディングエージェントを使う場合は、[llms.txt](llms.txt) を読ませるか、[エージェント向け Skills](skills/README.md) を導入してください。バージョンの固定、Unity の 2 つの経路、最初のメッセージ交換の確認方法をまとめています。
-
-[MistNet](https://github.com/tik-choco-lab/mistnet) を使っていた場合: MistNet は以前の Unity 専用ライブラリです。MistLib はその後に作られた、ブラウザーとネイティブアプリにも対応するライブラリです。新しいプロジェクトでは MistLib を使ってください。
-
-MistLib は、メッセージング、共有ストレージ、メディアを使った P2P アプリを開発するための Rust ライブラリです。ブラウザ向けには WebAssembly、ゲームエンジンやデスクトップアプリ向けにはネイティブライブラリを提供します。ピアの発見には Nostr リレーを使うため、専用のシグナリングサーバーを運用する必要はありません。
+| インストールせずに今すぐ試す | [公開中の 5 分チュートリアル](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/)：開いて **Room link** を選び、別のタブか端末で開いてメッセージを交換します |
+| 同じ流れを自分の HTML ファイルで動かす | [5 分チュートリアル](#5-分チュートリアル)：HTML ファイルを 1 つ保存してローカルで配信し、ブラウザの 2 つのタブで開きます。ビルドやアカウントは不要です |
+| Web ページや Web アプリに P2P を組み込む | WebAssembly パッケージを CDN または npm から読み込みます。[導入](#導入) と [使い方](#使い方) を参照 |
+| 小さな P2P ゲームを試作する | 公開中の [共有ボードゲーム](https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/) を友人と遊んでから、[P2P マルチプレイゲーム](#p2p-マルチプレイゲーム) を土台にします |
+| Unity、Python、JavaScript ラッパーを使う | [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples/blob/main/README.ja.md)：ラッパー、実行できるデモ、Unity とブラウザをつなぐ手順。どの Unity パッケージを使うかは [Unity](#unity) を参照 |
+| C、C++、他のエンジンにネイティブライブラリを組み込む | [導入](#導入) からネイティブビルドを入手し、[ネイティブ C ABI](#ネイティブ-c-abi) を呼び出します |
+| MistLib で作られたアプリを見る | [mistlib を使っているもの](#mistlib-を使っているもの) |
 
 ## 特徴
 
@@ -55,7 +52,7 @@ MistLib は、メッセージング、共有ストレージ、メディアを使
 - サーバーがシミュレーションの最終決定権を持つ構成や、強力なチート対策が必要な競技ゲームには、ピアだけの構成は向きません。シミュレーション、状態の検証、最終決定権の管理はゲーム側で実装します。
 - この例では、ピアの発見に双方がアクセスできる Nostr リレーが必要です。既定の STUN は直接接続を支援します。制約の厳しい NAT やファイアウォールでは、到達可能な TURN リレーの設定が必要になる場合があります。詳細は [ピアが直接接続できないとき](#ピアが直接接続できないとき) を参照してください。
 
-以下を `index.html` として保存し、[1 ファイルの例](#1-ファイルの例)と同じ方法で配信します。2 つのタブで異なるプレイヤー ID と、新しい共通の招待コードを入力します。左右の矢印キーで座標を変えると、もう一方のタブにも反映されます。公開ゲームデモは [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme) を参照してください。
+以下を `index.html` として保存し、[5 分チュートリアル](#5-分チュートリアル) と同じ方法で配信します。2 つのタブで異なるプレイヤー ID と、新しい共通の招待コードを入力します。左右の矢印キーで座標を変えると、もう一方のタブにも反映されます。公開中のデモは [MistLib デモ一覧](https://tik-choco-lab.github.io/mistlib-examples/examples/web/demos.ja.html) を参照してください。
 
 ```html
 <!doctype html>
@@ -65,7 +62,7 @@ MistLib は、メッセージング、共有ストレージ、メディアを使
 import init, {
   init_with_config, join_room_async, register_event_callback,
   send_message_in_room, Delivery, MistEvent,
-} from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.6/mistlib_wasm.js";
+} from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.7/mistlib_wasm.js";
 
 const id = prompt("Your player ID")?.trim();
 const inviteCode = prompt("Shared invite code")?.trim();
@@ -102,16 +99,15 @@ setInterval(() => {
 </script>
 ```
 
-## 1 ファイルの例
+## 5 分チュートリアル
 
-<a id="5-分チュートリアル"></a>
-公開中の [5 分チュートリアル](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/)はブラウザーだけで試せます。この節は同じ内容を 1 つの HTML ファイルにしたもので、自分で保存して配信し、コードを読んだり変えたりするときに使います。招待のソルトとルーム（`lobby`）が異なるため、公開中のチュートリアルやデモとは接続しません。
+コードを書く前に試すなら、[公開中のチュートリアル](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/) を開いてください。以下は同じようなページを自分で作る手順です。
 
 1. 各端末で下のコードを専用ディレクトリに `index.html` として保存します。そのディレクトリで `python3 -m http.server 8000 --bind 127.0.0.1` を実行し、ブラウザで `http://localhost:8000` を開きます。1 台のブラウザでタブを 2 つ開いて試すこともできます。
 2. 一方で `alice`、もう一方で `bob` を入力します。この試行用に招待コードを決め、両方に同じコードを入力します。両方とも `lobby` に参加し、既定の Nostr リレー一覧を使います。
 3. 両方のページで接続と受信を確認します。たとえば Alice 側には `Received from bob: hello` と表示されます。
 
-このページは CDN のベータ版を使います。両方の端末で CDN と共通の Nostr リレーにアクセスできる必要があります。`Joining lobby…` のままなら、リレー一覧とリレーへのアクセスを確認してください。参加後も待機が続く場合は、招待コードを確認し、同じネットワークでも試してください。接続制限のあるネットワークについては [ピアが直接接続できないとき](#ピアが直接接続できないとき)を参照してください。
+このページは、この README が対象とする版を CDN から読み込みます。両方の端末で CDN と共通の Nostr リレーにアクセスできる必要があります。`Joining lobby…` のままなら、リレー一覧とリレーへのアクセスを確認してください。参加後も待機が続く場合は、招待コードを確認し、同じネットワークでも試してください。接続制限のあるネットワークについては [ピアが直接接続できないとき](#ピアが直接接続できないとき)を参照してください。
 
 ```html
 <!doctype html>
@@ -132,7 +128,7 @@ try {
   const {
     default: init, init_with_config, join_room_async, send_message_in_room,
     register_event_callback, MistEvent, Delivery,
-  } = await import("https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.6/mistlib_wasm.js");
+  } = await import("https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.7/mistlib_wasm.js");
   await init();
   const ready = init_with_config(nodeId, JSON.stringify({
     signaling: { mode: "nostr", nostr: { inviteSalt: "mistlib-quickstart", inviteCode } },
@@ -165,27 +161,23 @@ try {
 
 ## 導入
 
-接続したい相手に合わせてバージョンを選んでください。同じルームのピアはすべて同じバージョンである必要があります。
-
-| チャンネル | バージョン | 使う場面 |
-| --- | --- | --- |
-| `beta` | `0.8.0-beta.6` | まずはこちら。公開中のチュートリアル、ゲームデモ、mistlib-examples の Web・Python・Unity ラッパーと接続する場合。Web ラッパーの組は `@tik-choco/mistlib-web@0.3.1-beta.7` です |
-| `latest` | `0.7.3` | 接続相手がすべて自分のアプリで、安定版のチャンネルを使いたい場合。チュートリアルやデモとは接続しません |
+例を試すときは対象バージョンを指定する。npm の dist-tag は各チャネルの最新版を指す。
 
 ```sh
-npm install --save-exact @tik-choco/mistlib@0.8.0-beta.6
-# 安定版。チュートリアルやデモとは接続しない
-npm install --save-exact @tik-choco/mistlib@0.7.3
+npm install --save-exact @tik-choco/mistlib@0.8.0-beta.7  # この README が対象とする版
+npm install @tik-choco/mistlib@beta                       # 最新の beta。beta のリリースごとに変わる
+npm install @tik-choco/mistlib                            # 最新の stable（`latest`）。この README と版が違うことがある
 ```
 
-ブラウザのモジュールから、チュートリアルと同じバージョンを CDN 経由で読み込む例です。
+ビルド工程を挟まないなら、同じ版を固定して CDN から直接 import してもよい。
 
 ```js
-import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.6/mistlib_wasm.js";
+import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.7/mistlib_wasm.js";
 ```
 
-ゲームエンジンやデスクトップアプリ向けには、
-[Releases](https://github.com/tik-choco-lab/mistlib/releases/latest) からネイティブビルドを取得する。
+ゲームエンジンやデスクトップアプリ向けには、同じ版のネイティブビルドを
+[対象バージョンのリリース](https://github.com/tik-choco-lab/mistlib/releases/tag/v0.8.0-beta.7)
+から取得する。プレリリースはタグから開く。`releases/latest` には stable のみが表示される。
 
 | 環境 | アセット | ライブラリ |
 | --- | --- | --- |
@@ -195,8 +187,8 @@ import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/
 | Web | `mistlib-wasm-v<version>.zip` | `pkg/` — 同じ wasm ビルド。自前で同梱する場合に |
 
 > [!IMPORTANT]
-> バージョンは必ず固定すること。オーバーレイの wire プロトコルはリリース間で変わりうるため、
-> ひとつのデプロイに参加するピアは全員同じバージョンである必要がある。
+> ブラウザもネイティブも、全ピアを同じ版に固定し、更新するときは一斉に上げること。
+> 版の異なるピア同士は、接続できない、またはメッセージを解釈できないことがある。
 
 公開中の npm・リリース・Unity・サンプルのどのバージョン同士が通信できるか、Unity Editor の Play Mode
 に関する制約は [COMPATIBILITY.md](COMPATIBILITY.md)（英語）にまとめている。
@@ -204,46 +196,140 @@ import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/
 Unity・Python・JavaScript のラッパーと動作するサンプルは
 [**mistlib-examples**](https://github.com/tik-choco-lab/mistlib-examples) にある。
 
+### Unity
+
+Unity 用のパッケージは 2 つある。アプリが通信する相手で選ぶ。
+
+| Unity アプリの通信相手 | 使うもの |
+| --- | --- |
+| ブラウザー、公開デモ、Python、ほかの Unity アプリ。**新規プロジェクトにはこちらを推奨** | mistlib-examples の Unity ラッパー（C# API は `MistLib.MistEngine`）。[Unity とブラウザでメッセージをやり取りする](https://github.com/tik-choco-lab/mistlib-examples/blob/main/README.ja.md#unity-とブラウザでメッセージをやり取りする)から始める |
+| mistlib-unity が同梱するエンジンを使う Unity・ネイティブのピアだけ | [mistlib-unity](https://github.com/tik-choco-lab/mistlib-unity)（C# API は `TikChoco.MistLib.MistClient`）。Git URL で導入する |
+
+どちらもパッケージ名は `com.tik-choco.mistlib` だが C# API が異なるので、1 つのプロジェクトには片方だけを入れる。
+それぞれが読み込むエンジンの版と通信できる相手は [COMPATIBILITY.md](COMPATIBILITY.md)（英語）にある。
+ブラウザーとの最初のメッセージ交換と、1 つの Editor での Play Mode の繰り返しは、別々の手順として確認する。
+両方の手順は [Unity の確認手順](skills/mistlib/references/unity.md)（英語）にある。
+
+### AI コーディングエージェント
+
+[`mistlib` エージェントスキル](skills/mistlib/SKILL.md)（英語）は、選ぶパッケージ、固定する版、Unity 組み込みの確認方法をコーディングエージェントに伝える。
+内容は COMPATIBILITY.md とこの README に合わせている。`npx skills add tik-choco-lab/mistlib` で導入するか、
+`skills/mistlib` ディレクトリをエージェントが読むスキルのディレクトリ（Claude Code なら `.claude/skills/` など）にコピーする。
+
 ### 検証済みの範囲
 
 1 台の Linux PC の中（ループバック、ローカルの Nostr リレー、STUN・TURN なし）で、公開版 0.8.0-beta.6 の
-ブラウザーとネイティブのピアが、すべての試行で接続とメッセージのやり取りに成功しています。このリポジトリでは
-ブラウザーとネイティブの 4 つの組をそれぞれ 10 回、mistlib-examples では公開中の Web ラッパーで各組 100 回
-試しました。公開中のどの版でも、同じノード ID で入り直すか再起動すると最初のメッセージが約 8 秒遅れるため、
-参加するたびに新しいノード ID を使ってください。修正は `develop` にあり、まだリリースしていません。
+ブラウザーとネイティブのピアが、すべての試行で接続とメッセージのやり取りに成功しています。ブラウザーと
+ネイティブの 4 つの組をそれぞれ 10 回、mistlib-examples では公開中の Web ラッパーで各組 100 回試しました。
+0.8.0-beta.6 以前の版では、同じノード ID で入り直すか再起動すると最初のメッセージが約 8 秒遅れるため、
+これらの版では参加するたびに新しいノード ID を使ってください。以降の版には修正が入っています。
 
 まだ評価していないもの: 2 台の端末、実際のネットワークと NAT、公開リレー、TURN、Unity Editor、Windows、
 macOS、Chromium 以外のブラウザー。詳細と再実行の手順は [CONNECTIVITY.md](CONNECTIVITY.md) と
 [COMPATIBILITY.md](COMPATIBILITY.md)（英語）にあります。
 
+## 使い方
+
+```js
+import init, {
+  init_with_config, join_room_async, update_position, send_message,
+  register_event_callback, get_version, get_build_info, MistEvent, Delivery,
+} from "@tik-choco/mistlib";
+
+await init();
+console.log("MistLib", get_version(), JSON.parse(get_build_info()));
+
+init_with_config("alice", JSON.stringify({
+  signaling: {
+    mode: "nostr_auto", // 既定値。ローカル relay を先に試し、つながらないときだけ他の relay へ
+    nostr: {
+      relays: ["wss://relay.example.com"],
+      inviteSalt: "my-app-2026",     // salt と code が一致するピア同士が発見し合う
+      inviteCode: "a-shared-secret", // 必ず自前の値を。組み込みの既定値はプレースホルダ
+    },
+  },
+  aoiRange: 20.0,
+}));
+
+register_event_callback((eventType, fromId, payload, roomId) => {
+  if (eventType === MistEvent.PeerConnected) console.log("peer joined:", fromId); // ピアが接続した
+});
+
+await join_room_async("lobby");
+update_position(0.0, 1.5, 0.0);
+send_message("", new TextEncoder().encode("hello"), Delivery.Reliable); // "" でブロードキャスト
+```
+
+アバターが動いたら `update_position` を呼ぶこと。これがトポロジーと AOI を駆動する。
+
 ## API
 
-| 呼び出し | 役割 |
-| --- | --- |
-| `init_with_config(id, json)` | ノードを生成する。設定が不正なら `false` を返す |
-| `join_room_async(id)` / `leave_room(id)` (Wasm), `join_room(ptr,len)` / `leave_room_id(ptr,len)` (native) | 指定ルームへの参加・退出 |
-| `leave_all_rooms()` | 全ルームから退出 |
-| `update_position(x, y, z)` | 自分の位置を報告する |
-| `send_message(target, bytes, delivery)` | 特定のピアへ、または `""` でルーム全体へ送信 |
-| `get_neighbors()` / `get_all_nodes()` | 現在のルームの見え方を JSON で取得 |
-| `storage_add(name, bytes)` / `storage_get(cid)` | コンテンツアドレス指定ストレージ |
-| `register_event_callback(fn)` | ピア・AOI・ルームのイベント |
-| `get_version()` / `get_build_info()` | リリース版と、実際にロードしたビルドの情報を取得 |
+以下は主な関数。WASM の全 API はパッケージ同梱の `mistlib_wasm.d.ts`、
+[基本 API](mistlib-wasm/src/ffi.rs)、[ストレージ API](mistlib-wasm/src/storage.rs) を参照。
+C ABI の全体は [ネイティブの公開関数](mistlib-native/src/ffi.rs) を参照。
 
-WASM の `leave_room_id(id)` は非推奨 alias。引数なし `leave_room()` は全ルーム退出を維持し、一度だけ警告します。native は非推奨の `void leave_room(void)`（全ルーム）と `void leave_room_id(const uint8_t*, size_t)` を維持します。
+`send_message` の宛先を空にすると参加中の全ルームにブロードキャストする。WASM の
+`get_neighbors()` は全ルームの近傍情報を統合する。対象を一つのルームに絞るときは `*_in_room` を使う。
+
+### WASM (JavaScript)
+
+| 関数 | 動作 |
+| --- | --- |
+| `init_with_config(id: string, config: string): boolean` | ノードを生成する。設定が不正なら `false` を返す |
+| `set_config(data: string): boolean` / `get_config(): string` | 設定（JSON）の変更・取得 |
+| `join_room(room_id: string): void` | ルームに参加する。別の ID で再度呼べば複数ルームに同時参加できる |
+| `join_room_async(room_id: string): Promise<any>` | 同上。ルームが使える状態になってから resolve する |
+| `leave_room(room_id?: string \| null): void` | 指定ルームから退出するか、進行中の参加を取り消す。どちらにも該当しなければ例外を投げる |
+| `leave_room_async(room_id: string): Promise<any>` | 指定ルームから退出する。再参加する場合は後始末が完了するまで await する |
+| `leave_all_rooms(): void` | 全ルームから退出し、参加処理中のものも取り消す |
+| `update_position(x: number, y: number, z: number): void` | 参加中の全ルームへ自分の位置を報告する |
+| `update_position_in_room(room_id: string, x: number, y: number, z: number): void` | 同上、指定ルームのみ。未参加なら例外を投げる |
+| `send_message(target_id: string, data: Uint8Array, method: number): void` | 特定のピアへ、または `""` でブロードキャスト |
+| `send_message_in_room(room_id: string, target_id: string, data: Uint8Array, method: number): void` | 指定ルーム経由で送信する。未参加なら例外を投げる |
+| `get_neighbors(): string` / `get_all_nodes(): string` | 現在の見え方を JSON で取得 |
+| `get_neighbors_in_room(room_id: string): string` / `get_all_nodes_in_room(room_id: string): string` | 指定ルームの近傍・ノード情報を JSON で取得。未参加なら例外を投げる |
+| `register_event_callback(callback: Function): void` | ピア・AOI・ルームのイベントを `callback(eventType, fromId, payload, roomId)` で受け取る |
+| `storage_add(name: string, data: Uint8Array): Promise<string>` | blob を保存し、コンテンツ ID（CID）で resolve する |
+| `storage_get(root_cid: string): Promise<Uint8Array>` | CID で blob を取得する |
+| `get_version(): string` / `get_build_info(): string` | リリース版と、ロードしたビルドを表す JSON |
+
+WASM で非推奨だが、この版でも動くもの:
+
+| 関数 | 動作 | 代わりに使うもの |
+| --- | --- | --- |
+| 引数なしの `leave_room()` またはルーム ID が `null` / `undefined` | 全ルームから退出し、一度だけ警告を出す | `leave_all_rooms()` |
+| `leave_room_id(room_id: string): void` | `leave_room(room_id)` の別名 | `leave_room(room_id)` |
+| `leave_room_id_async(room_id: string): Promise<any>` | `leave_room_async(room_id)` の別名 | `leave_room_async(room_id)` |
+
+### ネイティブ C ABI
+
+文字列は UTF-8、バイナリは生のバイト列で渡す。どちらも `(ポインタ, バイト長)` の組を使い、
+終端の NUL は不要。近傍やノードの情報はイベントから取得する。
+
+| シンボル | 動作 |
+| --- | --- |
+| `bool init_with_config(const uint8_t* id_ptr, size_t id_len, const uint8_t* config_ptr, size_t config_len)` | ノードを生成する。設定が不正なら `false` を返す |
+| `void set_config(const uint8_t* data, size_t len)` | 設定（JSON）を変更する |
+| `void join_room(const uint8_t* room_ptr, size_t room_len)` | ルームに参加する |
+| `void leave_room_id(const uint8_t* room_ptr, size_t room_len)` | 非推奨名。指定ルームから退出するか、進行中の参加を取り消す。該当するルームがなければ何もしない |
+| `void leave_all_rooms(void)` | 全ルームから退出し、進行中の参加を取り消す |
+| `void leave_room(void)` | 非推奨。`leave_all_rooms` と同じく**全ルーム**から退出する |
+| `void update_position(float x, float y, float z)` | 参加中の全ルームへ自分の位置を報告する |
+| `void update_position_in_room(const uint8_t* room_ptr, size_t room_len, float x, float y, float z)` | 同上、指定ルームのみ |
+| `void send_message(const uint8_t* target_ptr, size_t target_len, const uint8_t* data_ptr, size_t data_len, uint32_t method)` | 特定のピアへ、または空の target でブロードキャスト |
+| `void send_message_in_room(const uint8_t* room_ptr, size_t room_len, const uint8_t* target_ptr, size_t target_len, const uint8_t* data_ptr, size_t data_len, uint32_t method)` | 指定ルーム経由で送信する。未参加ならログに残して送らない |
+| `void register_event_callback(EventCallback cb)` | `void cb(uint32_t type, const uint8_t* from, size_t from_len, const uint8_t* data, size_t data_len)`。`NULL` を渡すと解除する（0.8.0-beta.6 より後）。戻った時点で旧コールバックは実行中でなく、以後呼ばれない |
+| `void register_event_callback_v2(EventCallbackV2 cb)` | `void cb(uint32_t type, const uint8_t* room, size_t room_len, const uint8_t* from, size_t from_len, const uint8_t* data, size_t data_len)`。両方登録すると両方が呼ばれる。`NULL` で同じように解除する |
+| `uint32_t storage_add(const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len, uint8_t* cid_buffer, size_t cid_buffer_len)` | blob を保存して CID を書き込む。CID の長さを返す。失敗時とバッファ不足時は `0` |
+| `uint32_t storage_get(const uint8_t* cid_ptr, size_t cid_len, uint8_t* buffer, size_t buffer_len)` | blob を取得する。書き込んだバイト数、バッファ不足なら必要な長さ、失敗時は `0` を返す |
+| `uint32_t get_config(uint8_t* buffer, size_t buffer_len)` | 設定の JSON を書き込む。その長さを返す。バッファ不足なら `0` |
+| `uint32_t get_version(uint8_t* buffer, size_t buffer_len)` / `uint32_t get_build_info(uint8_t* buffer, size_t buffer_len)` | 版またはビルドの JSON を書き込む。バッファ不足ならコピーせず必要な長さを返す |
+
+指定ルーム用のネイティブ `leave_room(const uint8_t*, size_t)` は将来のリリースで導入予定。
+指定ルームからの退出には `leave_room_id`、全ルームからの退出には `leave_all_rooms` を使う。
 
 `get_build_info()` は `version`、`commit`、`dirty`、`profile`、`target` を含む JSON 文字列を返す。
 同じリリース版でも、基準になったコミットとローカル変更の有無を確認できる。
-
-ルームを指定しない版は、参加中の全ルームに対して働く。`send_message("", …)` は全ルームへ
-ブロードキャストし、`get_neighbors()` は全ルームの見え方を統合して返す。複数ルームを扱う
-アプリはルーム ID を渡す `*_in_room` 版を使うこと。
-
-ネイティブライブラリは C ABI を使い、文字列は `(ポインタ, 長さ)` の組で渡します。
-近隣ノードと全ノードの一覧はイベントで受け取ります。ルームを指定する関数は [ネイティブ API](mistlib-native/src/ffi.rs) を参照してください。
-
-Native の `get_version` / `get_build_info` は呼び出し側バッファへ書き込み、バッファが
-小さい場合はコピーせず必要なバイト長を返す。長さ0で必要長だけを問い合わせられる。
 
 **配送モード** — `Delivery.Reliable`（`0`）は到達し順序も保つ。
 `Delivery.UnreliableOrdered`（`1`）は欠落しうるが順序は乱れない。
@@ -259,7 +345,7 @@ Native の `get_version` / `get_build_info` は呼び出し側バッファへ書
 
 | キー | 既定値 | 意味 |
 | --- | --- | --- |
-| `signaling.mode` | `"nostr_auto"` | `"nostr_auto"` はローカル relay を優先、`"nostr"` は全 relay に接続、`"websocket"` は WebSocket シグナリングを使用 |
+| `signaling.mode` | `"nostr_auto"` | `"nostr_auto"` はループバックのリレーを先に試し、接続できなければ他のリレーを使う、`"nostr"` は全 relay に接続、`"websocket"` は WebSocket シグナリングを使用 |
 | `signaling.nostr.relays` | *(空)* | ピア発見に使うリレー。空のままだと起動時にネットワーク越しにリレー一覧を取得しに行くので、経路を自分で握りたければ明示すること |
 | `signaling.nostr.inviteSalt` / `inviteCode` | プレースホルダ | 発見範囲をアプリ単位に区切る共有秘密 |
 | `aoiRange` | `10.0` | 「近い」とみなす半径（ワールド単位） |
@@ -297,7 +383,7 @@ cd mistlib-wasm && wasm-pack build --target web --release      # pkg/
 
 ## mistlib を使っているもの
 
-複数のブラウザアプリが mistlib で状態を P2P 共有している — [TC Space](https://tik-choco.github.io/tc-vrsns2/)、[TC Town](https://tik-choco.github.io/tc-town/)、[TC Chat](https://tik-choco.github.io/tc-chat/)、[TC Storage](https://tik-choco.github.io/tc-storage/) ほか。一覧は [TC Home](https://tik-choco.github.io/tc-home/) から。
+複数のブラウザアプリが mistlib で状態を P2P 共有している — [TC Space](https://tik-choco.github.io/tc-space/)、[TC Town](https://tik-choco.github.io/tc-town/)、[TC Chat](https://tik-choco.github.io/tc-chat/)、[TC Storage](https://tik-choco.github.io/tc-storage/) ほか。一覧は [TC Home](https://tik-choco.github.io/tc-home/) から。
 
 ## ステータス
 

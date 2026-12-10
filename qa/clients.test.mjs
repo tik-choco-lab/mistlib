@@ -4,7 +4,48 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { browserClient } from './clients.mjs';
+import { browserClient, browserLaunchArgs } from './clients.mjs';
+
+test('Chromium-only launch arguments are used for Chromium and never for Firefox or WebKit', () => {
+  const env = { QA_CHROMIUM_ARGS: '["--use-fake-ui-for-media-stream"]', QA_CHROME_SCTP_LOG: '1' };
+  const chromium = browserLaunchArgs('chromium', 'unit', env);
+  assert.equal(chromium.sctpLogging, true);
+  assert(chromium.args.includes('--enable-logging=stderr'));
+  assert(chromium.args.includes('--use-fake-ui-for-media-stream'));
+  for (const name of ['firefox', 'webkit', undefined]) {
+    assert.deepEqual(browserLaunchArgs(name, 'unit', env), { args: [], sctpLogging: false }, String(name));
+  }
+  // A named endpoint only logs itself; malformed custom args still fail for Chromium alone.
+  assert.equal(browserLaunchArgs('chromium', 'a', { QA_CHROME_SCTP_LOG: 'b' }).sctpLogging, false);
+  assert.throws(() => browserLaunchArgs('chromium', 'a', { QA_CHROMIUM_ARGS: '[1]' }), /JSON string array/);
+  assert.deepEqual(browserLaunchArgs('webkit', 'a', { QA_CHROMIUM_ARGS: '[1]' }).args, []);
+});
+
+test('browserClient passes WebKit no Chromium arguments', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'qa-client-webkit-'));
+  const launches = [];
+  const page = { on() {}, async goto() {}, async evaluate() { return []; } };
+  const context = { tracing: { async start() {}, async stop() {} }, async newPage() { return page; } };
+  const browserType = {
+    name() { return 'webkit'; },
+    async launchServer(options) { launches.push(options); return { wsEndpoint() { return 'unit'; }, async kill() {} }; },
+    async connect() { return { version() { return 'unit'; }, async newContext() { return context; } }; },
+  };
+  const previous = { ...process.env };
+  process.env.QA_CHROMIUM_ARGS = '["--chromium-only"]';
+  process.env.QA_CHROME_SCTP_LOG = '1';
+  let client;
+  try {
+    client = await browserClient(browserType, 'unit', directory, 'unit', { trace: false });
+    assert.deepEqual(launches, [{ headless: true, args: [] }]);
+  } finally {
+    for (const key of ['QA_CHROMIUM_ARGS', 'QA_CHROME_SCTP_LOG']) {
+      if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key];
+    }
+    if (client) await client.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test('browser generates and hashes five distinct blocks locally, matching native PRNG', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'qa-client-unit-'));

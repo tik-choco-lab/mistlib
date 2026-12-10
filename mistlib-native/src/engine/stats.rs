@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::fs;
 
 use mistlib_core::stats::{EngineStats, NodeStats, SctpStats};
+use mistlib_core::transport::Transport;
+use mistlib_core::types::ConnectionState;
 
 impl super::MistEngine {
     fn current_memory_mb() -> f32 {
@@ -43,6 +45,7 @@ impl super::MistEngine {
         let mut diag_pending_candidates = 0usize;
         // Nodes the ICE+QUIC link carries; every other node is on WebRTC.
         let mut ice_quic_nodes = std::collections::HashSet::new();
+        let mut peer_relay = mistlib_core::transport::peer_relay::PeerRelayStats::default();
 
         for (room_id, ctx) in &sessions {
             let Some(links) = ctx.link_selector.as_ref() else {
@@ -103,6 +106,15 @@ impl super::MistEngine {
             for (node_id, state) in links.ice_quic_states() {
                 connection_states.insert(node_id.0.clone(), state.to_string());
                 ice_quic_nodes.insert(node_id.0);
+            }
+            if let Some(stats) = links.peer_relay_stats() {
+                for peer in &stats.relayed_peers {
+                    if links.get_connection_state(&peer.id) == ConnectionState::Connected {
+                        connection_states
+                            .insert(peer.id.0.clone(), ConnectionState::Connected.to_string());
+                    }
+                }
+                peer_relay.merge(stats);
             }
             diag_peers += peers;
             diag_connection_states += states_len;
@@ -168,6 +180,7 @@ impl super::MistEngine {
                 value["mediaTrackEndedDrops"] = crate::transports::media_packet::ENDED_DROPS
                     .load(std::sync::atomic::Ordering::Relaxed)
                     .into();
+                value["peerRelay"] = serde_json::to_value(&peer_relay).unwrap_or_default();
                 if let Some(nodes) = value["nodes"].as_array_mut() {
                     for node in nodes {
                         let on_ice_quic = node["id"]

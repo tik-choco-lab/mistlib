@@ -1369,7 +1369,8 @@ pub(crate) fn offer_takeover_decision(
 pub(crate) fn negotiation_data(sdp: String) -> String {
     serde_json::to_string(&NegotiationEnvelope {
         id: rand::random(),
-        sdp,
+        // webrtc-rs writes track ids into the msid unescaped.
+        sdp: mistlib_core::transport::track_id::rewrite_sdp(&sdp, |_, id| Some(id.to_owned())),
         reliable_unordered: Some(1),
     })
     .expect("negotiation JSON consists only of integers and strings")

@@ -13,26 +13,23 @@
 
 </div>
 
+MistLib 是一个 Rust 库，用于构建支持消息传递、共享存储和媒体的 P2P 应用。它为浏览器提供 WebAssembly，为游戏引擎和桌面应用提供原生库。节点通过 Nostr 中继发现彼此，无需运维专用的信令服务器。
+
+本文适用于 **mistlib v0.8.0-beta.7**。
+
 ## 快速试用
 
-请从与你要构建的内容相符的一行开始。所有方式都使用同一个引擎，因此只要固定相同的版本和发现设置，浏览器、Unity 和原生节点就能加入同一个房间。
-
-最短路径是“阅读 → 试用 → 集成”：先读文章《[如何制作 P2P 多人浏览器游戏](https://tik-choco.com/zh/p2p-multiplayer-game/)》，再用在线的[五分钟教程](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/)（英文、日文）和[游戏演示](https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/)试用，然后进入[安装](#安装)。
+请从与你要构建的内容相符的一行开始。
 
 | 你想要 | 从这里开始 |
 | --- | --- |
-| 无需安装，让两个节点互发消息 | 在线的[五分钟教程](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/)（英文、日文）：在另一个标签页或另一台设备上打开房间链接并发送消息。之后可以试试最多 4 人的[共享棋盘游戏演示](https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/) |
-| 在浏览器中制作小型多人游戏原型 | [多人游戏指南](https://tik-choco-lab.github.io/mistlib-examples/examples/web/p2p-multiplayer.html)（英文）和下面的 [P2P 多人游戏](#p2p-多人游戏)示例 |
-| 在 Web 应用中使用 MistLib | 通过 npm 或固定版本的 CDN 地址[安装](#安装) |
-| 使用 Unity | 要与浏览器收发消息，请使用 [mistlib-examples 的 Unity 封装](https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser)（`MistEngine`，引擎 0.8.0-beta.6）。仅在 Unity 之间通信时，可使用实验性的 [mistlib-unity](https://github.com/tik-choco-lab/mistlib-unity#readme) 包（`MistClient`，引擎 0.7.1）。两者加载的引擎不同，不支持互相通信，请参阅 [Unity 包](COMPATIBILITY.md#unity-packages) |
-| 使用 Python、C/C++ 或其他引擎 | [Releases](https://github.com/tik-choco-lab/mistlib/releases/latest) 中的原生库，以及 [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme) 中的封装和示例 |
-| 查看使用 MistLib 的成品应用 | [使用 mistlib 的应用](#使用-mistlib-的应用) |
-
-使用 AI 编程代理？让它读取 [llms.txt](llms.txt)，或安装[面向代理的 Skills](skills/README.md)。其中说明了如何固定版本、Unity 的两条路径，以及如何确认第一次消息交换。
-
-以前使用 [MistNet](https://github.com/tik-choco-lab/mistnet)？MistNet 是较早的仅支持 Unity 的库。MistLib 是之后推出的库，同时支持浏览器和原生应用，新项目请使用 MistLib。
-
-MistLib 是一个 Rust 库，用于构建支持消息传递、共享存储和媒体的 P2P 应用。它为浏览器提供 WebAssembly，为游戏引擎和桌面应用提供原生库。节点通过 Nostr 中继发现彼此，无需运维专用的信令服务器。
+| 无需安装，立即试用 | [在线五分钟教程](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/)：打开后选择 **Room link**，在另一个标签页或设备中打开并互发消息 |
+| 用自己的 HTML 文件实现同样的流程 | [五分钟教程](#五分钟教程)：保存一个 HTML 文件，在本地提供页面，并在两个浏览器标签页中打开。无需构建或注册账号 |
+| 在网页或 Web 应用中加入 P2P | 从 CDN 或 npm 加载 WebAssembly 包。参见[安装](#安装)和[用法](#用法) |
+| 制作小型 P2P 游戏原型 | 先和朋友试玩在线的[共享棋盘游戏](https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/)，再以 [P2P 多人游戏](#p2p-多人游戏)为起点 |
+| 使用 Unity、Python 或 JavaScript 封装 | [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples/blob/main/README.zh-CN.md)：封装、可运行的演示，以及连接 Unity 与浏览器的步骤。应使用哪个 Unity 软件包，请参阅 [Unity](#unity) |
+| 在 C、C++ 或其他引擎中嵌入原生库 | 在[安装](#安装)中下载原生构建，并调用[原生 C ABI](#原生-c-abi) |
+| 查看基于 MistLib 的应用 | [使用 mistlib 的应用](#使用-mistlib-的应用) |
 
 ## 特性
 
@@ -55,7 +52,7 @@ MistLib 适用于无需专用游戏服务器的小规模对战或合作游戏。
 - 需要服务器权威模拟或强力反作弊的竞技游戏不适合纯 P2P 架构。游戏需要自行实现模拟、状态校验和权威判定。
 - 此示例依赖双方均可访问的 Nostr 中继发现对方。默认的 STUN 有助于建立直连。受限的 NAT 或防火墙可能需要配置可达的 TURN 中继。参见 [排查对等节点无法直连的问题](#排查对等节点无法直连的问题)。
 
-将以下代码保存为 `index.html`，按[单文件示例](#单文件示例)的方法提供页面。在两个标签页中输入不同的玩家 ID 和同一个新邀请码。用左右方向键改变位置，另一个标签页会显示更新。公开游戏演示见 [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples#readme)。
+将以下代码保存为 `index.html`，按[五分钟教程](#五分钟教程)的方法提供页面。在两个标签页中输入不同的玩家 ID 和同一个新邀请码。用左右方向键改变位置，另一个标签页会显示更新。在线演示见 [MistLib 演示列表](https://tik-choco-lab.github.io/mistlib-examples/examples/web/demos.zh-CN.html)。
 
 ```html
 <!doctype html>
@@ -65,7 +62,7 @@ MistLib 适用于无需专用游戏服务器的小规模对战或合作游戏。
 import init, {
   init_with_config, join_room_async, register_event_callback,
   send_message_in_room, Delivery, MistEvent,
-} from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.6/mistlib_wasm.js";
+} from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.7/mistlib_wasm.js";
 
 const id = prompt("Your player ID")?.trim();
 const inviteCode = prompt("Shared invite code")?.trim();
@@ -102,16 +99,15 @@ setInterval(() => {
 </script>
 ```
 
-## 单文件示例
+## 五分钟教程
 
-<a id="五分钟教程"></a>
-在线的[五分钟教程](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/)只需要浏览器。本节把同样的内容做成一个 HTML 文件，供你自行保存和提供服务，以便阅读或修改代码。它使用不同的邀请盐值和房间（`lobby`），因此不会与在线教程或演示相互连接。
+如果想在写代码之前先试用，请打开[在线教程](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/)。以下步骤是自己制作同类页面的方法。
 
 1. 在每台设备上把下面的代码保存到独立目录中的 `index.html`。在该目录中运行 `python3 -m http.server 8000 --bind 127.0.0.1`，然后用现代浏览器打开 `http://localhost:8000`。也可以先用同一台设备上的两个标签页试用。
 2. 一台输入 `alice`，另一台输入 `bob`。为本次测试新选一个共享邀请码，并在两台设备上输入相同的值。双方都会加入 `lobby` 并使用默认的 Nostr 中继列表。
 3. 在两个页面上查看连接和收到的消息。例如 Alice 的页面会显示 `Received from bob: hello`。
 
-页面通过 CDN 加载测试版。两台设备都需要联网访问 CDN 和共同的 Nostr 中继。如果一直显示 `Joining lobby…`，请检查能否访问中继列表和中继。如果双方都已加入但仍在等待，请检查邀请码，并尝试使用同一个网络。遇到网络限制时请参阅 [排查对等节点无法直连的问题](#排查对等节点无法直连的问题)。
+页面通过 CDN 加载本 README 对应的版本。两台设备都需要联网访问 CDN 和共同的 Nostr 中继。如果一直显示 `Joining lobby…`，请检查能否访问中继列表和中继。如果双方都已加入但仍在等待，请检查邀请码，并尝试使用同一个网络。遇到网络限制时请参阅 [排查对等节点无法直连的问题](#排查对等节点无法直连的问题)。
 
 ```html
 <!doctype html>
@@ -132,7 +128,7 @@ try {
   const {
     default: init, init_with_config, join_room_async, send_message_in_room,
     register_event_callback, MistEvent, Delivery,
-  } = await import("https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.6/mistlib_wasm.js");
+  } = await import("https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.7/mistlib_wasm.js");
   await init();
   const ready = init_with_config(nodeId, JSON.stringify({
     signaling: { mode: "nostr", nostr: { inviteSalt: "mistlib-quickstart", inviteCode } },
@@ -165,27 +161,23 @@ try {
 
 ## 安装
 
-请根据需要连接的节点选择版本。同一房间中的所有节点必须使用相同版本。
-
-| 渠道 | 版本 | 适用场景 |
-| --- | --- | --- |
-| `beta` | `0.8.0-beta.6` | 建议从这里开始。需要与在线教程、游戏演示，或 mistlib-examples 的 Web、Python、Unity 封装通信时使用。配套的 Web 封装为 `@tik-choco/mistlib-web@0.3.1-beta.7` |
-| `latest` | `0.7.3` | 所有节点都是你自己的应用，并且希望使用稳定渠道。它无法与教程或演示连接 |
+运行示例时请安装指定版本。npm 的 dist-tag 指向各发布渠道的最新版本。
 
 ```sh
-npm install --save-exact @tik-choco/mistlib@0.8.0-beta.6
-# 稳定渠道，无法与教程或演示连接
-npm install --save-exact @tik-choco/mistlib@0.7.3
+npm install --save-exact @tik-choco/mistlib@0.8.0-beta.7  # 本 README 对应的版本
+npm install @tik-choco/mistlib@beta                       # 最新的 beta，每次发布 beta 都会变化
+npm install @tik-choco/mistlib                            # 最新的 stable（`latest`），可能与本 README 的版本不同
 ```
 
-在浏览器模块中通过 CDN 导入与教程相同的版本。
+不想引入构建流程？固定同一版本后直接从 CDN 引入：
 
 ```js
-import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.6/mistlib_wasm.js";
+import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.7/mistlib_wasm.js";
 ```
 
 面向游戏引擎和桌面应用，请从
-[Releases](https://github.com/tik-choco-lab/mistlib/releases/latest) 下载原生构建。
+[对应版本的发布页](https://github.com/tik-choco-lab/mistlib/releases/tag/v0.8.0-beta.7)
+下载同一版本的原生构建。请通过标签打开预发布版本。`releases/latest` 只显示稳定版。
 
 | 平台 | 文件 | 库 |
 | --- | --- | --- |
@@ -195,8 +187,8 @@ import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/
 | Web | `mistlib-wasm-v<version>.zip` | `pkg/` —— 同一份 wasm 构建，供随项目分发 |
 
 > [!IMPORTANT]
-> 请务必固定版本。覆盖网络的 wire 协议可能在版本之间发生变化，同一次部署中的所有节点
-> 必须运行相同版本。
+> 浏览器与原生的所有节点都请固定为同一版本，并一起升级。
+> 版本不同的节点之间可能无法连接，或无法理解彼此的消息。
 
 已发布的 npm、Release、Unity 和示例中哪些版本可以互相通信，以及 Unity Editor Play Mode 的限制，请参阅
 [COMPATIBILITY.md](COMPATIBILITY.md)（英文）。
@@ -204,45 +196,139 @@ import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/
 Unity、Python 和 JavaScript 的封装以及可运行的示例位于
 [**mistlib-examples**](https://github.com/tik-choco-lab/mistlib-examples)。
 
+### Unity
+
+Unity 有两个软件包。请根据应用需要通信的节点来选择。
+
+| Unity 应用的通信对象 | 使用 |
+| --- | --- |
+| 浏览器、托管演示、Python 或其他 Unity 应用。**新项目推荐使用** | mistlib-examples 中的 Unity 封装（C# API 为 `MistLib.MistEngine`）。从 [在 Unity 和浏览器之间收发消息](https://github.com/tik-choco-lab/mistlib-examples/blob/main/README.zh-CN.md#在-unity-和浏览器之间收发消息) 开始 |
+| 仅限使用 mistlib-unity 内置引擎的 Unity 或原生节点 | [mistlib-unity](https://github.com/tik-choco-lab/mistlib-unity)（C# API 为 `TikChoco.MistLib.MistClient`），通过 Git URL 安装 |
+
+两个软件包都名为 `com.tik-choco.mistlib`，但 C# API 不同，一个项目只能安装其中一个。
+各自加载的引擎版本以及能与哪些节点通信，请参阅 [COMPATIBILITY.md](COMPATIBILITY.md)（英文）。
+请把与浏览器的首次消息交换，和在同一个 Editor 中反复进入 Play Mode，作为两个独立的步骤分别确认。
+两者的步骤见 [Unity 确认步骤](skills/mistlib/references/unity.md)（英文）。
+
+### AI 编程助手
+
+[`mistlib` 智能体技能](skills/mistlib/SKILL.md)（英文）告诉编程助手应选择哪个软件包、固定哪个版本，以及如何检查 Unity 集成。
+其内容与 COMPATIBILITY.md 和本 README 保持一致。可以用 `npx skills add tik-choco-lab/mistlib` 安装，
+或把 `skills/mistlib` 目录复制到助手读取的技能目录中（例如 Claude Code 的 `.claude/skills/`）。
+
 ### 已验证的范围
 
 我们在一台 Linux 电脑内（回环网络、本地 Nostr 中继、不使用 STUN 或 TURN）确认：已发布的 0.8.0-beta.6 版本中，
-浏览器节点和原生节点在每次试验中都完成了连接和消息收发。本仓库对浏览器与原生的 4 种组合各试验 10 次，
-mistlib-examples 使用已发布的 Web 封装对每种组合各试验 100 次。在所有已发布版本中，以相同的节点 ID
-重新加入或重启后，最初的消息会延迟约 8 秒，因此每次加入请使用新的节点 ID。修复已在 `develop` 中，尚未发布。
+浏览器节点和原生节点在每次试验中都完成了连接和消息收发。对浏览器与原生的 4 种组合各试验 10 次，
+mistlib-examples 使用已发布的 Web 封装对每种组合各试验 100 次。在 0.8.0-beta.6 及更早的版本中，以相同的节点 ID
+重新加入或重启后，最初的消息会延迟约 8 秒，因此使用这些版本时每次加入请使用新的节点 ID。之后的版本已包含修复。
 
 尚未评估：两台设备、真实网络与 NAT、公共中继、TURN、Unity Editor、Windows、macOS，以及 Chromium
 以外的浏览器。详细信息和重新运行的方法请参阅 [CONNECTIVITY.md](CONNECTIVITY.md) 和
 [COMPATIBILITY.md](COMPATIBILITY.md)（英文）。
 
+## 用法
+
+```js
+import init, {
+  init_with_config, join_room_async, update_position, send_message,
+  register_event_callback, get_version, get_build_info, MistEvent, Delivery,
+} from "@tik-choco/mistlib";
+
+await init();
+console.log("MistLib", get_version(), JSON.parse(get_build_info()));
+
+init_with_config("alice", JSON.stringify({
+  signaling: {
+    mode: "nostr_auto", // 默认值：先尝试本地中继，均连不上时才使用其他中继
+    nostr: {
+      relays: ["wss://relay.example.com"],
+      inviteSalt: "my-app-2026",     // salt 与 code 相同的节点之间才能互相发现
+      inviteCode: "a-shared-secret", // 请设置自己的值，内置默认值仅为占位
+    },
+  },
+  aoiRange: 20.0,
+}));
+
+register_event_callback((eventType, fromId, payload, roomId) => {
+  if (eventType === MistEvent.PeerConnected) console.log("peer joined:", fromId); // 节点已连接
+});
+
+await join_room_async("lobby");
+update_position(0.0, 1.5, 0.0);
+send_message("", new TextEncoder().encode("hello"), Delivery.Reliable); // "" 为广播
+```
+
+角色移动时请调用 `update_position` —— 它驱动着拓扑结构与兴趣区域的计算。
+
 ## API
 
-| 调用 | 作用 |
-| --- | --- |
-| `init_with_config(id, json)` | 创建节点。配置无效时返回 `false` |
-| `join_room_async(id)` / `leave_room(id)` (Wasm), `join_room(ptr,len)` / `leave_room_id(ptr,len)` (native) | 加入或离开指定房间 |
-| `leave_all_rooms()` | 离开所有房间 |
-| `update_position(x, y, z)` | 上报自身位置 |
-| `send_message(target, bytes, delivery)` | 发送给某个节点，或以 `""` 广播至整个房间 |
-| `get_neighbors()` / `get_all_nodes()` | 以 JSON 获取当前房间的视图 |
-| `storage_add(name, bytes)` / `storage_get(cid)` | 内容寻址存储 |
-| `register_event_callback(fn)` | 节点、兴趣区域与房间事件 |
-| `get_version()` / `get_build_info()` | 获取发布版本及实际加载的构建信息 |
+下表列出主要函数。完整的 WASM API 见包内的 `mistlib_wasm.d.ts`、
+[核心接口](mistlib-wasm/src/ffi.rs)和[存储接口](mistlib-wasm/src/storage.rs)。
+完整的 C ABI 见[原生导出函数](mistlib-native/src/ffi.rs)。
 
-WASM 的 `leave_room_id(id)` 是已弃用的别名；无参数的 `leave_room()` 仍离开所有房间，并仅警告一次。native 保留已弃用的 `void leave_room(void)`（所有房间）和 `void leave_room_id(const uint8_t*, size_t)` 符号。
+`send_message` 的目标为空时会向所有已加入的房间广播。WASM 的 `get_neighbors()`
+会合并这些房间的邻居信息。需要指定房间时，请使用 `*_in_room` 函数。
+
+### WASM (JavaScript)
+
+| 函数 | 行为 |
+| --- | --- |
+| `init_with_config(id: string, config: string): boolean` | 创建节点。配置无效时返回 `false` |
+| `set_config(data: string): boolean` / `get_config(): string` | 修改或读取配置（JSON） |
+| `join_room(room_id: string): void` | 加入房间。用其他 ID 再次调用即可同时加入多个房间 |
+| `join_room_async(room_id: string): Promise<any>` | 同上，房间可用后 resolve |
+| `leave_room(room_id?: string \| null): void` | 离开指定房间或取消正在进行的加入。两者都不存在时抛出异常 |
+| `leave_room_async(room_id: string): Promise<any>` | 离开指定房间。重新加入前请等待清理完成 |
+| `leave_all_rooms(): void` | 离开所有房间，并取消正在进行的加入 |
+| `update_position(x: number, y: number, z: number): void` | 向所有已加入的房间上报自身位置 |
+| `update_position_in_room(room_id: string, x: number, y: number, z: number): void` | 同上，仅限指定房间。未加入时抛出异常 |
+| `send_message(target_id: string, data: Uint8Array, method: number): void` | 发送给某个节点，或以 `""` 广播 |
+| `send_message_in_room(room_id: string, target_id: string, data: Uint8Array, method: number): void` | 经由指定房间发送。未加入时抛出异常 |
+| `get_neighbors(): string` / `get_all_nodes(): string` | 以 JSON 获取当前视图 |
+| `get_neighbors_in_room(room_id: string): string` / `get_all_nodes_in_room(room_id: string): string` | 以 JSON 获取指定房间的邻居和节点信息。尚未加入该房间时抛出异常 |
+| `register_event_callback(callback: Function): void` | 以 `callback(eventType, fromId, payload, roomId)` 接收节点、兴趣区域与房间事件 |
+| `storage_add(name: string, data: Uint8Array): Promise<string>` | 保存数据块，resolve 为其内容 ID（CID） |
+| `storage_get(root_cid: string): Promise<Uint8Array>` | 按 CID 获取数据块 |
+| `get_version(): string` / `get_build_info(): string` | 发布版本，以及描述已加载构建的 JSON |
+
+WASM 中已弃用、但在本版本中仍可使用的函数：
+
+| 函数 | 行为 | 替代 |
+| --- | --- | --- |
+| 无参数的 `leave_room()`，或房间 ID 为 `null` / `undefined` | 离开所有房间，并仅警告一次 | `leave_all_rooms()` |
+| `leave_room_id(room_id: string): void` | `leave_room(room_id)` 的别名 | `leave_room(room_id)` |
+| `leave_room_id_async(room_id: string): Promise<any>` | `leave_room_async(room_id)` 的别名 | `leave_room_async(room_id)` |
+
+### 原生 C ABI
+
+字符串使用 UTF-8，二进制数据使用原始字节。两者都按 `(指针, 字节长度)` 传递，
+无需结尾的 NUL。邻居和节点信息通过事件获取。
+
+| 符号 | 行为 |
+| --- | --- |
+| `bool init_with_config(const uint8_t* id_ptr, size_t id_len, const uint8_t* config_ptr, size_t config_len)` | 创建节点。配置无效时返回 `false` |
+| `void set_config(const uint8_t* data, size_t len)` | 修改配置（JSON） |
+| `void join_room(const uint8_t* room_ptr, size_t room_len)` | 加入房间 |
+| `void leave_room_id(const uint8_t* room_ptr, size_t room_len)` | 名称已弃用。离开指定房间或取消正在进行的加入。找不到该房间时不执行操作 |
+| `void leave_all_rooms(void)` | 离开所有房间，并取消正在进行的加入 |
+| `void leave_room(void)` | 已弃用。与 `leave_all_rooms` 相同，离开**所有**房间 |
+| `void update_position(float x, float y, float z)` | 向所有已加入的房间上报自身位置 |
+| `void update_position_in_room(const uint8_t* room_ptr, size_t room_len, float x, float y, float z)` | 同上，仅限指定房间 |
+| `void send_message(const uint8_t* target_ptr, size_t target_len, const uint8_t* data_ptr, size_t data_len, uint32_t method)` | 发送给某个节点，或以空 target 广播 |
+| `void send_message_in_room(const uint8_t* room_ptr, size_t room_len, const uint8_t* target_ptr, size_t target_len, const uint8_t* data_ptr, size_t data_len, uint32_t method)` | 经由指定房间发送；未加入时记录日志且不发送 |
+| `void register_event_callback(EventCallback cb)` | `void cb(uint32_t type, const uint8_t* from, size_t from_len, const uint8_t* data, size_t data_len)`。传入 `NULL` 即取消注册（0.8.0-beta.6 之后）。调用返回时，旧回调已不在执行，之后也不会再被调用 |
+| `void register_event_callback_v2(EventCallbackV2 cb)` | `void cb(uint32_t type, const uint8_t* room, size_t room_len, const uint8_t* from, size_t from_len, const uint8_t* data, size_t data_len)`。两者都注册时都会被调用。同样可传入 `NULL` 取消注册 |
+| `uint32_t storage_add(const uint8_t* name_ptr, size_t name_len, const uint8_t* data_ptr, size_t data_len, uint8_t* cid_buffer, size_t cid_buffer_len)` | 保存数据块并写入 CID。返回 CID 长度；失败或缓冲区不足时返回 `0` |
+| `uint32_t storage_get(const uint8_t* cid_ptr, size_t cid_len, uint8_t* buffer, size_t buffer_len)` | 获取数据块。返回写入的字节数；缓冲区不足时返回所需长度；失败时返回 `0` |
+| `uint32_t get_config(uint8_t* buffer, size_t buffer_len)` | 写入配置 JSON，返回其长度；缓冲区不足时返回 `0` |
+| `uint32_t get_version(uint8_t* buffer, size_t buffer_len)` / `uint32_t get_build_info(uint8_t* buffer, size_t buffer_len)` | 写入版本或构建 JSON。缓冲区不足时不复制，返回所需长度 |
+
+按房间退出的原生 `leave_room(const uint8_t*, size_t)` 计划在未来版本中提供。
+离开指定房间请使用 `leave_room_id`，离开所有房间请使用 `leave_all_rooms`。
 
 `get_build_info()` 返回包含 `version`、`commit`、`dirty`、`profile` 和 `target` 的 JSON 字符串。
 即使发布版本相同，也可以确认其对应的源代码提交以及是否包含本地修改。
-
-不指定房间的版本会作用于你加入的所有房间：`send_message("", …)` 会向全部房间广播，
-`get_neighbors()` 会合并所有房间的视图。使用多个房间的应用请改用带房间 ID 的
-`*_in_room` 变体。
-
-原生库通过 C ABI 提供接口，字符串以 `(指针, 长度)` 的形式传递。邻居和节点列表通过事件送达。
-可指定房间的函数请参阅[原生 API](mistlib-native/src/ffi.rs)。
-
-原生版 `get_version` / `get_build_info` 写入调用方提供的缓冲区；缓冲区不足时不复制，
-而是返回所需字节数，因此可先以长度0调用来查询大小。
 
 **投递模式** —— `Delivery.Reliable`（`0`）必达且保持顺序；`Delivery.UnreliableOrdered`
 （`1`）可能丢失但绝不乱序；`Delivery.Unreliable`（`2`）可能丢失或乱序，延迟最低。
@@ -256,7 +342,7 @@ WASM 的 `leave_room_id(id)` 是已弃用的别名；无参数的 `leave_room()`
 
 | 键 | 默认值 | 含义 |
 | --- | --- | --- |
-| `signaling.mode` | `"nostr_auto"` | `"nostr_auto"` 优先使用本地中继；`"nostr"` 连接所有中继；`"websocket"` 使用 WebSocket 信令 |
+| `signaling.mode` | `"nostr_auto"` | `"nostr_auto"` 先尝试环回地址上的中继，均无法连接时再使用其他中继；`"nostr"` 连接所有中继；`"websocket"` 使用 WebSocket 信令 |
 | `signaling.nostr.relays` | *(空)* | 用于节点发现的中继。留空时会在启动阶段联网获取中继列表，若想自行掌控请显式指定 |
 | `signaling.nostr.inviteSalt` / `inviteCode` | 占位值 | 将发现范围限定到你的应用的共享密钥 |
 | `aoiRange` | `10.0` | 视为「附近」的半径（世界单位） |
@@ -294,7 +380,7 @@ cd mistlib-wasm && wasm-pack build --target web --release      # pkg/
 
 ## 使用 mistlib 的应用
 
-一系列浏览器应用通过 mistlib 以点对点方式共享状态 —— [TC Space](https://tik-choco.github.io/tc-vrsns2/)、[TC Town](https://tik-choco.github.io/tc-town/)、[TC Chat](https://tik-choco.github.io/tc-chat/)、[TC Storage](https://tik-choco.github.io/tc-storage/) 等。可从 [TC Home](https://tik-choco.github.io/tc-home/) 浏览全部。
+一系列浏览器应用通过 mistlib 以点对点方式共享状态 —— [TC Space](https://tik-choco.github.io/tc-space/)、[TC Town](https://tik-choco.github.io/tc-town/)、[TC Chat](https://tik-choco.github.io/tc-chat/)、[TC Storage](https://tik-choco.github.io/tc-storage/) 等。可从 [TC Home](https://tik-choco.github.io/tc-home/) 浏览全部。
 
 ## 状态
 

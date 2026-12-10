@@ -23,6 +23,16 @@ test('matrix has eight fresh directed attempts per quick repetition and determin
   assert.equal(cells({ pair: 'chromium-chromium', direction: 'reverse', seed: '123', repetition: '2' })[0].seed, 123);
 });
 
+test('webkit can be selected as the mixed browser or an explicit pair, without touching the default matrix', () => {
+  assert.equal(cells({ pair: 'browser-native', browser: 'webkit' })[0].direction, 'webkit->native');
+  assert.equal(cells({ pair: 'native-browser', browser: 'webkit' })[0].direction, 'native->webkit');
+  assert.deepEqual(cells({ pair: 'chromium-webkit' }).map(c => c.direction), ['chromium->webkit', 'webkit->chromium']);
+  assert.deepEqual(cells({ pair: 'webkit-webkit', direction: 'forward' }).map(c => c.kinds), [['webkit', 'webkit']]);
+  assert.throws(() => cells({ pair: 'browser-native', browser: 'safari' }), /unsupported mixed browser/);
+  assert(!cells({}).some(c => c.kinds.includes('webkit')), 'default matrix is unchanged');
+  assert.equal(cells({}).length, 8);
+});
+
 test('native-native is explicit, one direction per repetition, and can be combined with other pairs', () => {
   const args = { pair: 'native-native', size: '4MiB', repeat: '3', seed: '123', repetition: '2' };
   const plan = cells(args);

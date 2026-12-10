@@ -69,17 +69,15 @@
       per direction — so a crowded world never becomes a quadratic mesh.
     </p>
     <div class="copy">
-      <code id="install-cmd">npm install --save-exact @tik-choco/mistlib@__NPM_VERSION__</code>
+      <code id="install-cmd">npm install @tik-choco/mistlib</code>
       <button class="btn" id="copy-btn" type="button" data-copy-target="install-cmd" data-copied-label="Copied">Copy</button>
     </div>
     <div class="cta">
-      <a class="btn btn-primary" href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/">Five-minute tutorial</a>
-      <a class="btn" href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/game/">Game demo</a>
+      <a class="btn btn-primary" href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/">Try it in five minutes</a>
       <a class="btn" href="https://github.com/tik-choco-lab/mistlib#readme">Documentation</a>
-      <a class="btn" href="https://github.com/tik-choco-lab/mistlib-examples#readme">Runnable examples</a>
-      <a class="btn" href="#apps">Try TC apps</a>
+      <a class="btn" href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/demos.html">Browser demos</a>
     </div>
-    <p>New to mistlib? The five-minute tutorial runs in your browser with nothing to install: open the room link in a second tab or on another device and send a message. The game demo shows the same engine moving pieces for up to four players. To connect your own app to them, install the version above. For Unity, Python or a native engine, see <a href="#downloads">Every way to get it</a>.</p>
+    <p>New here? Open the <a href="https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/">hosted five-minute tutorial</a> — nothing to install — and select <strong>Room link</strong> to watch two tabs or devices exchange messages. To build the same page yourself, follow the <a href="#quickstart">quickstart below</a>. For Unity, Python, or the JavaScript wrapper, go to the <a href="https://github.com/tik-choco-lab/mistlib-examples">runnable examples</a>.</p>
   </section>
 
   <section id="features">
@@ -118,7 +116,7 @@
       A family of browser apps that share state peer-to-peer using this library.
     </p>
     <div class="apps">
-      <a class="app-chip" href="https://tik-choco.github.io/tc-vrsns2/">TC Space</a>
+      <a class="app-chip" href="https://tik-choco.github.io/tc-space/">TC Space</a>
       <a class="app-chip" href="https://tik-choco.github.io/tc-town/">TC Town</a>
       <a class="app-chip" href="https://tik-choco.github.io/tc-chat/">TC Chat</a>
       <a class="app-chip" href="https://tik-choco.github.io/tc-vrm-viewer/">TC Avatar</a>
@@ -143,62 +141,64 @@
     <span class="copy-status" id="sample-copy-status" role="status" aria-live="polite"></span>
     <button class="btn" id="copy-sample-btn" type="button" data-copy-target="quickstart-code" data-copy-status="sample-copy-status" data-copied-label="Copied" data-copied-message="Code copied to clipboard." data-failed-message="Could not copy. Select the code and copy it manually." aria-label="Copy the Getting started code">Copy</button>
   </div>
-<pre><code id="quickstart-code">import init, {
-  init_with_config, join_room, update_position, send_message,
-  register_event_callback, MistEvent, Delivery,
-} from "@tik-choco/mistlib";
-
-await init();
-
-init_with_config("alice", JSON.stringify({
-  signaling: {
-    mode: "nostr",
-    nostr: {
-      relays: ["wss://relay.example.com"],
-      inviteSalt: "my-app",          // peers sharing a salt and code find each other
-      inviteCode: "a-shared-secret", // pick your own, the built-ins are placeholders
-    },
-  },
-  aoiRange: 20.0,
-}));
-
-const room = "lobby";
+<pre><code id="quickstart-code">&lt;!doctype html&gt;
+&lt;meta charset="utf-8"&gt;
+&lt;title&gt;MistLib quickstart&lt;/title&gt;
+&lt;pre id="log"&gt;&lt;/pre&gt;
+&lt;script type="module"&gt;
+const output = document.querySelector("#log");
+const log = (message) =&gt; { output.textContent += message + "\n"; };
+const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-register_event_callback((eventType, fromId, payload, roomId) =&gt; {
-  if (roomId !== room) return;
+try {
+  const nodeId = prompt("Peer ID (alice or bob)")?.trim();
+  const inviteCode = prompt("Shared invite code")?.trim();
+  if (!nodeId || !inviteCode) throw new Error("Enter a peer ID and invite code.");
 
-  switch (eventType) {
-    case MistEvent.RoomJoined:
-      console.log(`Joined ${roomId}. Waiting for a peer…`);
-      update_position(0.0, 1.5, 0.0);
-      break;
-    case MistEvent.PeerConnected:
-      console.log(`Peer connected: ${fromId}. Sending hello…`);
-      send_message(fromId, new TextEncoder().encode("hello"), Delivery.Reliable);
-      break;
-    case MistEvent.Raw:
-      console.log(`Received from ${fromId}: ${decoder.decode(payload)}`);
-      break;
-    case MistEvent.RoomJoinFailed:
-      console.error(`Could not join ${roomId}: ${decoder.decode(payload)}`);
-      break;
-  }
-});
+  const {
+    default: init, init_with_config, join_room_async, send_message_in_room,
+    register_event_callback, MistEvent, Delivery,
+  } = await import("https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@__NPM_VERSION__/mistlib_wasm.js");
+  await init();
+  const ready = init_with_config(nodeId, JSON.stringify({
+    signaling: { mode: "nostr", nostr: { inviteSalt: "mistlib-quickstart", inviteCode } },
+  }));
+  if (!ready) throw new Error("Invalid MistLib configuration.");
 
-join_room(room);</code></pre>
+  const room = "lobby";
+  register_event_callback((event, fromId, payload, roomId) =&gt; {
+    if (roomId !== room) return;
+    if (event === MistEvent.PeerConnected) {
+      log(`Connected to ${fromId}. Sending hello…`);
+      try {
+        send_message_in_room(room, fromId, encoder.encode("hello"), Delivery.Reliable);
+      } catch (error) {
+        log(`Send failed: ${error}`);
+      }
+    } else if (event === MistEvent.Raw) {
+      log(`Received from ${fromId}: ${decoder.decode(payload)}`);
+    }
+  });
+
+  log(`Joining ${room}…`);
+  await join_room_async(room);
+  log(`Joined ${room}. Waiting for a peer…`);
+} catch (error) {
+  log(`MistLib error: ${error}`);
+}
+&lt;/script&gt;</code></pre>
 </div>
     <p class="note">
-      Run the sample in two browser tabs. Use <code>alice</code> as the peer ID in the first tab
-      and change the first argument to <code>init_with_config</code> to <code>bob</code> in the second.
-      In both tabs, join <code>lobby</code>, use signaling mode <code>nostr</code>, and set the same
-      <code>relays</code> list, <code>inviteSalt</code> (<code>my-app</code>), and
-      <code>inviteCode</code> (<code>a-shared-secret</code>). Replace
-      <code>wss://relay.example.com</code> with the URL of a working Nostr relay in both tabs.
-      Watch the browser consoles. Each tab shows when it joins the room and waits for a peer.
-      Once the peers connect, Alice’s tab should show <code>Received from bob: hello</code>
-      and Bob’s tab should show <code>Received from alice: hello</code>.
-      If the room join fails, the console shows the reason.
+      Save the code as <code>index.html</code> in an empty directory. In that directory, run
+      <code>python3 -m http.server 8000 --bind 127.0.0.1</code> and open
+      <code>http://localhost:8000</code> in two browser tabs. Enter <code>alice</code> in one tab
+      and <code>bob</code> in the other, and the same fresh invite code in both. The page uses the
+      default Nostr relay list, so there is nothing to configure. Once the peers connect, Alice’s tab
+      shows <code>Received from bob: hello</code> and Bob’s tab shows
+      <code>Received from alice: hello</code>. If a tab stays at <code>Joining lobby…</code>, check
+      that the browser can reach the internet. For more steps, including other devices and
+      restrictive networks, see the <a href="https://github.com/tik-choco-lab/mistlib#readme">five-minute tutorial in the README</a>.
     </p>
     <p class="note">
       Call <code>update_position</code> as your avatar moves — it is what drives the topology
@@ -212,10 +212,10 @@ join_room(room);</code></pre>
       <table>
         <thead><tr><th>Target</th><th>How</th></tr></thead>
         <tbody>
-          <tr><td>Bundled web app</td><td><code>npm install --save-exact @tik-choco/mistlib@__NPM_VERSION__</code></td></tr>
+          <tr><td>Bundled web app</td><td><code>npm install @tik-choco/mistlib</code></td></tr>
           <tr><td>Latest build, this site</td><td><code>./pkg/mistlib_wasm.js</code></td></tr>
-          <tr><td>Unity</td><td>With a browser: <a href="https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser">mistlib-examples Unity wrapper</a> (engine 0.8.0-beta.6). Unity only: <a href="https://github.com/tik-choco-lab/mistlib-unity#readme">mistlib-unity package</a> (engine 0.7.1). Both experimental</td></tr>
-          <tr><td>C/C++, Python, other engines</td><td><a href="https://github.com/tik-choco-lab/mistlib/releases/latest">Native library from Releases</a></td></tr>
+          <tr><td>Unity, Python, JavaScript wrapper</td><td><a href="https://github.com/tik-choco-lab/mistlib-examples">Wrappers and samples in mistlib-examples</a></td></tr>
+          <tr><td>C/C++ and other engines</td><td><a href="https://github.com/tik-choco-lab/mistlib/releases/latest">Native library from Releases</a></td></tr>
         </tbody>
       </table>
     </div>

@@ -8,13 +8,47 @@ import subprocess
 import sys
 import time
 
-from storage_report import load_rows, median, print_table, summarise
+from storage_report import load_rows, median, plan_status, print_paired, print_table, summarise
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ["node", str(ROOT / "qa/storage_bench.mjs")]
 
 
-def paired_summary(rows, a_label, b_label):
+SUMMARY_SCHEMA = 2  # 2 adds planned/withResult/failedNoResult/notRun (schema 1 fields are unchanged)
+
+
+def pair_counts(status, a_label, b_label):
+    """Classify each planned A/B pair by what each side produced.
+
+    withResult: both sides have a row. onlyOneResult: exactly one side has a row (split by why the
+    other is missing). failedNoResult / notRun: neither side has a row; failedNoResult if either
+    side's runner failed without emitting one, otherwise notRun.
+    """
+    counts = defaultdict(lambda: dict(planned=0, withResult=0, onlyOneResult=0,
+                                      onlyOneResultMissingFailed=0, onlyOneResultMissingNotRun=0,
+                                      failedNoResult=0, notRun=0))
+    for cell in {cell for _, cell in status}:
+        sides = [status[(label, cell)] for label in (a_label, b_label)]
+        group = counts[cell[:5]]
+        group["planned"] += 1
+        have = [side == "withResult" for side in sides]
+        if all(have):
+            group["withResult"] += 1
+        elif any(have):
+            group["onlyOneResult"] += 1
+            missing = sides[have.index(False)]
+            group["onlyOneResultMissingFailed" if missing == "failedNoResult"
+                  else "onlyOneResultMissingNotRun"] += 1
+        elif "failedNoResult" in sides:
+            group["failedNoResult"] += 1
+        else:
+            group["notRun"] += 1
+    return counts
+
+
+def paired_summary(rows, a_label, b_label, status=None):
+    """Paired medians over cells where both sides have rows. `status` (from plan_status) adds
+    planned/withResult/onlyOneResult*/failedNoResult/notRun per cell group; without it they are None."""
     groups = defaultdict(dict)
     for row in rows:
         key = tuple(row[key] for key in ("pair", "direction", "order", "profile", "size", "seed", "repetition"))
@@ -27,9 +61,15 @@ def paired_summary(rows, a_label, b_label):
             continue
         a, b = variants[a_label], variants[b_label]
         cells[key[:5]].append((a, b))
+    counts = pair_counts(status, a_label, b_label) if status is not None else {}
+    for key in counts:
+        cells.setdefault(key, [])
+    empty = dict.fromkeys(("planned", "withResult", "onlyOneResult", "onlyOneResultMissingFailed",
+                           "onlyOneResultMissingNotRun", "failedNoResult", "notRun"))
     result = []
     for key, attempts in sorted(cells.items()):
         result.append({**dict(zip(("pair", "direction", "order", "profile", "size"), key)),
+                       **(counts[key] if status is not None else empty),
                        "pairs": len(attempts), "bothSuccessful": sum(a["success"] and b["success"] for a, b in attempts),
                        "medianCompletionDeltaMs_BminusA": median(
                            b["completionMs"] - a["completionMs"] for a, b in attempts if a["success"] and b["success"]),
@@ -105,24 +145,25 @@ def main():
                 elif result.returncode and not result.stdout.strip():
                     errors.append({"label": label, "cell": cell, "error": "runner failed before emitting an attempt"})
                 if result.returncode not in (0, 1):
+                    if not args.dry_run and not (errors and errors[-1].get("cell") == cell
+                                                 and errors[-1].get("label") == label):
+                        errors.append({"label": label, "cell": cell,
+                                       "error": f"runner exited {result.returncode}"})
                     raise RuntimeError(f"runner exited {result.returncode}")
     except KeyboardInterrupt:
         errors.append({"error": "interrupted"})
     finally:
         if not args.dry_run:
             rows = load_rows([out]) if out.exists() else []
-            summary = summarise(rows)
-            paired = paired_summary(rows, args.a_label, args.b_label)
-            report = {"schema": 1, "rows": str(out), "summary": summary, "paired": paired, "errors": errors}
+            status = plan_status(plan, (args.a_label, args.b_label), rows, errors)
+            summary = summarise(rows, status)
+            paired = paired_summary(rows, args.a_label, args.b_label, status)
+            report = {"schema": SUMMARY_SCHEMA, "rows": str(out), "summary": summary, "paired": paired,
+                      "errors": errors}
             path = out.with_suffix(".summary.json")
             path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
             print_table(summary)
-            print("Paired deltas (B - A):")
-            for cell in paired:
-                delta = cell["medianCompletionDeltaMs_BminusA"]
-                print(f'{cell["pair"]} {cell["direction"]} {cell["order"]} {cell["profile"]} {cell["size"]}B: '
-                      f'{cell["bothSuccessful"]}/{cell["pairs"]} both successful; median completion delta '
-                      + ("n/a" if delta is None else f"{delta:.2f} ms"))
+            print_paired(paired)
             print(f"JSON: {path}")
     if errors or (not args.dry_run and any(not row["success"] for row in rows)):
         return 1

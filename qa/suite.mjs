@@ -1,15 +1,15 @@
 // The public-API contract is run against every pair and a mixed room of consumers.
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile, writeFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
-import { createServer } from 'node:http';
-import { join, resolve, sep, dirname } from 'node:path';
-import { tmpdir } from 'node:os';
+import { readFile, writeFile, mkdir, rm } from 'node:fs/promises';
+import { resolve, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
-import { nativeClient, browserClient, until } from './clients.mjs';
+import { nativeClient, browserClient, probeBrowser, until } from './clients.mjs';
+import { notApplicable } from './capabilities.mjs';
+import { hostPackage } from './host.mjs';
 import { startRelay } from './relay.mjs';
 
 const harnessErrors = [];
@@ -25,8 +25,11 @@ for (const key of ['native', 'target', 'out', 'commit', 'version']) assert(args[
 const policy = JSON.parse(await readFile(new URL('./policy.json', import.meta.url)));
 const soakSeconds = args['soak-seconds'] ? Number(args['soak-seconds']) : policy.soakSeconds;
 assert(Number.isFinite(soakSeconds) && soakSeconds >= policy.soakSeconds, 'soak duration cannot shorten policy');
+// Record-only browsers: failures and exclusions are reported, and never block the release gate.
+const advisory = Boolean(args.browser) && (policy.advisoryBrowsers ?? []).includes(args.browser);
+let capabilities = null;
 if (args.browser) {
-  assert(policy.browsers.includes(args.browser), 'unsupported browser');
+  assert(policy.browsers.includes(args.browser) || advisory, 'unsupported browser');
   assert(args.package, '--package is required with --browser');
 } else assert(policy.nativeTargets.includes(args.target), 'unsupported native target');
 const output = resolve(args.out);
@@ -43,7 +46,7 @@ const report = {
   runId: process.env.GITHUB_RUN_ID || null, runAttempt: Number(process.env.GITHUB_RUN_ATTEMPT || 0),
   buildInfo: [], cases: [], passed: false, allowDirty: args['allow-dirty'],
 };
-let browser, server, app;
+let browser, host;
 const resources = new Set();
 const nonce = randomUUID();
 const netemScript = fileURLToPath(new URL('./netem.sh', import.meta.url));
@@ -64,27 +67,6 @@ process.on('exit', () => {
 });
 process.once('SIGINT', () => process.exit(130));
 process.once('SIGTERM', () => process.exit(143));
-
-async function hostPackage() {
-  app = await mkdtemp(join(tmpdir(), 'mistlib-web-qa-'));
-  await writeFile(join(app, 'package.json'), '{"private":true}');
-  execFileSync('npm', ['install', '--ignore-scripts', '--offline', '--no-audit', '--no-fund',
-    '--cache', join(app, '.npm'), '--prefix', app, resolve(args.package)], { stdio: 'pipe' });
-  server = createServer(async (req, res) => {
-    try {
-      if (req.url === '/') { res.setHeader('Content-Type', 'text/html'); return res.end('<!doctype html><title>MistLib QA</title>'); }
-      const path = resolve(app, '.' + new URL(req.url, 'http://localhost').pathname);
-      if (!path.startsWith(app + sep)) { res.writeHead(403); return res.end(); }
-      const data = await readFile(path);
-      res.setHeader('Content-Type', path.endsWith('.wasm') ? 'application/wasm' : 'text/javascript');
-      res.end(data);
-    } catch { res.writeHead(404); res.end(); }
-  });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const playwright = await import('playwright');
-  browser = playwright[args.browser];
-  return `http://127.0.0.1:${server.address().port}`;
-}
 
 async function makeClient(kind, url, name, node, config) {
   const client = kind === 'native' ? await nativeClient(resolve(args.native), logs, name)
@@ -116,9 +98,19 @@ async function validateLedger(client, ledgers, perSender = false) {
   return actual.length;
 }
 
+// Only an advisory browser can be excused, and only with a recorded reason.
+const exclusion = name => advisory ? notApplicable(name, capabilities) : null;
+
 async function runPhase(pair, name, action) {
   const result = { id: `${pair}/${name}`, passed: false, metrics: {} };
   report.cases.push(result);
+  const reason = exclusion(name);
+  if (reason) {
+    // passed stays false, so the gate can never read this as a pass for a required browser.
+    Object.assign(result, { notApplicable: true, reason, durationMs: 0 });
+    console.log(`${result.id}: N/A (${reason})`);
+    return;
+  }
   const started = performance.now();
   try { result.metrics = await action(); result.passed = true; }
   catch (error) { result.error = String(error.stack || error); throw error; }
@@ -130,6 +122,10 @@ async function runPhase(pair, name, action) {
 
 async function runPair(kinds, url) {
   const pair = kinds.join('-');
+  if (policy.phases.every(exclusion)) { // Nothing can run: record every phase, launch nothing.
+    for (const name of policy.phases) await runPhase(pair, name, async () => ({}));
+    return;
+  }
   const relay = await startRelay();
   resources.add(relay);
   const config = { iceServers: [], aoiRange: 100, signaling: { mode: 'nostr', nostr: {
@@ -327,6 +323,7 @@ async function runPair(kinds, url) {
 
 async function runRoom(kinds, url) {
   const pair = kinds.join('-');
+  if (exclusion('mixed-room')) { await runPhase(pair, 'mixed-room', async () => ({})); return; }
   const relay = await startRelay();
   resources.add(relay);
   const config = { iceServers: [], aoiRange: 100, signaling: { mode: 'nostr', nostr: {
@@ -418,14 +415,31 @@ async function runRoom(kinds, url) {
 }
 
 try {
-  const url = args.browser ? await hostPackage() : null;
+  if (args.browser) {
+    host = await hostPackage(args.package);
+    browser = (await import('playwright'))[args.browser];
+  }
+  const url = host?.url ?? null;
+  if (advisory) {
+    const probe = await probeBrowser(browser, url);
+    capabilities = probe.capabilities;
+    report.capabilities = capabilities;
+    report.browserVersion = probe.browserVersion;
+    console.log(`capabilities: ${JSON.stringify(capabilities)}`);
+  }
+  // A failed pair aborts only itself for a record-only browser, so one failure does not hide the rest.
+  const failures = [];
+  const guarded = async action => {
+    try { await action(); } catch (error) { if (!advisory) throw error; failures.push(String(error.stack || error)); }
+  };
   // The lower NodeId initiates: both mixed orders exercise distinct native /
   // browser negotiation and crash-recovery paths without duplicating scenarios.
   for (const kinds of args.browser ? [['browser', 'browser'], ['browser', 'native'], ['native', 'browser']] : [['native', 'native']]) {
-    await runPair(kinds, url);
+    await guarded(() => runPair(kinds, url));
   }
-  if (args.browser) await runRoom(['native', 'native', 'browser'], url);
-  report.passed = harnessErrors.length === 0;
+  if (args.browser) await guarded(() => runRoom(['native', 'native', 'browser'], url));
+  if (failures.length) { report.error = failures.join('\n'); process.exitCode = 1; }
+  report.passed = harnessErrors.length === 0 && failures.length === 0;
 } catch (error) {
   report.error = String(error.stack || error);
   process.exitCode = 1;
@@ -433,8 +447,7 @@ try {
   try { disableNetem(); }
   catch (error) { harnessErrors.push(`netem cleanup failed: ${error.stack || error}`); process.exitCode = 1; }
   for (const resource of resources) await resource.close().catch(() => {});
-  if (server) await new Promise(resolve => server.close(resolve));
-  if (app) await rm(app, { recursive: true, force: true });
+  await host?.close();
   if (harnessErrors.length) {
     report.passed = false;
     report.error = [report.error, ...harnessErrors].filter(Boolean).join('\n');

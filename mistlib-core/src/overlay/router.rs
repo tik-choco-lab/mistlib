@@ -212,21 +212,6 @@ impl OverlayRouter {
         self.reset_outgoing_streams(dropped);
     }
 
-    /// A transport reported a confirmed teardown of the direct link to `id`
-    /// (not a reconnect grace). Ends our outgoing stream toward it right away.
-    ///
-    /// Event-driven callers also remove `id` from the routing table, so the
-    /// periodic [`Self::sync_connection_states`] never sees the link as
-    /// dropped. And a peer that leaves and rejoins a room usually reconnects
-    /// within one tick. Without this, our next message to the peer's fresh
-    /// session would carry seq N+1 into a reorder buffer that expects 1, and
-    /// wait for the gap timeout (8 s).
-    ///
-    /// Must not be called while holding the routing-table lock.
-    pub fn on_direct_link_ended(&self, id: &NodeId) {
-        self.reset_outgoing_streams([id.clone()]);
-    }
-
     /// Applies the connected set to the routing table and returns the nodes
     /// whose direct link was lost since the previous snapshot.
     fn sync_routing_table(&self, connected: &HashSet<NodeId>) -> Vec<NodeId> {
@@ -271,6 +256,24 @@ impl OverlayRouter {
                 );
             }
         }
+    }
+
+    /// The host transport tore down the direct session with `id` (disconnect
+    /// event, or replacement by a new connection from a restarted peer) and
+    /// already removed it from the routing table itself.
+    ///
+    /// The periodic [`Self::sync_connection_states`] only resets streams it
+    /// sees drop between two snapshots. A teardown applied directly to the
+    /// routing table, or a disconnect and reconnect within one tick, is never
+    /// seen there. The peer's new session then gets seq N+1, or switches to
+    /// seq 1 mid-stream when the peer's own seq 1 arrives. Both leave messages
+    /// in its fresh reorder buffer until the gap timeout, and the second one
+    /// delivers them out of order. Ending the stream here, before the host
+    /// learns of the disconnect, makes the next session start at seq 1.
+    ///
+    /// Must not be called while holding the routing-table lock.
+    pub fn end_outgoing_stream(&self, id: &NodeId) {
+        self.reset_outgoing_streams([id.clone()]);
     }
 }
 
@@ -521,6 +524,40 @@ mod tests {
     /// Only one side noticed the teardown (the other missed a quick
     /// teardown/reconnect between two snapshots). Both directions still settle
     /// on a single new stream each.
+    /// The host tears the link down itself (disconnect event or peer
+    /// replacement), so the periodic sync sees no drop; the peer comes back
+    /// with fresh state (rejoined room or restarted process) and both sides
+    /// start sending at once. Every message must be deliverable on arrival,
+    /// in order: no seq N+1 into the fresh buffer, and no switch to seq 1
+    /// mid-stream when the peer's seq 1 arrives.
+    #[test]
+    fn host_teardown_then_concurrent_sends_to_fresh_peer_stay_in_order() {
+        let a = named_router("a");
+        let b = named_router("b");
+        a.sync_connected_nodes(&HashSet::from([b.local_node_id.clone()]));
+        for _ in 0..3 {
+            assert_eq!(exchange(&a, &b).1, 1);
+            assert_eq!(exchange(&b, &a).1, 1);
+        }
+
+        // The host applies the teardown to the routing table directly.
+        a.routing_table
+            .lock()
+            .unwrap()
+            .on_disconnected(&b.local_node_id);
+        a.end_outgoing_stream(&b.local_node_id);
+        let b = named_router("b");
+        // Reconnected before the next periodic snapshot: no drop seen there.
+        a.sync_connected_nodes(&HashSet::from([b.local_node_id.clone()]));
+
+        assert_eq!(exchange(&a, &b), (1, 1));
+        assert_eq!(exchange(&b, &a), (1, 1));
+        for expected in 2..=4 {
+            assert_eq!(exchange(&a, &b), (expected, 1));
+            assert_eq!(exchange(&b, &a), (expected, 1));
+        }
+    }
+
     #[test]
     fn one_sided_link_reset_converges() {
         let a = named_router("a");
@@ -534,41 +571,6 @@ mod tests {
         a.sync_connected_nodes(&HashSet::new());
 
         assert_eq!(exchange(&a, &b), (1, 1));
-        assert_eq!(exchange(&b, &a), (1, 1));
-        for expected in 2..=4 {
-            assert_eq!(exchange(&a, &b), (expected, 1));
-            assert_eq!(exchange(&b, &a), (expected, 1));
-        }
-    }
-
-    /// A peer leaves its only room and joins again. Its session (and router)
-    /// is rebuilt, and the link is back before this node's next periodic
-    /// sync. The transport's teardown event removes the peer from the routing
-    /// table, so the periodic sync never sees a drop; the event itself must
-    /// end our stream. Otherwise our next message carries the old stream's
-    /// seq into the peer's fresh reorder buffer and waits for the gap timeout.
-    #[test]
-    fn teardown_event_resets_stream_even_when_the_tick_never_sees_the_drop() {
-        let a = named_router("a");
-        let old_b = named_router("b");
-        a.sync_connection_states(&[(old_b.local_node_id.clone(), ConnectionState::Connected)]);
-        for _ in 0..3 {
-            exchange(&a, &old_b);
-            exchange(&old_b, &a);
-        }
-
-        // Transport teardown event, as in mistlib-native/mistlib-wasm events.rs.
-        a.routing_table
-            .lock()
-            .unwrap()
-            .on_disconnected(&old_b.local_node_id);
-        a.on_direct_link_ended(&old_b.local_node_id);
-        // The rejoined peer is already connected by the next periodic sync.
-        let b = named_router("b");
-        a.sync_connection_states(&[(b.local_node_id.clone(), ConnectionState::Connected)]);
-
-        // This node speaks first after the reconnect (the race seen in the field).
-        assert_eq!(exchange(&a, &b), (1, 1), "held in the fresh reorder buffer");
         assert_eq!(exchange(&b, &a), (1, 1));
         for expected in 2..=4 {
             assert_eq!(exchange(&a, &b), (expected, 1));
@@ -634,6 +636,45 @@ mod tests {
             .is_empty());
         STATS.remove_node(&link);
         STATS.remove_node(&source);
+    }
+
+    #[test]
+    fn sealed_destination_is_never_multi_hopped_in_plaintext() {
+        use crate::action::OverlayAction;
+        use crate::types::DeliveryMethod;
+        let router = router();
+        let (hop, dest) = (NodeId("hop".into()), NodeId("sealed-dest".into()));
+        let sealed = crate::overlay::routing_table::SealedPeers::default();
+        router
+            .routing_table
+            .lock()
+            .unwrap()
+            .set_sealed_peers(sealed.clone());
+        router.sync_connection_states(&[(hop.clone(), ConnectionState::Connected)]);
+        router.learn_route(&dest, &hop);
+        sealed.write().unwrap().insert(dest.clone());
+        let next_hop = |action: OverlayAction| match action {
+            OverlayAction::SendMessage { to, .. } => to,
+            other => panic!("unexpected {other:?}"),
+        };
+        let local = router.wrap_data(
+            &dest,
+            bytes::Bytes::from_static(b"x"),
+            DeliveryMethod::ReliableOrdered,
+        );
+        assert_eq!(next_hop(local), dest);
+        // A learned route cannot reappear while sealed, nor be used afterwards.
+        router.learn_route(&dest, &hop);
+        let forwarded =
+            router.handle_envelope(envelope("origin", dest.clone(), 991, 2), hop.clone());
+        let sends: Vec<_> = forwarded
+            .actions
+            .into_iter()
+            .filter(|a| matches!(a, OverlayAction::SendMessage { .. }))
+            .map(next_hop)
+            .collect();
+        assert_eq!(sends, vec![dest.clone()]);
+        crate::stats::STATS.remove_node(&hop);
     }
 
     #[test]

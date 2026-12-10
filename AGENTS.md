@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Instructions for coding agents that work **in this repository**. To add MistLib to another
-project, read [llms.txt](llms.txt) and the [agent skills](skills/README.md) instead.
+project, read [llms.txt](llms.txt) and the [agent skill](skills/mistlib/SKILL.md) instead.
 
 ## Where the facts live
 
@@ -10,7 +10,7 @@ project, read [llms.txt](llms.txt) and the [agent skills](skills/README.md) inst
 - What was measured, and how to rerun it: [CONNECTIVITY.md](CONNECTIVITY.md).
 - API, configuration and build: [README.md](README.md). `README.ja.md` and `README.zh.md` are
   translations with the same headings, code blocks and links.
-- Agent-facing summaries: [llms.txt](llms.txt) and [skills/](skills/README.md).
+- Agent-facing summaries: [llms.txt](llms.txt) and [skills/mistlib](skills/mistlib/SKILL.md).
 
 Do not restate these facts in new files. Link to them.
 
@@ -27,9 +27,11 @@ node .github/pages/check-parity.mjs
 python -m unittest discover -s qa -p 'test_*.py'
 ```
 
-`cargo test` includes the documentation checks: `readme_parity` keeps the translations in step
-with `README.md`, and `agent_skills` checks that version pins in the READMEs, `llms.txt`,
-`skills/`, `CONNECTIVITY.md` and this file match COMPATIBILITY.md and the crate versions.
+`cargo test` includes `readme_parity`, which keeps the translations in step with `README.md`.
+`python qa/package.py readme-version` checks that the version pins in the READMEs, `llms.txt` and
+`skills/mistlib/SKILL.md` match the crate versions, and `python qa/package.py skills` checks the
+skill's metadata, links, and that every version it names is the crate version or listed in
+COMPATIBILITY.md.
 
 ## Check two peers without a UI
 
@@ -54,4 +56,5 @@ and the maintainers carry it upstream before they release. Keep such changes sma
 the pull request.
 
 When a version changes, update COMPATIBILITY.md, the three READMEs, `llms.txt` and `skills/` in
-the same commit, then run `cargo test -p mistlib-core --test agent_skills`.
+the same commit, then run `python qa/package.py readme-version` and
+`python qa/package.py skills`.

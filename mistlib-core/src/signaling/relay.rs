@@ -56,8 +56,23 @@ impl Signaler for RoutedSignaler {
             return self.bootstrap.send_signaling(to, msg).await;
         }
 
+        // A learned multi-hop route is hearsay: after `to` restarts, two
+        // neighbours can each believe the other still reaches it, and overlay
+        // delivery reports no failure. If `to` last spoke to us over the
+        // bootstrap channel, answer there and keep the overlay as the backup.
+        if !self.overlay.is_neighbor(to)
+            && self.route_for(to) == Some(SignalingRoute::WebSocket)
+            && self.overlay.has_signaling_route(to)
+            && self.bootstrap.send_signaling(to, msg.clone()).await.is_ok()
+        {
+            return Ok(());
+        }
+
         if self.overlay.has_signaling_route(to) {
             return self.overlay.send_signaling(to, msg).await;
+        }
+        if self.overlay.is_sealed(to) {
+            return self.bootstrap.send_signaling(to, msg).await;
         }
 
         match self.route_for(to) {
@@ -115,8 +130,20 @@ impl Signaler for RoutedSignaler {
         self.bootstrap.note_peer_alive(peer).await;
     }
 
+    async fn note_peer_disconnected(&self, peer: &NodeId) {
+        self.bootstrap.note_peer_disconnected(peer).await;
+    }
+
     async fn maintain_bootstrap(&self, connected_peers: usize) {
         self.bootstrap.maintain_bootstrap(connected_peers).await;
+    }
+
+    async fn peer_link_secret(&self, peer: &NodeId) -> Option<[u8; 32]> {
+        self.bootstrap.peer_link_secret(peer).await
+    }
+
+    async fn resolve_peer_key(&self, peer: &NodeId) {
+        self.bootstrap.resolve_peer_key(peer).await;
     }
 
     async fn reset_session_with_reason(&self, reason: &str) -> crate::error::Result<()> {

@@ -1,12 +1,17 @@
-use super::{LocalTrack, Peer, TrackEncoding, WasmWebRtcTransport};
+use super::{share_track, LocalTrack, Peer, TrackEncoding, WasmWebRtcTransport};
 use js_sys::{Array, Object, Reflect};
-use mistlib_core::transport::track_audience::TrackAudience;
+use mistlib_core::transport::{track_audience::TrackAudience, track_id as wire_track_id};
 use mistlib_core::types::NodeId;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
-use web_sys::{MediaStream, MediaStreamTrack, RtcRtpSender};
+use web_sys::{
+    MediaStream, MediaStreamTrack, RtcRtpSender, RtcRtpTransceiverInit, RtcSignalingState,
+};
+
+/// Peers whose senders changed and that need a new offer.
+pub type ChangedPeers = Vec<(NodeId, Arc<Peer>)>;
 
 impl WasmWebRtcTransport {
     pub(super) fn attach_published_tracks_to_peer(
@@ -14,11 +19,14 @@ impl WasmWebRtcTransport {
         remote_id: &NodeId,
         peer: &Arc<Peer>,
     ) -> Result<bool, JsValue> {
+        if peer.pc.signaling_state() == RtcSignalingState::Closed {
+            return Ok(false);
+        }
         let tracks: Vec<(String, MediaStreamTrack)> = {
             let lock = self.local_tracks.read().unwrap_or_else(|e| e.into_inner());
             lock.iter()
                 .filter(|(_, local)| local.published && local.audience.allows(remote_id))
-                .map(|(track_id, local)| (track_id.clone(), local.track.clone()))
+                .map(|(track_id, local)| (track_id.clone(), share_track(&local.track)))
                 .collect()
         };
 
@@ -50,7 +58,8 @@ impl WasmWebRtcTransport {
             }
             let stream = MediaStream::new()?;
             stream.add_track(&track);
-            let sender = peer.pc.add_track_0(&track, &stream);
+            let sender = add_sender(peer, &track, &stream);
+            peer.set_sent_track_id(&sender, &track_id);
             self.peer_senders
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
@@ -80,7 +89,7 @@ impl WasmWebRtcTransport {
 
     fn replace_track_for_existing_senders(&self, track_id: &str, track: &MediaStreamTrack) {
         for (node_id, sender) in self.senders_for_local_track(track_id) {
-            let track = track.clone();
+            let track = share_track(track);
             let track_id = track_id.to_string();
             wasm_bindgen_futures::spawn_local(async move {
                 if let Err(err) = JsFuture::from(sender.replace_track(Some(&track))).await {
@@ -100,19 +109,26 @@ impl WasmWebRtcTransport {
         track_id: String,
         track: MediaStreamTrack,
     ) -> mistlib_core::error::Result<()> {
+        wire_track_id::validate(&track_id)?;
         let kind = track.kind();
         let published = {
             let mut lock = self.local_tracks.write().unwrap_or_else(|e| e.into_inner());
             match lock.entry(track_id.clone()) {
                 Entry::Occupied(mut entry) => {
                     let local = entry.get_mut();
-                    local.track = track.clone();
+                    if local.published && local.kind != kind {
+                        // A sender cannot change its media kind.
+                        return Err(mistlib_core::error::MistError::Internal(format!(
+                            "Local track {track_id} is published with another kind; unpublish it first"
+                        )));
+                    }
+                    local.track = share_track(&track);
                     local.kind = kind;
                     local.published
                 }
                 Entry::Vacant(entry) => {
                     entry.insert(LocalTrack {
-                        track: track.clone(),
+                        track: share_track(&track),
                         kind,
                         published: false,
                         audience: TrackAudience::default(),
@@ -235,104 +251,85 @@ impl WasmWebRtcTransport {
         });
     }
 
-    pub async fn publish_local_track(&self, track_id: &str) -> mistlib_core::error::Result<()> {
-        {
-            let mut lock = self.local_tracks.write().unwrap_or_else(|e| e.into_inner());
-            let entry = lock.get_mut(track_id).ok_or_else(|| {
-                mistlib_core::error::MistError::Internal(format!(
-                    "Unknown local track: {}",
-                    track_id
-                ))
-            })?;
-            entry.published = true;
-        }
+    /// Marks the track published and attaches it to every connected peer in
+    /// its audience. Synchronous, so a later call for the same id always sees
+    /// the result; pass the peers to `renegotiate_changed_peers`.
+    pub fn start_publishing(&self, track_id: &str) -> mistlib_core::error::Result<ChangedPeers> {
+        self.set_published(track_id, true)?;
+        Ok(self.sync_all_peers())
+    }
 
-        let peers: Vec<(NodeId, Arc<Peer>)> = self
-            .peers
-            .read()
+    /// Counterpart of `start_publishing`. The track stays registered.
+    pub fn stop_publishing(&self, track_id: &str) -> mistlib_core::error::Result<ChangedPeers> {
+        self.set_published(track_id, false)?;
+        Ok(self.sync_all_peers())
+    }
+
+    /// Unpublishes the track and drops its registration, audience and limits.
+    pub fn forget_local_track(&self, track_id: &str) -> mistlib_core::error::Result<ChangedPeers> {
+        let removed = self
+            .local_tracks
+            .write()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(node_id, peer)| (node_id.clone(), peer.clone()))
-            .collect();
-
-        for (node_id, peer) in peers {
-            let changed = self
-                .attach_published_tracks_to_peer(&node_id, &peer)
-                .map_err(|e| mistlib_core::error::MistError::Internal(format!("{:?}", e)))?;
-            if changed {
-                // A renegotiation rejection here is almost always a transient
-                // peer state (ICE-disconnected recovery grace, a non-Stable
-                // signaling moment) -- the senders were attached above, so
-                // don't fail the publish over it: mark the peer for
-                // reconciliation and let the ICE-Connected hook
-                // (`reconcile_peer_tracks`) renegotiate once it recovers. A
-                // peer that never recovers is torn down by the sweeper and
-                // re-handshakes as a fresh `Peer`, which attaches published
-                // tracks in `create_pc` before its first negotiation instead.
-                if let Err(err) = self.renegotiate_peer(&node_id, &peer).await {
-                    peer.needs_track_reconcile
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    tracing::info!(
-                        "Deferred publishing local track {} to {} ({}); will renegotiate on recovery",
-                        track_id,
-                        node_id.0,
-                        err
-                    );
-                }
-            }
+            .remove(track_id);
+        if removed.is_none() {
+            return Err(unknown_local_track(track_id));
         }
+        Ok(self.sync_all_peers())
+    }
 
+    fn set_published(&self, track_id: &str, published: bool) -> mistlib_core::error::Result<()> {
+        self.local_tracks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(track_id)
+            .ok_or_else(|| unknown_local_track(track_id))?
+            .published = published;
         Ok(())
     }
 
-    pub async fn unpublish_local_track(&self, track_id: &str) -> mistlib_core::error::Result<()> {
-        {
-            let mut lock = self.local_tracks.write().unwrap_or_else(|e| e.into_inner());
-            let entry = lock.get_mut(track_id).ok_or_else(|| {
-                mistlib_core::error::MistError::Internal(format!(
-                    "Unknown local track: {}",
-                    track_id
-                ))
-            })?;
-            entry.published = false;
-        }
-
-        let peers: Vec<(NodeId, Arc<Peer>)> = self
+    /// Brings the senders of every connected peer in line with the published
+    /// tracks. A failing peer is deferred, not allowed to block the others.
+    fn sync_all_peers(&self) -> ChangedPeers {
+        let peers: ChangedPeers = self
             .peers
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|(node_id, peer)| (node_id.clone(), peer.clone()))
             .collect();
+        peers
+            .into_iter()
+            .filter(|(node_id, peer)| {
+                self.attach_published_tracks_to_peer(node_id, peer)
+                    .unwrap_or_else(|err| {
+                        tracing::warn!("Deferred media sync with {}: {:?}", node_id.0, err);
+                        true
+                    })
+            })
+            .collect()
+    }
 
-        for (node_id, peer) in peers {
-            let sender = {
-                let mut senders = self.peer_senders.write().unwrap_or_else(|e| e.into_inner());
-                senders
-                    .get_mut(&node_id)
-                    .and_then(|peer_senders| peer_senders.remove(track_id))
-            };
-
-            if let Some(sender) = sender {
-                peer.pc.remove_track(&sender);
-                // Same deferral as `publish_local_track`: the sender is
-                // already removed, so a transiently-rejected renegotiation
-                // just means the remote keeps a dead m-line until the peer
-                // recovers and `reconcile_peer_tracks` renegotiates.
-                if let Err(err) = self.renegotiate_peer(&node_id, &peer).await {
-                    peer.needs_track_reconcile
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    tracing::info!(
-                        "Deferred unpublishing local track {} from {} ({}); will renegotiate on recovery",
-                        track_id,
-                        node_id.0,
-                        err
-                    );
-                }
+    /// A renegotiation rejection here is almost always a transient peer state
+    /// (ICE-disconnected recovery grace, a non-Stable signaling moment) -- the
+    /// senders were already changed, so don't fail the publish/unpublish over
+    /// it: mark the peer for reconciliation and let the ICE-Connected hook
+    /// (`reconcile_peer_tracks`) renegotiate once it recovers. A peer that
+    /// never recovers is torn down by the sweeper and re-handshakes as a fresh
+    /// `Peer`, which attaches published tracks in `create_pc` before its first
+    /// negotiation instead.
+    pub async fn renegotiate_changed_peers(&self, changed: ChangedPeers) {
+        for (node_id, peer) in changed {
+            if let Err(err) = self.renegotiate_peer(&node_id, &peer).await {
+                peer.needs_track_reconcile
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                tracing::info!(
+                    "Deferred local track change for {} ({}); will renegotiate on recovery",
+                    node_id.0,
+                    err
+                );
             }
         }
-
-        Ok(())
     }
 
     /// `true` if at least one local track is currently published to `remote_id`
@@ -396,18 +393,12 @@ impl WasmWebRtcTransport {
         }
     }
 
-    pub async fn remove_local_track(&self, track_id: &str) -> mistlib_core::error::Result<()> {
-        let _ = self.unpublish_local_track(track_id).await;
-        let mut lock = self.local_tracks.write().unwrap_or_else(|e| e.into_inner());
-        lock.remove(track_id);
-        Ok(())
-    }
-
     pub fn set_local_track_enabled(
         &self,
         track_id: &str,
         enabled: bool,
     ) -> mistlib_core::error::Result<()> {
+        // Senders use the registered track itself, so this covers them too.
         let local_track = {
             let lock = self.local_tracks.read().unwrap_or_else(|e| e.into_inner());
             let entry = lock.get(track_id).ok_or_else(|| {
@@ -416,22 +407,9 @@ impl WasmWebRtcTransport {
                     track_id
                 ))
             })?;
-            entry.track.clone()
+            share_track(&entry.track)
         };
         local_track.set_enabled(enabled);
-
-        let sender_tracks: Vec<MediaStreamTrack> = self
-            .peer_senders
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .filter_map(|senders| senders.get(track_id))
-            .filter_map(|sender| sender.track())
-            .collect();
-
-        for sender_track in sender_tracks {
-            sender_track.set_enabled(enabled);
-        }
 
         Ok(())
     }
@@ -441,8 +419,29 @@ impl WasmWebRtcTransport {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(track_id)
-            .map(|entry| entry.track.clone())
+            .map(|entry| share_track(&entry.track))
     }
+}
+
+fn unknown_local_track(track_id: &str) -> mistlib_core::error::MistError {
+    mistlib_core::error::MistError::Internal(format!("Unknown local track: {track_id}"))
+}
+
+/// `addTrack` throws if the PC already sends the same track, which happens when
+/// the host registers one track under two ids. `addTransceiver` allows it.
+fn add_sender(peer: &Peer, track: &MediaStreamTrack, stream: &MediaStream) -> RtcRtpSender {
+    let already_sent = peer.pc.get_senders().iter().any(|sender| {
+        let sender: RtcRtpSender = sender.unchecked_into();
+        sender.track().as_ref() == Some(track)
+    });
+    if !already_sent {
+        return peer.pc.add_track_0(track, stream);
+    }
+    let init = RtcRtpTransceiverInit::new();
+    init.set_streams(&Array::of1(stream));
+    peer.pc
+        .add_transceiver_with_media_stream_track_and_init(track, &init)
+        .sender()
 }
 
 async fn apply_sender_encoding(

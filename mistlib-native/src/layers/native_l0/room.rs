@@ -215,6 +215,34 @@ async fn teardown(ctx: &SessionCtx) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    const EVENT_TEST_ROOM: &str = "event-parity-room";
+    type RecordedEvent = (u32, bool, Vec<u8>);
+    static EVENT_SENDER: std::sync::Mutex<Option<mpsc::Sender<RecordedEvent>>> =
+        std::sync::Mutex::new(None);
+
+    unsafe extern "C" fn record_room_event(
+        code: u32,
+        room_ptr: *const u8,
+        room_len: usize,
+        _from_ptr: *const u8,
+        from_len: usize,
+        data_ptr: *const u8,
+        data_len: usize,
+    ) {
+        // The dispatcher keeps the room and payload buffers valid for this call.
+        let room = unsafe { std::slice::from_raw_parts(room_ptr, room_len) };
+        if room != EVENT_TEST_ROOM.as_bytes() {
+            return;
+        }
+        if let Ok(sender) = EVENT_SENDER.lock() {
+            if let Some(sender) = sender.as_ref() {
+                let data = unsafe { std::slice::from_raw_parts(data_ptr, data_len) };
+                let _ = sender.send((code, from_len == 0, data.to_vec()));
+            }
+        }
+    }
 
     #[test]
     fn pending_join_cancellation_and_rejoin_are_room_scoped() {
@@ -234,22 +262,12 @@ mod tests {
         use crate::events::tests::TEST_LOCK;
         use std::time::Duration;
         let _callbacks = TEST_LOCK.lock().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        *EVENT_SENDER.lock().unwrap() = Some(tx);
+        ENGINE.global_callback_v2.set(Some(record_room_event));
         ENGINE.runtime.block_on(async {
             let _registry = REGISTRY_TEST_LOCK.lock().await;
-            let room = "event-parity-room";
-            {
-                let mut callback = ENGINE.rust_event_callback.lock().unwrap();
-                // Simulate a lifecycle event left on the dispatcher by an earlier test.
-                room_event(EVENT_ROOM_LEFT, "previous-room", b"");
-                *callback = Some(Arc::new(move |code, from, data| {
-                    let _ = tx.send((code, from, data));
-                }));
-            }
-            // Drain earlier events before asserting this room's lifecycle.
-            room_event(crate::events::EVENT_OVERLAY, room, b"test-start");
-            while rx.recv_timeout(Duration::from_secs(2)).unwrap().2 != b"test-start" {}
-
+            let room = EVENT_TEST_ROOM;
             let prepare = || async {
                 JOINS.lock().unwrap().reserve(room);
                 let ctx = fake_session(room);
@@ -262,10 +280,12 @@ mod tests {
                     event.0,
                     EVENT_ROOM_JOINED | EVENT_ROOM_JOIN_FAILED | EVENT_ROOM_LEFT
                 ) {
-                    assert!(event.1.is_empty());
+                    assert!(event.1);
                     return (event.0, event.2);
                 }
             };
+            // Other tests may have queued a leave event before releasing the registry.
+            room_event(EVENT_ROOM_LEFT, "other-room", &[]);
             let me = ENGINE.self_id.lock().unwrap().clone();
             let ctx = prepare().await;
             complete_join(
@@ -316,8 +336,9 @@ mod tests {
                     break;
                 }
             }
-            *ENGINE.rust_event_callback.lock().unwrap() = None;
         });
+        ENGINE.global_callback_v2.set(None);
+        *EVENT_SENDER.lock().unwrap() = None;
     }
 
     /// Collects room lifecycle events for `room` from the Rust event hook.

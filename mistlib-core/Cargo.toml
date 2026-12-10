@@ -1,6 +1,6 @@
 [package]
 name = "mistlib-core"
-version = "0.8.0-beta.6"
+version = "0.8.0-beta.7"
 edition = "2021"
 license = "MPL-2.0"
 description = "Core peer-to-peer networking for multiplayer games and other MistLib applications"

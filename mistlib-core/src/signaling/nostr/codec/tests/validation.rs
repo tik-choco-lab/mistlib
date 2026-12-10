@@ -52,14 +52,8 @@ fn tampered_event_id_is_rejected() {
         SignalingSecretKey::from_bytes_for_tests([1u8; 32]),
     );
     let mut event = build_discovery_event(&codec, &crypto, &identity, "room").unwrap();
-    // The id hashes randomized content, so it starts with "00" ~1/256 of the
-    // time; flip relative to the actual prefix so the id always changes.
-    let tampered = if event.id.starts_with("00") {
-        "11"
-    } else {
-        "00"
-    };
-    event.id.replace_range(0..2, tampered);
+    let tampered = if event.id.starts_with('0') { "1" } else { "0" };
+    event.id.replace_range(..1, tampered);
 
     assert!(decode_discovery_event(&codec, &crypto, &event, "room").is_err());
 }

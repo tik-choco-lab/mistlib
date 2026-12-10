@@ -6,7 +6,8 @@ use mistlib_core::signaling::nostr::{
     TemporarySignalingIdentity,
 };
 use mistlib_core::signaling::nostr::{
-    DiscoveryBootstrap, DiscoveryExchanges, DiscoveryOutbox, DiscoveryPriority, TARGET_PEERS,
+    DiscoveryBootstrap, DiscoveryExchanges, DiscoveryOutbox, DiscoveryPriority,
+    DEFAULT_MAX_DISCOVERY_RESPONDERS_PER_PEER, KEY_RESOLVE_REQUESTS, TARGET_PEERS,
 };
 use mistlib_core::signaling::{MessageContent, Signaler, SignalingType};
 use mistlib_core::types::NodeId;
@@ -56,6 +57,7 @@ pub struct NostrSignaler {
     measurements: Arc<std::sync::Mutex<NostrMeasurements>>,
     relays: Vec<String>,
     prefer_local_relays: bool,
+    max_responders: usize,
     relay_list_url: Option<String>,
     retry_incoming: Arc<Mutex<Option<mpsc::Sender<MessageContent>>>>,
     local_node_id: NodeId,
@@ -115,6 +117,7 @@ impl NostrSignaler {
             measurements: Default::default(),
             relays: config.relays,
             prefer_local_relays: false,
+            max_responders: DEFAULT_MAX_DISCOVERY_RESPONDERS_PER_PEER,
             relay_list_url,
             retry_incoming: Default::default(),
             local_node_id,
@@ -152,6 +155,15 @@ impl NostrSignaler {
     /// Enables loopback relay preference for the initial connection.
     pub fn with_local_relay_preference(mut self, prefer_local_relays: bool) -> Self {
         self.prefer_local_relays = prefer_local_relays;
+        self
+    }
+
+    /// Peer relays (SPEC-26) must be reachable by every member, so they answer
+    /// every discovery instead of leaving it to the two ranked responders.
+    pub fn with_respond_to_all(mut self, respond_to_all: bool) -> Self {
+        if respond_to_all {
+            self.max_responders = usize::MAX;
+        }
         self
     }
 
@@ -325,8 +337,51 @@ impl Signaler for NostrSignaler {
             .touch_node(peer, self.codec_config.ttl_seconds);
     }
 
+    async fn note_peer_disconnected(&self, peer: &NodeId) {
+        self.discovery_table.lock().await.mark_node_departed(peer);
+    }
+
     async fn peer_retry_token(&self, peer: &NodeId) -> Option<String> {
         self.discovery_table.lock().await.retry_token(peer)
+    }
+
+    async fn peer_link_secret(&self, peer: &NodeId) -> Option<[u8; 32]> {
+        let pubkey = self.discovery_table.lock().await.pubkey_for_node(peer)?;
+        let identity = self.current_identity().await;
+        self.crypto.peer_link_secret(&identity, &pubkey).ok()
+    }
+
+    async fn resolve_peer_key(&self, _peer: &NodeId) {
+        let Some(room_id) = self.current_room_id().await else {
+            return;
+        };
+        let epoch = self.session_epoch();
+        let unbound = self.discovery_table.lock().await.unbound_pubkeys();
+        let mut sent = 0;
+        for pubkey in unbound {
+            if sent == KEY_RESOLVE_REQUESTS {
+                return;
+            }
+            // Shares the per-identity and per-session budgets of discovery.
+            let reserved = self
+                .exchanges
+                .lock()
+                .await
+                .request(&pubkey, web_time::Instant::now());
+            if !reserved {
+                continue;
+            }
+            sent += 1;
+            self.requested_pubkeys.lock().await.insert(pubkey.clone());
+            self.queue_request(
+                &pubkey,
+                &room_id,
+                epoch,
+                DiscoveryPriority::Ordinary,
+                Duration::ZERO,
+            )
+            .await;
+        }
     }
 
     async fn retry_peer(&self, peer: &NodeId) -> mistlib_core::error::Result<()> {

@@ -23,7 +23,11 @@ def verify(receipt, dist, commit, version):
         for index, report in enumerate(result["reports"].values()):
             (reports / f"{index}.json").write_text(json.dumps(report))
         rebuilt = evaluate(dist, reports, commit, version, Path(__file__).with_name("policy.json"))
-    require(rebuilt == result, "quality receipt changed after QA")
+    # Record-only browser summaries are informational and were not re-derived above, so they
+    # can neither authorize nor block publishing; everything else must match exactly.
+    require(type(result.get("advisory", {})) is dict, "malformed advisory summary")
+    rebuilt.pop("advisory", None)
+    require(rebuilt == {key: value for key, value in result.items() if key != "advisory"}, "quality receipt changed after QA")
     return result
 
 

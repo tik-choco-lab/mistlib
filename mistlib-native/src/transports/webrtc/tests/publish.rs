@@ -6,8 +6,12 @@
 //! send RTP through the same transport and track callback used by the app.
 
 use super::make_transport;
-use mistlib_core::types::NodeId;
-use std::sync::Arc;
+use mistlib_core::{
+    signaling::{MessageContent, Signaler, SignalingHandler},
+    types::NodeId,
+};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use tokio::sync::mpsc;
 use webrtc::api::media_engine::MIME_TYPE_H264;
 use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
@@ -678,4 +682,187 @@ async fn receive_renegotiated_tracks(receiver_offers_first: bool) {
         assert_eq!(media_setup, [Some("a=setup:passive"); 3]);
     }
     initiator.disconnect(&responder_id).await.unwrap();
+}
+
+struct Network(std::sync::Mutex<HashMap<NodeId, mpsc::UnboundedSender<MessageContent>>>);
+
+#[async_trait::async_trait]
+impl Signaler for Network {
+    async fn send_signaling(
+        &self,
+        to: &NodeId,
+        message: MessageContent,
+    ) -> mistlib_core::error::Result<()> {
+        if let Some(tx) = self.0.lock().unwrap().get(to) {
+            let _ = tx.send(message);
+        }
+        Ok(())
+    }
+
+    async fn close(&self) -> mistlib_core::error::Result<()> {
+        Ok(())
+    }
+}
+
+fn join(
+    network: &Arc<Network>,
+    name: &str,
+) -> (
+    NodeId,
+    Arc<super::WebRtcTransport>,
+    mpsc::UnboundedReceiver<super::MediaTrackEvent>,
+) {
+    let id = NodeId(name.into());
+    let transport = Arc::new(super::WebRtcTransport::new(network.clone(), id.clone()));
+    transport.set_ice_servers(vec![]);
+    transport.set_room_id("media-room".into());
+    let (media_tx, media_rx) = mpsc::unbounded_channel();
+    transport.set_media_track_handler(media_tx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    network.0.lock().unwrap().insert(id.clone(), tx);
+    let route = transport.clone();
+    tokio::spawn(async move {
+        while let Some(message) = rx.recv().await {
+            let _ = route.handle_message(message).await;
+        }
+    });
+    (id, transport, media_rx)
+}
+
+/// Writes `payload` to the currently published track until the task is aborted.
+fn keep_writing(track: Arc<TrackLocalStaticRTP>, payload: u8) -> tokio::task::JoinHandle<()> {
+    use webrtc::track::track_local::TrackLocalWriter;
+    tokio::spawn(async move {
+        for sequence_number in 0u16.. {
+            let packet = rtp::packet::Packet {
+                header: rtp::header::Header {
+                    version: 2,
+                    marker: true,
+                    sequence_number,
+                    timestamp: u32::from(sequence_number) * 1800,
+                    ..Default::default()
+                },
+                payload: vec![0x65, payload].into(),
+            };
+            let _ = track.write_rtp(&packet).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+}
+
+async fn next_track(
+    events: &mut mpsc::UnboundedReceiver<super::MediaTrackEvent>,
+    id: &str,
+) -> Arc<webrtc::track::track_remote::TrackRemote> {
+    let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+        .await
+        .expect("timed out waiting for a remote track")
+        .unwrap();
+    assert_eq!(event.room_id, "media-room");
+    assert_eq!(event.remote_id.0, "publisher");
+    assert_eq!(event.track_id, id);
+    event.track
+}
+
+async fn expect_payload(track: &webrtc::track::track_remote::TrackRemote, payload: u8) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while track.read_rtp().await.unwrap().0.payload[..] != [0x65, payload] {}
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no RTP with payload {payload}"));
+}
+
+async fn expect_end(track: &webrtc::track::track_remote::TrackRemote) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while track.read_rtp().await.is_ok() {}
+    })
+    .await
+    .expect("remote track did not end");
+}
+
+/// Native counterpart of mistlib-wasm's `media_tests`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn logical_tracks_reach_every_peer_after_renegotiation_and_reconnect() {
+    use super::disconnect::wait_for_state;
+    use mistlib_core::{transport::Transport, types::ConnectionState::Connected};
+
+    const CAMERA: &str = "メイン camera:1";
+    let network = Arc::new(Network(Default::default()));
+    let (p, publisher, _) = join(&network, "publisher");
+    let (a, viewer_a, mut events_a) = join(&network, "a");
+    let (b, viewer_b, mut events_b) = join(&network, "b");
+    publisher.connect(&a).await.unwrap();
+    assert!(wait_for_state(&publisher, &a, Connected, 10_000).await);
+    assert!(wait_for_state(&viewer_a, &p, Connected, 10_000).await);
+
+    // One viewer is connected before the track is published, one joins later.
+    let track = make_track(CAMERA);
+    publisher.publish_local_track(track.clone()).await.unwrap();
+    let writer = keep_writing(track, 1);
+    let remote_a = next_track(&mut events_a, CAMERA).await;
+    expect_payload(&remote_a, 1).await;
+    viewer_b.connect(&p).await.unwrap();
+    assert!(wait_for_state(&viewer_b, &p, Connected, 10_000).await);
+    let remote_b = next_track(&mut events_b, CAMERA).await;
+    expect_payload(&remote_b, 1).await;
+
+    // Replacing the source keeps the remote tracks.
+    let replacement = make_track(CAMERA);
+    publisher
+        .register_local_track(replacement.clone())
+        .await
+        .unwrap();
+    writer.abort();
+    let writer = keep_writing(replacement.clone(), 2);
+    expect_payload(&remote_a, 2).await;
+    expect_payload(&remote_b, 2).await;
+    assert!(events_a.try_recv().is_err() && events_b.try_recv().is_err());
+
+    // A reconnected viewer gets the track again.
+    publisher.disconnect(&a).await.unwrap();
+    viewer_a.disconnect(&p).await.unwrap();
+    expect_end(&remote_a).await;
+    viewer_a.connect(&p).await.unwrap();
+    let remote_a = next_track(&mut events_a, CAMERA).await;
+    expect_payload(&remote_a, 2).await;
+
+    publisher
+        .unpublish_local_track(replacement.clone())
+        .await
+        .unwrap();
+    expect_end(&remote_a).await;
+    expect_end(&remote_b).await;
+
+    // Publishing again under the same id starts a new remote track.
+    publisher.publish_local_track(replacement).await.unwrap();
+    for events in [&mut events_a, &mut events_b] {
+        let remote = next_track(events, CAMERA).await;
+        expect_payload(&remote, 2).await;
+    }
+    writer.abort();
+    publisher.disconnect(&a).await.unwrap();
+    publisher.disconnect(&b).await.unwrap();
+}
+
+#[tokio::test]
+async fn rejects_unusable_ids_and_a_kind_change_while_published() {
+    let t = make_transport();
+    for id in ["", "a\r\na=inactive"] {
+        assert!(t.publish_local_track(make_track(id)).await.is_err());
+        assert!(t.register_local_track(make_track(id)).await.is_err());
+    }
+    let video = make_track("media");
+    t.publish_local_track(video.clone()).await.unwrap();
+    let audio = Arc::new(TrackLocalStaticRTP::new(
+        RTCRtpCodecCapability {
+            mime_type: webrtc::api::media_engine::MIME_TYPE_OPUS.to_owned(),
+            ..Default::default()
+        },
+        "media".into(),
+        "stream".into(),
+    ));
+    assert!(t.register_local_track(audio.clone()).await.is_err());
+    assert!(t.publish_local_track(audio.clone()).await.is_err());
+    t.unpublish_local_track(video).await.unwrap();
+    t.publish_local_track(audio).await.unwrap();
 }

@@ -237,6 +237,10 @@ impl MistStats {
         }
     }
 
+    pub fn rtt(&self, node_id: &NodeId) -> Option<f32> {
+        self.rtt_millis.lock().ok()?.get(node_id).copied()
+    }
+
     pub fn remove_rtt(&self, node_id: &NodeId) {
         if let Ok(mut arc) = self.rtt_millis.lock() {
             let map = Arc::make_mut(&mut arc);

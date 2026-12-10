@@ -44,6 +44,7 @@ pub(super) struct FlatConfig {
     direction_threshold: Option<f32>,
     connection_mode: Option<String>,
     node_list_exchange_mode: Option<String>,
+    peer_relay: Option<super::PeerRelayConfig>,
 }
 
 impl FlatConfig {
@@ -83,6 +84,7 @@ impl FlatConfig {
             direction_threshold: Some(c.dnve.direction_threshold),
             connection_mode: Some(c.dnve.connection_mode.as_str().to_owned()),
             node_list_exchange_mode: Some(c.dnve.node_list_exchange_mode.as_str().to_owned()),
+            peer_relay: Some(c.peer_relay.clone()),
         }
     }
 
@@ -207,6 +209,10 @@ impl FlatConfig {
                     NodeListExchangeMode::variants().join(", ")
                 ))
             })?;
+        }
+        if let Some(v) = self.peer_relay {
+            v.validate()?;
+            c.peer_relay = v;
         }
         c.normalize_legacy_signaling();
         Ok(())

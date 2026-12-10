@@ -205,7 +205,13 @@ const CLOSE_FLUSH_DELAY_MS: u64 = 50;
 /// Consumers (e.g. mistlib-media's stream broadcaster) subscribe to these via
 /// `WebRtcTransport::set_media_track_handler`.
 pub struct MediaTrackEvent {
+    /// Room whose connection carries the track.
+    pub room_id: String,
     pub remote_id: NodeId,
+    /// Logical id the publisher registered the track under. Prefer it over
+    /// `track.id()`, which is the SDP form and is encoded for ids with spaces
+    /// or non-ASCII characters.
+    pub track_id: String,
     pub track: Arc<TrackRemote>,
     pub receiver: Arc<RTCRtpReceiver>,
     /// The peer connection the track arrived on, so the consumer can send
@@ -1612,18 +1618,24 @@ impl Peer {
         media_tx: super::MediaTrackSink,
     ) -> crate::error::Result<()> {
         self.setup_ice_state_observers(remote_id.clone());
-        self.setup_ice_candidate_handler(remote_id.clone(), signaler, local_id, room_id);
+        self.setup_ice_candidate_handler(remote_id.clone(), signaler, local_id, room_id.clone());
         self.setup_data_channel_handler(remote_id.clone(), event_tx, handles.clone());
-        self.setup_track_handler(remote_id.clone(), media_tx);
+        self.setup_track_handler(remote_id.clone(), room_id, media_tx);
         self.setup_connection_state_handler(remote_id, handles);
         Ok(())
     }
 
-    fn setup_track_handler(self: &Arc<Self>, remote_id: NodeId, media_tx: super::MediaTrackSink) {
+    fn setup_track_handler(
+        self: &Arc<Self>,
+        remote_id: NodeId,
+        room_id: String,
+        media_tx: super::MediaTrackSink,
+    ) {
         let cancel_token = self.cancel_token.clone();
         let pc = self.pc.clone();
         self.pc
             .on_track(Box::new(move |track, receiver, _transceiver| {
+                let room_id = room_id.clone();
                 let remote_id = remote_id.clone();
                 let media_tx = media_tx.clone();
                 let cancel_token = cancel_token.clone();
@@ -1638,7 +1650,9 @@ impl Peer {
                         return;
                     };
                     let _ = media_tx.send(MediaTrackEvent {
+                        room_id,
                         remote_id,
+                        track_id: mistlib_core::transport::track_id::decode(&track.id()),
                         track,
                         receiver,
                         pc,

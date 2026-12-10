@@ -216,6 +216,40 @@ fn overlay_route_overrides_stale_bootstrap_ingress_route() {
     ));
 }
 
+/// A restarted peer asks for a connection over the bootstrap channel while a
+/// neighbour still advertises a dead route to it.
+#[test]
+fn learned_route_does_not_capture_the_answer_to_a_bootstrap_peer() {
+    let peer = NodeId("peer-a".to_string());
+    let hop = NodeId("hop".to_string());
+    for (ingress, via_bootstrap) in [
+        (Some(SignalingRoute::WebSocket), true),
+        (Some(SignalingRoute::Overlay), false),
+        (None, false),
+    ] {
+        let handler = Arc::new(RecordingActionHandler::default());
+        let bootstrap = Arc::new(RecordingSignaler::default());
+        let (relay, router) = make_relay(handler.clone(), bootstrap.clone());
+        {
+            let mut table = router.routing_table.lock().unwrap();
+            table.on_connected(hop.clone());
+            table.add_route(peer.clone(), hop.clone());
+        }
+        if let Some(ingress) = ingress {
+            relay.remember_route(&peer, ingress);
+        }
+
+        futures::executor::block_on(relay.send_signaling(&peer, signaling_msg("local", "peer-a")))
+            .unwrap();
+
+        assert_eq!(bootstrap.sent.lock().unwrap().len(), via_bootstrap as usize);
+        assert_eq!(
+            handler.actions.lock().unwrap().len(),
+            !via_bootstrap as usize
+        );
+    }
+}
+
 #[test]
 fn overlay_ingress_peer_uses_overlay_response_path() {
     let handler = Arc::new(RecordingActionHandler::default());

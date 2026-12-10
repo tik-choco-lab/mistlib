@@ -201,6 +201,8 @@ pub mod ice_restart;
 mod ice_state;
 pub mod isolation;
 mod media;
+#[cfg(all(test, target_arch = "wasm32"))]
+mod media_tests;
 pub mod message_guard;
 pub mod negotiation_delivery;
 mod offer_failure;
@@ -212,6 +214,7 @@ pub mod pacing;
 pub mod peer;
 pub mod pending_candidates;
 pub mod recovery;
+mod remote_tracks;
 pub mod request_guard;
 mod restart;
 use restart::trigger_ice_restart;
@@ -225,6 +228,7 @@ use backpressure::{
 use candidate_delivery::{CandidateDelivery, CANDIDATE_ACK_DEBOUNCE_MS};
 use ice_config::{build_ice_server_plans, ice_server_plans_to_js};
 use isolation::is_isolated;
+pub use media::ChangedPeers;
 use message_guard::{check_message_size, SizeCheck};
 use negotiation_delivery::{
     NegotiationDelivery, TrackStatus as NegotiationTrackStatus, NEGOTIATION_RETRY_DELAYS_MS,
@@ -267,6 +271,14 @@ pub struct TrackEncoding {
     pub max_framerate: Option<f64>,
     /// "maintain-framerate", "maintain-resolution", or "balanced".
     pub degradation_preference: Option<String>,
+}
+
+/// Copies the reference to a track. `track.clone()` must not be used for this:
+/// it resolves to web_sys' binding of the DOM method `MediaStreamTrack.clone()`,
+/// which creates an independent track with a new id that keeps the camera,
+/// microphone or screen captured after the host stops its own track.
+pub(crate) fn share_track(track: &MediaStreamTrack) -> MediaStreamTrack {
+    Clone::clone(track)
 }
 
 #[derive(Clone)]
@@ -1754,7 +1766,7 @@ impl WasmWebRtcTransport {
             return Err(mistlib_core::error::MistError::Internal(format!("{:?}", e)));
         }
 
-        self.send_negotiation(remote_id, SignalingType::Offer, sdp)
+        self.send_negotiation(remote_id, SignalingType::Offer, peer.signaled_sdp(&sdp))
             .await;
         Ok(())
     }
@@ -1998,6 +2010,7 @@ impl WasmWebRtcTransport {
             JsFuture::from(peer.pc.set_remote_description(&sdp_init))
                 .await
                 .map_err(|e| mistlib_core::error::MistError::Internal(format!("{:?}", e)))?;
+            peer.prune_remote_tracks();
 
             peer.unordered_capability.accept_remote(
                 serde_json::from_str::<NegotiationEnvelope>(&payload)
@@ -2025,8 +2038,12 @@ impl WasmWebRtcTransport {
             self.reapply_peer_track_encodings(&remote_id);
             self.apply_pending_candidates(&remote_id, &peer);
 
-            self.send_negotiation(&remote_id, SignalingType::Answer, answer_sdp)
-                .await;
+            self.send_negotiation(
+                &remote_id,
+                SignalingType::Answer,
+                peer.signaled_sdp(&answer_sdp),
+            )
+            .await;
             self.spawn_connectivity_watchdog_if_needed(&remote_id, &peer);
 
             Ok(())
@@ -2180,6 +2197,7 @@ impl WasmWebRtcTransport {
             }
             return Err(mistlib_core::error::MistError::Internal(error));
         }
+        peer.prune_remote_tracks();
 
         peer.unordered_capability.accept_remote(
             serde_json::from_str::<NegotiationEnvelope>(&payload)
@@ -2227,8 +2245,12 @@ impl WasmWebRtcTransport {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        self.send_negotiation(&remote_id, SignalingType::Answer, answer_sdp)
-            .await;
+        self.send_negotiation(
+            &remote_id,
+            SignalingType::Answer,
+            peer.signaled_sdp(&answer_sdp),
+        )
+        .await;
 
         // Signaling just settled back to Stable -- if a publish/unpublish
         // deferred its renegotiation on this peer (`needs_track_reconcile`),
@@ -3197,6 +3219,7 @@ impl SignalingHandler for WasmWebRtcTransport {
                             .await;
                         return Err(mistlib_core::error::MistError::Internal(format!("{:?}", e)));
                     }
+                    peer.prune_remote_tracks();
                     self.reapply_peer_track_encodings(&data.sender_id);
                     *peer
                         .applied_answer_sdp

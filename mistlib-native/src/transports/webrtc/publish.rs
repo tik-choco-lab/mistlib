@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use mistlib_core::transport::track_audience::TrackAudience;
+use mistlib_core::transport::{track_audience::TrackAudience, track_id};
 use mistlib_core::types::NodeId;
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 use webrtc::track::track_local::TrackLocal;
@@ -163,7 +163,7 @@ impl WebRtcTransport {
     pub(crate) async fn request_keyframe(
         &self,
         node: &NodeId,
-        track_id: &str,
+        requested_id: &str,
     ) -> crate::Result<()> {
         let peer = self
             .peers
@@ -174,7 +174,9 @@ impl WebRtcTransport {
             .ok_or_else(|| crate::MistError::NodeNotFound(node.clone()))?;
         for receiver in peer.pc.get_receivers().await {
             for track in receiver.tracks().await {
-                if track.id() == track_id && track.kind() == RTPCodecType::Video {
+                if track_id::decode(&track.id()) == requested_id
+                    && track.kind() == RTPCodecType::Video
+                {
                     return crate::media::stream::try_send_pli(&peer.pc, track.ssrc())
                         .await
                         .map_err(Into::into);
@@ -182,7 +184,7 @@ impl WebRtcTransport {
             }
         }
         Err(crate::MistError::Internal(format!(
-            "Unknown remote video track: {track_id}"
+            "Unknown remote video track: {requested_id}"
         )))
     }
 
@@ -348,12 +350,25 @@ impl WebRtcTransport {
         }
     }
 
-    fn register_track(&self, track: &TrackLocalStaticRTP) {
+    fn register_track(&self, track: &TrackLocalStaticRTP) -> crate::error::Result<()> {
+        track_id::validate(track.id())?;
+        let published = self.published_tracks.read().unwrap();
+        if published
+            .get(track.id())
+            .is_some_and(|old| old.kind() != track.kind())
+        {
+            // A sender cannot change its media kind.
+            return Err(crate::error::MistError::Internal(format!(
+                "Local track {} is published with another kind; unpublish it first",
+                track.id()
+            )));
+        }
         self.registered_tracks
             .write()
             .unwrap()
             .entry(track.id().to_string())
             .or_default();
+        Ok(())
     }
 
     /// Registers or replaces a track without publishing it, keeping its
@@ -366,7 +381,7 @@ impl WebRtcTransport {
         let changed = {
             let _changes = self.media_changes.lock().await;
             let id = track.id().to_string();
-            self.register_track(&track);
+            self.register_track(&track)?;
             if let Some(entry) = self.published_tracks.write().unwrap().get_mut(&id) {
                 if !Arc::ptr_eq(entry, &track) {
                     self.invalidate_publication(&id);
@@ -451,7 +466,7 @@ impl WebRtcTransport {
     ) -> crate::error::Result<()> {
         let changed = {
             let _changes = self.media_changes.lock().await;
-            self.register_track(&track);
+            self.register_track(&track)?;
             let track_id = track.id().to_string();
             {
                 let mut published = self.published_tracks.write().unwrap();

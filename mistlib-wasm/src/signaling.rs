@@ -76,10 +76,31 @@ impl Signaler for WasmBootstrapSignaler {
         }
     }
 
+    async fn note_peer_disconnected(&self, peer: &mistlib_core::types::NodeId) {
+        match self {
+            Self::WebSocket(signaler) => signaler.note_peer_disconnected(peer).await,
+            Self::Nostr(signaler) => signaler.note_peer_disconnected(peer).await,
+        }
+    }
+
     async fn maintain_bootstrap(&self, connected_peers: usize) {
         match self {
             Self::WebSocket(signaler) => signaler.maintain_bootstrap(connected_peers).await,
             Self::Nostr(signaler) => signaler.maintain_bootstrap(connected_peers).await,
+        }
+    }
+
+    async fn peer_link_secret(&self, peer: &mistlib_core::types::NodeId) -> Option<[u8; 32]> {
+        match self {
+            Self::WebSocket(signaler) => signaler.peer_link_secret(peer).await,
+            Self::Nostr(signaler) => signaler.peer_link_secret(peer).await,
+        }
+    }
+
+    async fn resolve_peer_key(&self, peer: &mistlib_core::types::NodeId) {
+        match self {
+            Self::WebSocket(signaler) => signaler.resolve_peer_key(peer).await,
+            Self::Nostr(signaler) => signaler.resolve_peer_key(peer).await,
         }
     }
 

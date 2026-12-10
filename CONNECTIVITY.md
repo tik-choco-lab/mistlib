@@ -4,6 +4,9 @@ How quickly two MistLib peers connect, exchange messages, and reconnect, measure
 with a local Nostr relay. Last run on 2026-12-10. For which packages work together, see
 [COMPATIBILITY.md](COMPATIBILITY.md).
 
+This is a record of that run. "Not yet released" and "`develop`" below describe the state on that
+day; the fixes were released in the first version after 0.8.0-beta.6.
+
 ## Summary
 
 - Every attempted step passed for every version and pair: 910 of 910 steps, none skipped.

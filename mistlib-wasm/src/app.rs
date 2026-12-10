@@ -21,15 +21,14 @@ use wasm_bindgen::JsValue;
 
 pub(crate) use events::WasmEngineEventHandler;
 pub use events::{
-    emit_peer_connected, emit_peer_disconnected, emit_room_join_failed, emit_room_joined,
-    emit_room_left, register_event_callback,
+    emit_peer_connected, emit_peer_disconnected, emit_relay_connected, emit_relay_disconnected,
+    emit_room_join_failed, emit_room_joined, emit_room_left, register_event_callback,
 };
 pub(crate) use events::{reset_storage_room, reset_storage_senders};
 pub use media::{
-    emit_media_track_added, emit_media_track_removed, get_local_track, publish_local_track,
-    register_local_track, register_media_event_callback, remove_local_track,
-    set_local_track_audience, set_local_track_enabled, set_local_track_encoding,
-    unpublish_local_track,
+    emit_media_track_event, get_local_track, publish_local_track, register_local_track,
+    register_media_event_callback, remove_local_track, set_local_track_audience,
+    set_local_track_enabled, set_local_track_encoding, unpublish_local_track,
 };
 pub(crate) use state::*;
 
@@ -40,6 +39,8 @@ pub(crate) use state::*;
 pub(crate) struct Session {
     pub engine: Arc<MistEngine>,
     pub webrtc: Arc<WasmWebRtcTransport>,
+    /// SPEC-26; `None` when `peerRelay.use` is off or there are no peer keys.
+    pub relayed: Option<Arc<crate::transport::peer_relay::RelayedTransport>>,
     #[allow(dead_code)]
     // kept alive for parity with the pre-multi-room singleton; not yet read back.
     pub l1_transport: Arc<crate::layers::wasm_l1::WasmL1Transport>,
@@ -95,6 +96,15 @@ pub(crate) fn all_storage_session_transports() -> Vec<(String, Arc<dyn Transport
             .filter_map(|(room, session)| {
                 running_ctx(&session.engine).map(|ctx| (room.to_string(), ctx.transport.clone()))
             })
+            .collect()
+    })
+}
+
+fn all_session_relays() -> Vec<Arc<crate::transport::peer_relay::RelayedTransport>> {
+    SESSIONS.with(|s| {
+        s.borrow()
+            .iter_in_join_order()
+            .filter_map(|(_, sess)| sess.relayed.clone())
             .collect()
     })
 }
@@ -581,7 +591,12 @@ pub fn get_stats() -> String {
             })
             .collect()
     });
+    let mut peer_relay = mistlib_core::transport::peer_relay::PeerRelayStats::default();
+    for relayed in all_session_relays() {
+        peer_relay.merge(relayed.relay().stats());
+    }
     let stats = serde_json::json!({
+        "peerRelay": peer_relay,
         "messageCount": snapshot.message_count,
         "sendBits": snapshot.send_bits,
         "receiveBits": snapshot.receive_bits,

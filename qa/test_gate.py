@@ -299,6 +299,153 @@ class GateTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing quality evidence"):
             verify(path, self.dist, COMMIT, VERSION)
 
+    # ---- Record-only (advisory) browsers: reported, never gating. ----
+
+    def advisory_report(self, **changes):
+        report = deepcopy(self.report_data["browser-chromium"])
+        report["id"] = "browser-webkit"
+        report.update(changes)
+        self.write(self.reports / "browser-webkit.json", report)
+        return report
+
+    def webkit(self):
+        return self.evaluate()["advisory"]["browser-webkit"]
+
+    def test_webkit_is_record_only_in_policy(self):
+        self.assertEqual(self.policy["advisoryBrowsers"], ["webkit"])
+        self.assertEqual(self.policy["browsers"], ["chromium", "firefox"])
+        self.assertFalse(set(self.policy["advisoryBrowsers"]) & set(self.policy["browsers"]))
+
+    def test_missing_advisory_report_does_not_stop_the_gate(self):
+        receipt = self.evaluate()
+        self.assertTrue(receipt["passed"])
+        self.assertEqual(receipt["advisory"]["browser-webkit"]["status"], "missing")
+        self.assertNotIn("browser-webkit", receipt["reports"])
+
+    def test_passing_advisory_report_is_summarized_but_not_authoritative(self):
+        self.advisory_report()
+        receipt = self.evaluate()
+        self.assertEqual(receipt["advisory"]["browser-webkit"]["status"], "passed")
+        self.assertNotIn("browser-webkit", receipt["reports"])
+
+    def test_failed_or_broken_advisory_reports_do_not_stop_the_gate(self):
+        path = self.reports / "browser-webkit.json"
+        failing = deepcopy(self.report_data["browser-chromium"])
+        failing["cases"][0]["passed"] = False
+        failing["cases"][0]["error"] = "boom"
+        failing["cases"].pop()
+        failing.update(id="browser-webkit", passed=False, error="boom")
+        variants = {
+            "failed cases": (lambda: self.write(path, failing), "failed"),
+            "stale commit": (lambda: self.advisory_report(commit="b" * 40), "invalid"),
+            "different policy": (lambda: self.advisory_report(policySha256="0" * 64), "invalid"),
+            "dirty run": (lambda: self.advisory_report(allowDirty=True), "invalid"),
+            "wrong id": (lambda: self.advisory_report(id="browser-firefox"), "invalid"),
+            "other artifact": (lambda: self.advisory_report(nativeSha256="0" * 64), "invalid"),
+            "invalid JSON": (lambda: path.write_text("{not json"), "invalid"),
+            "duplicate keys": (lambda: path.write_text('{"passed":false,"passed":true}'), "invalid"),
+            "not an object": (lambda: path.write_text("[1, 2]"), "invalid"),
+            "bad cases": (lambda: self.advisory_report(cases="nope"), "failed"),
+            "unexpected case": (lambda: self.advisory_report(cases=self.report_data["browser-chromium"]["cases"] +
+                                                              [{"id": "x/y", "passed": True}]), "invalid"),
+        }
+        for name, (write, status) in variants.items():
+            with self.subTest(name=name):
+                write()
+                receipt = self.evaluate()  # must not raise
+                self.assertTrue(receipt["passed"])
+                self.assertEqual(receipt["advisory"]["browser-webkit"]["status"], status)
+        failing_summary = (self.write(path, failing), self.webkit())[1]
+        self.assertTrue(failing_summary["failedCases"] and failing_summary["notRunCases"])
+
+    def test_advisory_exclusions_need_a_recorded_reason(self):
+        report = self.advisory_report()
+        storage = [case for case in report["cases"] if case["id"].endswith("/storage")]
+        for case in storage:
+            case.update(passed=False, notApplicable=True, reason="OPFS createWritable is unavailable", durationMs=0, metrics={})
+        self.write(self.reports / "browser-webkit.json", report)
+        summary = self.webkit()
+        self.assertEqual(summary["status"], "passed-with-exclusions")
+        self.assertEqual({entry["id"] for entry in summary["notApplicable"]}, {case["id"] for case in storage})
+        self.assertTrue(all(entry["reason"] for entry in summary["notApplicable"]))
+        for reason in ("", "   ", None):  # silently skipped: counts as a failure
+            for case in storage:
+                case["reason"] = reason
+            self.write(self.reports / "browser-webkit.json", report)
+            self.assertEqual(self.webkit()["status"], "failed", reason)
+
+    def test_advisory_summary_is_rendered_for_the_run_summary(self):
+        from gate import render_advisory
+        report = self.advisory_report(passed=False, error="boom")
+        report["cases"][0].update(passed=False, notApplicable=True, reason="no WebRTC here", durationMs=0)
+        self.write(self.reports / "browser-webkit.json", report)
+        text = render_advisory(self.evaluate()["advisory"])
+        self.assertIn("browser-webkit", text)
+        self.assertIn("no WebRTC here", text)
+        self.assertEqual(render_advisory({}), "")
+
+    def test_cli_prints_summary_even_though_webkit_failed(self):
+        self.advisory_report(passed=False, error="boom")
+        receipt, summary = self.root / "quality.json", self.root / "summary.md"
+        result = subprocess.run([sys.executable, str(Path(__file__).with_name("gate.py")),
+            "--dist", str(self.dist), "--reports", str(self.reports), "--commit", COMMIT,
+            "--version", VERSION, "--out", str(receipt), "--summary", str(summary)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(receipt.exists())
+        self.assertIn("browser-webkit", summary.read_text())
+
+    def test_advisory_report_never_replaces_a_required_one(self):
+        self.advisory_report()
+        (self.reports / "browser-firefox.json").unlink()
+        with self.assertRaisesRegex(ValueError, "missing reports"):
+            self.evaluate()
+
+    def test_unlisted_browser_report_is_still_rejected(self):
+        report = deepcopy(self.report_data["browser-chromium"])
+        report["id"] = "browser-safari"
+        self.write(self.reports / "browser-safari.json", report)
+        with self.assertRaisesRegex(ValueError, "unexpected/duplicate report"):
+            self.evaluate()
+
+    def test_required_reports_cannot_use_not_applicable(self):
+        for identity in ("browser-chromium", "browser-firefox"):
+            original = self.report_data[identity]
+            path = self.reports / f"{identity}.json"
+            for passed in (True, False):
+                with self.subTest(identity=identity, passed=passed):
+                    report = deepcopy(original)
+                    report["cases"][0].update(notApplicable=True, reason="excused", passed=passed)
+                    self.write(path, report)
+                    with self.assertRaises(ValueError):
+                        self.evaluate()
+            self.write(path, original)
+
+    def test_a_browser_cannot_be_required_and_record_only(self):
+        policy = deepcopy(self.policy)
+        policy["advisoryBrowsers"] = ["firefox"]
+        path = self.root / "policy.json"
+        self.write(path, policy)
+        with self.assertRaisesRegex(ValueError, "both required and advisory"):
+            evaluate(self.dist, self.reports, COMMIT, VERSION, path)
+        policy["advisoryBrowsers"] = ["webkit", "webkit"]
+        self.write(path, policy)
+        with self.assertRaisesRegex(ValueError, "advisoryBrowsers"):
+            evaluate(self.dist, self.reports, COMMIT, VERSION, path)
+
+    def test_receipt_verification_ignores_advisory_summary_only(self):
+        self.advisory_report()
+        receipt = self.evaluate()
+        path = self.root / "quality.json"
+        self.write(path, receipt)
+        self.assertEqual(verify(path, self.dist, COMMIT, VERSION)["advisory"]["browser-webkit"]["status"], "passed")
+        receipt["advisory"] = {"browser-webkit": {"status": "failed"}}  # informational only
+        self.write(path, receipt)
+        self.assertTrue(verify(path, self.dist, COMMIT, VERSION)["passed"])
+        receipt["reports"]["browser-firefox"]["passed"] = False  # required evidence still re-derived
+        self.write(path, receipt)
+        with self.assertRaises(ValueError):
+            verify(path, self.dist, COMMIT, VERSION)
+
     def test_failed_rerun_removes_previous_successful_receipt(self):
         receipt = self.root / "quality.json"
         self.write(receipt, self.evaluate())

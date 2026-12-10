@@ -92,6 +92,17 @@ fn handle_storage_control_message(room_id: &str, from: &NodeId, frame: StorageFr
 }
 
 pub fn emit_peer_connected(node_id: NodeId, room_id: String) {
+    // Already connected to the application through the peer relay?
+    if crate::app::session_relayed(&room_id)
+        .is_some_and(|relayed| !relayed.note_direct_connected(&node_id))
+    {
+        return;
+    }
+    emit_relay_connected(node_id, room_id);
+}
+
+/// Also used directly by the peer relay, for peers without a direct link.
+pub fn emit_relay_connected(node_id: NodeId, room_id: String) {
     let callback = EVENT_CALLBACK.with(|cb| cb.borrow().as_ref().cloned());
     if let Some(f) = callback {
         wasm_bindgen_futures::spawn_local(async move {
@@ -101,11 +112,29 @@ pub fn emit_peer_connected(node_id: NodeId, room_id: String) {
 }
 
 pub fn emit_peer_disconnected(node_id: NodeId, room_id: String) {
+    if crate::app::session_relayed(&room_id)
+        .is_some_and(|relayed| !relayed.note_direct_disconnected(&node_id))
+    {
+        // Still connected through the peer relay; only storage frames in
+        // flight on the direct link may be lost.
+        crate::storage::WANT_REGISTRY.with(|registry| registry.sender_reset(&node_id, &room_id));
+        return;
+    }
+    emit_relay_disconnected(node_id, room_id);
+}
+
+/// Also used directly by the peer relay once a relayed peer is gone.
+pub fn emit_relay_disconnected(node_id: NodeId, room_id: String) {
     reset_storage_senders(&room_id, &node_id);
     // Per-session (multi-room contract point 9): only the affected room's
     // transport/engine react, not every joined room's.
     if let Some(webrtc) = crate::app::session_webrtc(&room_id) {
         webrtc.schedule_isolation_recovery();
+        let signaler = webrtc.signaler.clone();
+        let node = node_id.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            signaler.note_peer_disconnected(&node).await;
+        });
     }
     // Trigger an immediate re-selection instead of waiting for the next
     // periodic balancer tick (up to ~2.4s), so recovery from a confirmed
@@ -137,9 +166,8 @@ pub(crate) fn reset_storage_senders(room_id: &str, node_id: &NodeId) {
                     }));
                     rt.on_disconnected(node_id);
                 }
-                // The routing table no longer lists the peer, so the periodic
-                // sync will not see this drop. End the ordered stream now.
-                overlay.on_direct_link_ended(node_id);
+                // The periodic routing sync cannot see this drop any more.
+                overlay.end_outgoing_stream(node_id);
             }
         }
         for sender in affected {

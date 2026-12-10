@@ -249,10 +249,19 @@ jobs:
     needs: [wasm, native]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # WebKit is record-only (qa/policy.json advisoryBrowsers): its result is summarized by the
+    # gate but cannot fail this job. chromium and firefox stay required (continue-on-error false).
+    # Linux Playwright WebKit shares the Linux native artifact, netem shaping and the gate's
+    # platform contract; phases whose WebRTC/OPFS APIs are absent are recorded as not applicable
+    # with a reason. A macOS runner is the follow-up if that leaves too little coverage.
+    continue-on-error: ${{ matrix.advisory == true }}
     strategy:
       fail-fast: false
       matrix:
         browser: [chromium, firefox]
+        include:
+          - browser: webkit
+            advisory: true
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -283,6 +292,11 @@ jobs:
           python -c 'import glob,zipfile; zipfile.ZipFile(glob.glob("dist/mistlib-native-*.zip")[0]).extractall("work/native")'
           version=$(python -c 'import sys; sys.path.insert(0,"qa"); from package import version; print(version())')
           node qa/suite.mjs --native work/native/libmistlib.so --package "dist/tik-choco-mistlib-$version.tgz" --browser ${{ matrix.browser }} --target linux-x86_64 --out qa/results/browser-${{ matrix.browser }}.json --commit "$GITHUB_SHA" --version "$version" --soak-seconds '${{ inputs.soak-seconds }}'
+      # Own directory: the gate accepts only the reports named in qa/policy.json at the top level.
+      - name: Peer relay (browser - native - browser)
+        if: matrix.browser == 'chromium'
+        shell: bash
+        run: node qa/peer_relay.mjs --native work/native/libmistlib.so --package dist/tik-choco-mistlib-*.tgz --browser chromium --out qa/results/peer-relay/chromium.json
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -321,7 +335,8 @@ jobs:
           pattern: evidence-*
           path: reports
           merge-multiple: true
-      - run: python qa/gate.py --dist dist --reports reports --commit "$GITHUB_SHA" --version '${{ needs.rust.outputs.version }}' --out quality.json
+      # Record-only browser results (webkit) are listed in the run summary; they never fail this step.
+      - run: python qa/gate.py --dist dist --reports reports --commit "$GITHUB_SHA" --version '${{ needs.rust.outputs.version }}' --out quality.json --summary "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           overwrite: true

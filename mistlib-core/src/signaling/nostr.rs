@@ -43,5 +43,5 @@ pub use relay_list::{
 pub use session::{
     accept_message_order, accept_sender_for_payload, next_outgoing_sequence,
     record_discovery_and_should_request, MessageOrderAcceptance,
-    DEFAULT_MAX_DISCOVERY_RESPONDERS_PER_PEER, NOSTR_SEQUENCE_REORDER_WINDOW,
+    DEFAULT_MAX_DISCOVERY_RESPONDERS_PER_PEER, KEY_RESOLVE_REQUESTS, NOSTR_SEQUENCE_REORDER_WINDOW,
 };

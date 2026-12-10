@@ -20,18 +20,41 @@ query, on every peer before you debug discovery or NAT.
 | npm `@tik-choco/mistlib`, `beta` tag | `0.8.0-beta.6` | 0.8.0-beta.6 | npm, and the jsDelivr CDN URLs in the [README](README.md) |
 | Native libraries and Wasm bundle | `v0.7.3`, `v0.8.0-beta.6` | same as the tag | [Releases](https://github.com/tik-choco-lab/mistlib/releases): Linux x86_64, Windows x86_64, macOS arm64, Wasm |
 | [mistlib-unity](https://github.com/tik-choco-lab/mistlib-unity) UPM package `com.tik-choco.mistlib` | `0.7.1` | 0.7.1 (bundled) | Git URL, tag `v0.7.1`. Unity 6000.0 or later |
+| npm `@tik-choco/mistlib-web` (JavaScript wrapper from mistlib-examples), `latest` / `beta` tags | `0.3.0` / `0.3.1-beta.7` | exactly 0.7.1 / exactly 0.8.0-beta.6 (peer dependency on `@tik-choco/mistlib`) | [npm](https://www.npmjs.com/package/@tik-choco/mistlib-web) |
 | [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples) wrappers (Web, Python, Unity `com.tik-choco.mistlib` 0.2.0) | follows `develop` | 0.8.0-beta.6 (`just fetch 0.8.0-beta.6`) | repository checkout |
+
+`@tik-choco/mistlib-web@latest` (0.3.0) requires `@tik-choco/mistlib` 0.7.1, not the `latest` 0.7.3.
+A project that already pins `@tik-choco/mistlib@0.7.3` fails to add it with npm `ERESOLVE`. Install
+both from the `beta` tag (`0.3.1-beta.7` with `0.8.0-beta.6`), or let npm pick the 0.7.1 engine.
 
 Both Unity options use the same package name, `com.tik-choco.mistlib`. Install only one of them in
 a project.
+
+## Which Unity package to use
+
+| | mistlib-examples Unity wrapper (**recommended**) | mistlib-unity |
+| --- | --- | --- |
+| Use it when | Unity talks to browsers, the hosted demos, Python, or native `v0.8.0-beta.6`. This is the default for new Unity work | Every peer is Unity or native on engine 0.7.1, and you want a Git URL install with the engine bundled |
+| C# API | `MistLib.MistEngine` | `TikChoco.MistLib.MistClient`, `MistRuntimeHost` |
+| Engine | 0.8.0-beta.6, installed by `just fetch 0.8.0-beta.6` | 0.7.1, bundled |
+| Install | Clone mistlib-examples, run `just fetch 0.8.0-beta.6`, then **Install package from disk** with `wrappers/unity/MistLib/package.json` | UPM Git URL, tag `v0.7.1` |
+| Meets the browser tutorial | Yes | No |
+
+The two APIs are not interchangeable. Code written for `MistEngine` does not compile against
+`MistClient`, and the reverse is also true.
+
+The [`mistlib` agent skill](skills/mistlib/SKILL.md) follows this table. Its
+[Unity steps](skills/mistlib/references/unity.md) check two things separately: the first message
+exchange between a clean Unity project and the browser tutorial, and repeated Play Mode sessions
+in one Editor. Neither check has been run in a Unity Editor yet (see [Not checked](#not-checked)).
 
 ## Which combinations can talk to each other
 
 | You run | Peer that matches | Peer that does not match |
 | --- | --- | --- |
-| Browser [five-minute tutorial](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/) or the README [single-file example](README.md#single-file-example) (CDN `0.8.0-beta.6`) | Another tab or device running the same page (the two pages use different rooms and do not meet each other); the mistlib-examples web demos; the mistlib-examples Unity or Python wrapper after `just fetch 0.8.0-beta.6` | npm `latest` (`0.7.3`); the mistlib-unity package (`0.7.1`) |
+| Browser [five-minute tutorial](README.md#five-minute-tutorial) (CDN `0.8.0-beta.6`) | Another tab or device running the tutorial; the mistlib-examples web demos; the mistlib-examples Unity or Python wrapper after `just fetch 0.8.0-beta.6` | npm `latest` (`0.7.3`); the mistlib-unity package (`0.7.1`) |
 | npm `latest` (`0.7.3`) | Native `v0.7.3` release libraries | The tutorial and mistlib-examples (`0.8.0-beta.6`); mistlib-unity (`0.7.1`) |
-| mistlib-unity `0.7.1` | Another Unity project on mistlib-unity `0.7.1`; native `v0.7.1` release libraries | Every current browser path (`0.7.3`, `0.8.0-beta.6`) |
+| mistlib-unity `0.7.1` | Another Unity project on mistlib-unity `0.7.1`; native `v0.7.1` release libraries; a web app on `@tik-choco/mistlib-web@0.3.0` with `@tik-choco/mistlib` 0.7.1 | The tutorial and mistlib-examples (`0.8.0-beta.6`); npm `latest` (`0.7.3`) |
 
 To message a browser from Unity today, use the
 [mistlib-examples Unity wrapper](https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser),
@@ -39,30 +62,6 @@ which pins the same `0.8.0-beta.6` engine as the browser tutorial.
 
 Matching versions is not enough. Both peers also need the same discovery settings: the same room,
 `inviteSalt` and `inviteCode`, and at least one Nostr relay that both peers can reach.
-
-## Unity packages
-
-Two Unity packages exist. They share the package name `com.tik-choco.mistlib`, have different C#
-APIs, and load different engines. Install only one per project.
-
-| | mistlib-examples Unity wrapper | mistlib-unity |
-| --- | --- | --- |
-| Recommended for | Unity that talks to a browser, the tutorials, the web demos or Python. **The default** | Unity-only projects that want a Git URL install with a released engine bundled |
-| Package version | `0.2.0` | `0.7.1` |
-| Engine | `0.8.0-beta.6`, from `just fetch 0.8.0-beta.6` | `0.7.1`, bundled |
-| C# API | `MistLib.MistEngine` component (`MistEngine.I`) | `TikChoco.MistLib.MistClient`, `MistRuntimeHost` |
-| Install | Checkout of the `develop` branch, **Install package from disk**, `wrappers/unity/MistLib/package.json` | Git URL `https://github.com/tik-choco-lab/mistlib-unity.git?path=Packages/com.tik-choco.mistlib#v0.7.1` |
-| Play Mode exit handling | On `develop`: leaves every room, then waits up to 5 s for a late `RoomJoinFailed` | `0.7.1`: `MistClient` leaves every room before a script reload. Disposing a client still initialized when Play Mode ends is unreleased |
-
-Use the wrapper's `develop` branch: its Play Mode exit handling is not on `main` yet.
-
-The [mistlib-unity skill](skills/mistlib-unity/SKILL.md) gives an agent the same choice and two
-separate acceptance checks. Neither has been run in a Unity Editor by the project yet:
-
-| Check | What it shows | Status |
-| --- | --- | --- |
-| A. Clean Unity project → browser, first exchange | Install, engine load, discovery and a message round trip with the mistlib-examples text tutorial | Not run |
-| B. Repeated Play Mode | Three sessions with domain reload and three without, each reconnecting and completing a round trip, with no crash or late callback after exit | Not run. The call order was replayed through the C ABI (see [What was checked](#what-was-checked)) |
 
 ## Unity Editor: repeated Play Mode sessions
 
@@ -76,6 +75,7 @@ default), Unity also frees the callbacks that the previous session registered.
 | Late events after leaving Play Mode | A room-left or peer-disconnected event can still call the previous session's freed callback. That can crash the Editor | After `register_*_callback` returns, including with `NULL`, the previous callback is not running and is never called again |
 | `init_with_config` with a new node ID while a room is joined or still joining | Rooms keep announcing the previous ID. A pending join started under the previous ID completes under that ID | Rooms joined under the previous ID are left first. A pending join is rebuilt under the new ID |
 | `init_with_config` with the same node ID | Joined rooms are kept. `join_room` reports `RoomJoined` again | Unchanged |
+| Rejoining under a new node ID within about 10 minutes, after several earlier sessions | Identities that left keep occupying the two discovery-responder slots on the other peers, so a live peer may not answer. The new session can wait up to about 5 minutes, until a peer re-announces | Peers drop identities whose connection ended from the responder slots, so a live peer answers. Only the peers already in the room need the new version |
 
 Until a release contains these fixes, host wrappers can reduce the risk:
 
@@ -83,26 +83,76 @@ Until a release contains these fixes, host wrappers can reduce the risk:
 - Keep the managed callback delegates alive across reloads, for example with Enter Play Mode
   Options and domain reload disabled.
 - Use a fresh node ID per Play Mode session, or a fixed node ID with no room left joined.
+- If a new session does not connect after several quick restarts, wait for the peers to re-announce
+  (about 5 minutes) or restart the other peers.
 
 After upgrading to a release with the fixes, register `NULL` for each callback from
 `AssemblyReloadEvents.beforeAssemblyReload` and `EditorApplication.playModeStateChanged`
 (`ExitingPlayMode`), after `leave_all_rooms()`.
+
+## Messages right after a peer reconnects
+
+| Behavior | Up to and including `0.8.0-beta.6` (and mistlib-unity `0.7.1`) | After `0.8.0-beta.6` (unreleased, on `develop`) |
+| --- | --- | --- |
+| A peer leaves and rejoins a room, or restarts under the same node ID | `PeerConnected` arrives within about a second, but `ReliableOrdered` messages to that peer are held for about 8 seconds, then delivered together in order | Delivered as soon as they arrive (tens of milliseconds on one machine) |
+
+Until a release contains the fix, expect the first `ReliableOrdered` messages after a reconnect to
+arrive about 8 seconds late. Messages sent with `Unreliable` or `ReliableUnordered` are not held.
+
+### Measured on 2026-12-10
+
+`qa/connect_eval.mjs` in this repository repeats first connection, message exchange, and
+reconnection, and records success rate and timing. Run it against the files you downloaded:
+
+```bash
+node qa/connect_eval.mjs --a chromium --b native --native ./libmistlib.so \
+  --package ./tik-choco-mistlib-0.8.0-beta.6.tgz --trials 10 --out result.json
+```
+
+Setup: one Linux x86_64 machine, a Nostr relay on loopback started per trial, no STUN or TURN,
+10 trials per pair, 32 `ReliableOrdered` messages each way. Headless Chromium and Firefox 159.
+The Unity row loads the plug-in bundled in mistlib-unity `0.7.1` directly, without Unity.
+
+Every step passed in every trial (10/10) for all pairs below. Times are median / 90th percentile
+in milliseconds.
+
+| Pair | Engine | First connection | Rejoin: connected | Rejoin: messages delivered | Restart: crash detected | Restart: connected | Restart: messages delivered |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| native–native | 0.7.1 (mistlib-unity) | 451 / 851 | 151 / 3006 | 8226 / 8777 | 11781 / 13879 | 251 / 2907 | 8120 / 8819 |
+| native–native | 0.8.0-beta.6 | 401 / 651 | 300 / 450 | 8518 / 8870 | 8220 / 8367 | 50 / 50 | 8373 / 8425 |
+| Chromium–Chromium | 0.8.0-beta.6 | 924 / 1134 | 239 / 352 | 8463 / 8614 | 11708 / 11815 | 270 / 343 | 8615 / 8706 |
+| Chromium–native | 0.8.0-beta.6 | 1052 / 1851 | 403 / 1279 | 8597 / 8794 | 11803 / 13798 | 329 / 1252 | 8692 / 8702 |
+| Firefox–Firefox | 0.8.0-beta.6 | 724 / 1034 | 353 / 365 | 8497 / 8590 | 11665 / 13615 | 351 / 471 | 8634 / 8728 |
+| Firefox–native | 0.8.0-beta.6 | 1054 / 1804 | 462 / 1302 | 8547 / 8753 | 11662 / 13694 | 277 / 1336 | 8552 / 8701 |
+| native–native | `develop` with the fix | 351 / 652 | 150 / 401 | 54 / 55 | 8181 / 9073 | 50 / 51 | 55 / 56 |
+| Chromium–native | `develop` with the fix | 1201 / 1736 | 397 / 1282 | 38 / 46 | 10446 / 10683 | 323 / 1257 | 44 / 49 |
+
+Not measured: Unity Editor or player, Windows, macOS, Safari, mobile devices, two physical
+machines, NAT traversal, public relays, mixed engine versions, and the mistlib-examples wrappers.
 
 ## What was checked
 
 On 2026-12-10, on Linux x86_64 with Rust 1.94.0 (`rust-toolchain.toml`), at `develop` (engine
 version `0.8.0-beta.6`, plus the fixes above):
 
-- `cargo build --workspace --locked` and `cargo test --workspace --locked`.
-- `mistlib-native/tests/ffi_callback_reload.rs` replays three Play Mode sessions through the C
-  ABI. Each session registers callbacks, queues events, leaves while events are in flight, and
-  unregisters with `NULL`. The test fails when unregistering does not wait for in-flight callbacks.
-- Unit tests in `mistlib-native/src/layers/native_l0/room.rs` cover re-initialization with a new
-  node ID, both for joined rooms and for joins still in progress.
-- Loading the built `libmistlib.so` through Python `ctypes`: three sessions of register →
-  `init_with_config` with a new ID → `leave_all_rooms` → register `NULL`.
-- Published versions: npm dist-tags (`latest` 0.7.3, `beta` 0.8.0-beta.6), release assets for
-  `v0.7.3` and `v0.8.0-beta.6`, and the mistlib-unity `main` package version (0.7.1).
+- The local checks of the development repository: fmt, clippy for core and native, and the core and
+  native tests (including `mistlib-native/tests/ffi_callback_reload.rs`, which replays Play Mode
+  sessions through the C ABI and unregisters with `NULL`).
+- Unit tests for the discovery responder change in `mistlib-core/src/signaling/nostr/identity.rs`.
+- The built `libmistlib.so` loaded through Python `ctypes` against a loopback Nostr relay, with a
+  second process staying in the room as the peer. One process ran repeated sessions: register
+  callbacks → `init_with_config` with a new node ID → `join_room` → wait for `PeerConnected` →
+  `leave_all_rooms` → register `NULL`, plus sessions that leave about 50 ms after joining.
+  - Without the discovery change, a later session failed to reach the peer within 60 seconds in
+    8 of 9 runs that had three or more earlier sessions.
+  - With it, every session connected in 10 runs (up to 9 connecting sessions per run).
+  - Without `NULL` unregistration, `RoomLeft` and other events reached the previous session's
+    callbacks after `leave_all_rooms` returned. With it, none arrived during the 3 seconds after
+    the `NULL` registration returned.
+- Published versions: npm dist-tags (`latest` 0.7.3, `beta` 0.8.0-beta.6), the `v0.7.3` and
+  `v0.8.0-beta.6` releases, and the mistlib-unity package version (0.7.1, release `v0.7.1`).
+- npm resolution of `@tik-choco/mistlib-web`: alone or with an unpinned `@tik-choco/mistlib` it
+  resolves the 0.7.1 engine; with `@tik-choco/mistlib` pinned to 0.7.3 it fails with `ERESOLVE`.
 - Connecting, exchanging messages, and reconnecting between two peers of the same version, on one
   machine with a local relay: npm and native releases `0.8.0-beta.6` and `0.7.3`, the native `v0.7.1`
   engine that mistlib-unity bundles, and `develop`. Native and headless Chromium peers, 10 trials
@@ -111,11 +161,9 @@ version `0.8.0-beta.6`, plus the fixes above):
 
 ## Not checked
 
-- Running inside the Unity Editor, including checks A and B in [Unity packages](#unity-packages).
-  No Unity installation was available. Editor behavior on domain reload is inferred from the C ABI
-  replay above.
+- Running inside the Unity Editor. No Unity installation was available. Editor behavior on
+  domain reload is inferred from the C ABI replay above.
 - Windows and macOS native libraries. Only the Linux build was run.
-- Two peers connecting over public Nostr relays (needs two networked hosts), and connections
-  between different engine versions.
-- The tutorial page and the examples in a browser. The engine itself was run in headless Chromium,
-  see [CONNECTIVITY.md](CONNECTIVITY.md).
+- The tutorial page and the examples in a browser. The discovery change also applies to Wasm; the
+  engine was run in headless Chromium for the connection checks in [CONNECTIVITY.md](CONNECTIVITY.md).
+- Two peers connecting over public Nostr relays, and connections between different engine versions.

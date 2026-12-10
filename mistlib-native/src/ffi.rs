@@ -133,14 +133,14 @@ pub extern "C" fn leave_all_rooms() {
 
 /// Deprecated since 0.7.0: use `leave_all_rooms()`.
 /// This legacy C symbol still takes no arguments and leaves every room.
-/// In 0.8 it is planned to become `leave_room(room_ptr, room_len)`.
+/// A per-room `leave_room(room_ptr, room_len)` is planned for a later release.
 #[no_mangle]
 pub extern "C" fn leave_room() {
     leave_all_rooms();
 }
 
 /// Deprecated name since 0.7.0; retained for native ABI compatibility.
-/// Use this per-room symbol until 0.8 introduces `leave_room(room_ptr, room_len)`.
+/// Use this per-room symbol until a later release introduces `leave_room(room_ptr, room_len)`.
 /// Leaves only `room_id`'s session, leaving every other active room
 /// untouched. Not-joined is a no-op.
 ///

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import { createWriteStream } from 'node:fs';
+import { probeCapabilities } from './capabilities.mjs';
 
 // Traces grow with soak length; killing the browser mid-save truncates them and crashes Playwright.
 const TRACE_SAVE_DEADLINE_MS = 60000;
@@ -95,20 +96,36 @@ export async function nativeClient(binary, directory, name) {
   return client;
 }
 
-export async function browserClient(browserType, url, directory, name, { trace = true } = {}) {
-  // A separate browser process makes kill/restart a real process fault, rather
-  // than relying on a tab close to release the browser's shared RTC resources.
-  const chromium = browserType.name?.() === 'chromium';
+// Chromium-only switches (SCTP logging, QA_CHROMIUM_ARGS) must never reach Firefox/WebKit.
+export function browserLaunchArgs(browserName, name, env = process.env) {
+  const chromium = browserName === 'chromium';
   // "1" logs both endpoints; an exact client name logs only that endpoint.
-  const sctpLogging = chromium && ['1', name].includes(process.env.QA_CHROME_SCTP_LOG);
-  const customArgs = chromium ? JSON.parse(process.env.QA_CHROMIUM_ARGS || '[]') : [];
+  const sctpLogging = chromium && ['1', name].includes(env.QA_CHROME_SCTP_LOG);
+  const customArgs = chromium ? JSON.parse(env.QA_CHROMIUM_ARGS || '[]') : [];
   assert(Array.isArray(customArgs) && customArgs.every(arg => typeof arg === 'string'), 'QA_CHROMIUM_ARGS must be a JSON string array');
-  const extraArgs = [];
+  const args = [];
   if (sctpLogging) {
-    extraArgs.push('--enable-logging=stderr', '--v=0', '--vmodule=*dcsctp*=2,*sctp*=2,*/dcsctp/*=2');
+    args.push('--enable-logging=stderr', '--v=0', '--vmodule=*dcsctp*=2,*sctp*=2,*/dcsctp/*=2');
   }
   // Explicit diagnostic args can override the default logging verbosity.
-  extraArgs.push(...customArgs);
+  args.push(...customArgs);
+  return { args, sctpLogging };
+}
+
+// Launches a throwaway page on the hosted package to record which browser APIs exist.
+export async function probeBrowser(browserType, url) {
+  const browser = await browserType.launch({ headless: true });
+  try {
+    const page = await (await browser.newContext()).newPage();
+    await page.goto(url);
+    return { browserVersion: browser.version(), capabilities: await page.evaluate(probeCapabilities) };
+  } finally { await browser.close(); }
+}
+
+export async function browserClient(browserType, url, directory, name, { trace = true, initScript } = {}) {
+  // A separate browser process makes kill/restart a real process fault, rather
+  // than relying on a tab close to release the browser's shared RTC resources.
+  const { args: extraArgs, sctpLogging } = browserLaunchArgs(browserType.name?.(), name);
   const server = await browserType.launchServer({ headless: true, args: extraArgs });
   const chromeLog = sctpLogging
     ? createWriteStream(join(directory, `${name}-sctp.log`)) : null;
@@ -125,6 +142,7 @@ export async function browserClient(browserType, url, directory, name, { trace =
     const browser = await browserType.connect(server.wsEndpoint());
     const context = await browser.newContext();
     if (trace) await context.tracing.start({ screenshots: true, snapshots: true, sources: true });
+    if (initScript) await context.addInitScript(initScript);
     const page = await context.newPage();
     const errors = [], consoleLog = [], history = [];
     page.on('pageerror', error => errors.push(String(error)));
@@ -145,7 +163,8 @@ export async function browserClient(browserType, url, directory, name, { trace =
         });
       };
       const PeerConnection = window.RTCPeerConnection;
-      window.RTCPeerConnection = class extends PeerConnection {
+      // A build without WebRTC (record-only browsers) must reach the capability record, not throw here.
+      if (typeof PeerConnection === 'function') window.RTCPeerConnection = class extends PeerConnection {
         constructor(...args) {
           super(...args); pcs.add(this);
           this.addEventListener('datachannel', ({ channel }) => observeChannel(channel));
@@ -272,7 +291,7 @@ export async function browserClient(browserType, url, directory, name, { trace =
       });
     }, process.env.QA_RTC_DIAGNOSTICS === '1' || Boolean(process.env.QA_CHROME_SCTP_LOG));
     return {
-      name, browserVersion: browser.version(),
+      name, page, browserVersion: browser.version(),
       async info() { return bounded(page.evaluate(() => JSON.parse(window.qa.module.get_build_info())), 5000, `${name} build identity`); },
       async events() {
         assert.deepEqual(errors, [], `${name} browser errors`);
