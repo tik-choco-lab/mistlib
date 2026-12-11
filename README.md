@@ -48,6 +48,8 @@ Pick the row that matches what you are building.
 
 MistLib suits small-group matches and co-op games without a dedicated game server. Players join a room and exchange state with other peers. Use `Delivery.UnreliableOrdered` for replaceable position snapshots and `Delivery.Reliable` for events that need ordered delivery, such as ready-up messages.
 
+For background on how P2P games connect players, where they fit, and their trade-offs compared with server-based games, see [What is a P2P game?](https://tik-choco.com/en/p2p-multiplayer-game/) on tik-choco.com.
+
 - Large matches where every player needs frequent updates from every other player can hit bandwidth and connection limits. The area-of-interest overlay can prioritize nearby peers. Test capacity at your target player count and update rate.
 - Competitive games requiring server-authoritative simulation or strong anti-cheat are a poor fit for a peer-only design. The game owns simulation, state validation, and authority.
 - The example requires a common reachable Nostr relay for discovery. Default STUN helps establish direct links. Restrictive NAT or firewalls can require a reachable TURN relay you configure. See [Troubleshooting direct peer connections](#troubleshooting-direct-peer-connections).
