@@ -1,10 +1,130 @@
 pub use crate::config::DEFAULT_NOSTR_RELAY_LIST_URL as DEFAULT_RELAY_LIST_URL;
 use crate::error::{MistError, Result};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::net::IpAddr;
+use std::sync::{Mutex, OnceLock};
 
 const MAX_RELAYS: usize = 64;
+/// Relay list URLs whose last good result is kept in [`cached_relay_list`].
+const MAX_CACHED_RELAY_LISTS: usize = 8;
+
+type RelayListCache = Mutex<VecDeque<(String, Vec<String>)>>;
+
+fn relay_list_cache() -> &'static RelayListCache {
+    static CACHE: OnceLock<RelayListCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// Records the relays last fetched successfully from `url` for this process.
+/// At most [`MAX_CACHED_RELAY_LISTS`] URLs are kept; the oldest is dropped.
+pub fn remember_relay_list(url: &str, relays: &[String]) {
+    let Ok(mut cache) = relay_list_cache().lock() else {
+        return;
+    };
+    cache.retain(|(cached, _)| cached != url);
+    if cache.len() >= MAX_CACHED_RELAY_LISTS {
+        cache.pop_front();
+    }
+    cache.push_back((url.to_string(), relays.to_vec()));
+}
+
+/// The relays last fetched successfully from `url` in this process, if any.
+pub fn cached_relay_list(url: &str) -> Option<Vec<String>> {
+    let cache = relay_list_cache().lock().ok()?;
+    cache
+        .iter()
+        .find(|(cached, _)| cached == url)
+        .map(|(_, relays)| relays.clone())
+}
+
+/// What [`resolve_relay_sources`] decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRelays {
+    /// Inline relays followed by the listed ones, not yet normalized.
+    pub relays: Vec<String>,
+    /// Set when the list could not be fetched or parsed but resolution went on
+    /// with the inline relays or the last good list. Meant for a log warning.
+    pub warning: Option<String>,
+}
+
+/// Why [`resolve_relay_sources`] found no relay to use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayListFailure {
+    /// The list could not be downloaded. Holds the full diagnostic message.
+    Fetch(String),
+    /// The list was downloaded but held no usable relay. Holds the message.
+    Parse(String),
+}
+
+impl std::fmt::Display for RelayListFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fetch(message) | Self::Parse(message) => f.write_str(message),
+        }
+    }
+}
+
+const NO_RELAY_HINT: &str = "no relays are configured and no earlier list from this URL is \
+available. Set signaling.nostr.relays to one or more ws:// or wss:// relays, or check access to \
+the relay list URL";
+
+/// Combines inline relays with the result of fetching the relay list at `url`.
+///
+/// `fetched` is the response body, or a description of why the download failed.
+/// A good list is remembered (see [`remember_relay_list`]). When the download
+/// or parsing fails, the last good list from the same URL is used instead, so a
+/// temporary outage of the list host does not stop a reconnect. Resolution
+/// fails only when there are no inline relays and no earlier list.
+pub fn resolve_relay_sources(
+    inline: Vec<String>,
+    url: &str,
+    fetched: std::result::Result<String, String>,
+) -> std::result::Result<ResolvedRelays, RelayListFailure> {
+    let failure = match fetched {
+        Ok(json) => match parse_relay_list_json(&json) {
+            Ok(list) => {
+                remember_relay_list(url, &list);
+                let mut relays = inline;
+                relays.extend(list);
+                return Ok(ResolvedRelays {
+                    relays,
+                    warning: None,
+                });
+            }
+            Err(err) => RelayListFailure::Parse(format!(
+                "Nostr relay list from {url} could not be parsed: {err}"
+            )),
+        },
+        Err(err) => {
+            RelayListFailure::Fetch(format!("Nostr relay list fetch from {url} failed: {err}"))
+        }
+    };
+    if let Some(list) = cached_relay_list(url) {
+        let mut relays = inline;
+        relays.extend(list);
+        return Ok(ResolvedRelays {
+            relays,
+            warning: Some(format!(
+                "{failure}; using the list last fetched from this URL"
+            )),
+        });
+    }
+    if !inline.is_empty() {
+        return Ok(ResolvedRelays {
+            relays: inline,
+            warning: Some(format!("{failure}; using the configured relays only")),
+        });
+    }
+    Err(match failure {
+        RelayListFailure::Fetch(message) => {
+            RelayListFailure::Fetch(format!("{message}; {NO_RELAY_HINT}"))
+        }
+        RelayListFailure::Parse(message) => {
+            RelayListFailure::Parse(format!("{message}; {NO_RELAY_HINT}"))
+        }
+    })
+}
 
 pub fn parse_relay_list_json(json: &str) -> Result<Vec<String>> {
     let value: Value = serde_json::from_str(json)?;
@@ -103,9 +223,93 @@ fn host_from_authority(authority: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_local_relay, normalize_relays, parse_relay_list_json, split_local_relays,
-        DEFAULT_RELAY_LIST_URL,
+        cached_relay_list, is_local_relay, normalize_relays, parse_relay_list_json,
+        remember_relay_list, resolve_relay_sources, split_local_relays, RelayListFailure,
+        DEFAULT_RELAY_LIST_URL, MAX_CACHED_RELAY_LISTS,
     };
+
+    // The cache is process-wide, so every test uses its own URLs.
+
+    #[test]
+    fn remembers_relay_lists_per_url_with_a_bound() {
+        let first = "https://cache-bound.example/0.json";
+        assert_eq!(cached_relay_list(first), None);
+        remember_relay_list(first, &["wss://a.example".to_string()]);
+        assert_eq!(
+            cached_relay_list(first),
+            Some(vec!["wss://a.example".to_string()])
+        );
+        remember_relay_list(first, &["wss://b.example".to_string()]);
+        assert_eq!(
+            cached_relay_list(first),
+            Some(vec!["wss://b.example".to_string()])
+        );
+        for i in 1..=MAX_CACHED_RELAY_LISTS * 2 {
+            remember_relay_list(
+                &format!("https://cache-bound.example/{i}.json"),
+                &["wss://c.example".to_string()],
+            );
+        }
+        assert_eq!(cached_relay_list(first), None);
+    }
+
+    #[test]
+    fn fetch_failure_falls_back_to_last_good_list() {
+        let url = "https://fallback-cached.example/relays.json";
+        let ok =
+            resolve_relay_sources(vec![], url, Ok(r#"["wss://listed.example"]"#.into())).unwrap();
+        assert_eq!(ok.relays, ["wss://listed.example"]);
+        assert_eq!(ok.warning, None);
+
+        let fallback =
+            resolve_relay_sources(vec![], url, Err("connection refused".into())).unwrap();
+        assert_eq!(fallback.relays, ["wss://listed.example"]);
+        let warning = fallback.warning.unwrap();
+        assert!(warning.contains(url), "{warning}");
+        assert!(warning.contains("connection refused"), "{warning}");
+
+        let unparsable = resolve_relay_sources(
+            vec!["wss://inline.example".into()],
+            url,
+            Ok("<html>".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            unparsable.relays,
+            ["wss://inline.example", "wss://listed.example"]
+        );
+        assert!(unparsable.warning.unwrap().contains("could not be parsed"));
+    }
+
+    #[test]
+    fn fetch_failure_uses_inline_relays_without_cache() {
+        let url = "https://fallback-inline.example/relays.json";
+        let resolved = resolve_relay_sources(
+            vec!["wss://inline.example".into()],
+            url,
+            Err("timed out".into()),
+        )
+        .unwrap();
+        assert_eq!(resolved.relays, ["wss://inline.example"]);
+        assert!(resolved.warning.unwrap().contains("configured relays only"));
+    }
+
+    #[test]
+    fn failure_without_any_relay_names_url_and_setting() {
+        let url = "https://fallback-none.example/relays.json";
+        let err = resolve_relay_sources(vec![], url, Err("timed out".into())).unwrap_err();
+        let RelayListFailure::Fetch(message) = &err else {
+            panic!("{err:?}");
+        };
+        assert!(message.contains(url), "{message}");
+        assert!(message.contains("timed out"), "{message}");
+        assert!(message.contains("signaling.nostr.relays"), "{message}");
+
+        let err = resolve_relay_sources(vec![], url, Ok("{}".into())).unwrap_err();
+        assert!(matches!(err, RelayListFailure::Parse(_)), "{err:?}");
+        assert!(err.to_string().contains("signaling.nostr.relays"));
+        assert_eq!(cached_relay_list(url), None);
+    }
 
     #[test]
     fn parses_array_relay_list() {

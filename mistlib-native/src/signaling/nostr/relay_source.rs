@@ -1,6 +1,8 @@
 use super::NostrSignaler;
 use crate::error::{MistError, Result};
-use mistlib_core::signaling::nostr::{normalize_relays, parse_relay_list_json, split_local_relays};
+use mistlib_core::signaling::nostr::{
+    normalize_relays, resolve_relay_sources, split_local_relays, RelayListFailure,
+};
 use tokio::net::TcpStream;
 use tokio::time::{timeout, Duration};
 use tokio_native_tls::{native_tls, TlsConnector};
@@ -18,17 +20,27 @@ impl NostrSignaler {
     pub(super) async fn resolve_relays(&self) -> Result<Vec<String>> {
         let mut relays = self.relays.clone();
         if let Some(url) = &self.relay_list_url {
-            match fetch_relay_list(url).await {
-                Ok(json) => match parse_relay_list_json(&json) {
-                    Ok(list) => relays.extend(list),
-                    Err(err) if relays.is_empty() => return Err(err.into()),
-                    Err(err) => tracing::warn!("NostrSignaler: relay list parse failed: {}", err),
-                },
-                Err(err) if relays.is_empty() => return Err(err),
-                Err(err) => tracing::warn!("NostrSignaler: relay list fetch failed: {}", err),
-            }
+            let fetched = fetch_relay_list(url).await.map_err(|err| err.to_string());
+            relays = resolve_listed_relays(relays, url, fetched)?;
         }
         normalize_relays(relays).map_err(Into::into)
+    }
+}
+
+fn resolve_listed_relays(
+    inline: Vec<String>,
+    url: &str,
+    fetched: std::result::Result<String, String>,
+) -> Result<Vec<String>> {
+    match resolve_relay_sources(inline, url, fetched) {
+        Ok(resolved) => {
+            if let Some(warning) = &resolved.warning {
+                tracing::warn!("NostrSignaler: {}", warning);
+            }
+            Ok(resolved.relays)
+        }
+        Err(RelayListFailure::Fetch(message)) => Err(MistError::Network(message)),
+        Err(RelayListFailure::Parse(message)) => Err(MistError::Signaling(message)),
     }
 }
 
@@ -69,7 +81,7 @@ async fn fetch_relay_list_inner(url: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::fetch_relay_list;
+    use super::{fetch_relay_list, resolve_listed_relays};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -103,5 +115,56 @@ mod tests {
 
         server.await.unwrap();
         assert_eq!(json, r#"["ws://127.0.0.1:7778"]"#);
+    }
+
+    async fn serve_once(body: &'static [u8]) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut byte = [0u8; 1];
+                socket.read_exact(&mut byte).await.unwrap();
+                request.push(byte[0]);
+                if request.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            socket.write_all(body).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        (format!("http://{addr}/relays.json"), server)
+    }
+
+    #[tokio::test]
+    async fn unreachable_relay_list_reuses_last_good_list() {
+        let (url, server) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n[\"ws://127.0.0.1:7779\"]",
+        )
+        .await;
+        let fetched = fetch_relay_list(&url).await.map_err(|err| err.to_string());
+        server.await.unwrap();
+        let relays = resolve_listed_relays(vec![], &url, fetched).unwrap();
+        assert_eq!(relays, ["ws://127.0.0.1:7779"]);
+
+        // The listener is gone, so the second fetch is refused.
+        let fetched = fetch_relay_list(&url).await.map_err(|err| err.to_string());
+        assert!(fetched.is_err());
+        let relays = resolve_listed_relays(vec![], &url, fetched).unwrap();
+        assert_eq!(relays, ["ws://127.0.0.1:7779"]);
+    }
+
+    #[tokio::test]
+    async fn unreachable_relay_list_without_relays_explains_the_fix() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("http://{}/relays.json", listener.local_addr().unwrap());
+        drop(listener);
+        let fetched = fetch_relay_list(&url).await.map_err(|err| err.to_string());
+        let message = resolve_listed_relays(vec![], &url, fetched)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains(&url), "{message}");
+        assert!(message.contains("signaling.nostr.relays"), "{message}");
     }
 }

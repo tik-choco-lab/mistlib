@@ -1,7 +1,7 @@
 use super::WasmNostrSignaler;
 use futures::future::{select, Either};
 use gloo_timers::future::TimeoutFuture;
-use mistlib_core::signaling::nostr::{normalize_relays, parse_relay_list_json, split_local_relays};
+use mistlib_core::signaling::nostr::{normalize_relays, resolve_relay_sources, split_local_relays};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -17,17 +17,15 @@ impl WasmNostrSignaler {
     pub(super) async fn resolve_relays(&self) -> Result<Vec<String>, JsValue> {
         let mut relays = self.relays.clone();
         if let Some(url) = &self.relay_list_url {
-            match fetch_relay_list(url).await {
-                Ok(json) => match parse_relay_list_json(&json) {
-                    Ok(list) => relays.extend(list),
-                    Err(err) if relays.is_empty() => {
-                        return Err(JsValue::from_str(&err.to_string()))
-                    }
-                    Err(err) => web_sys::console::warn_1(&err.to_string().into()),
-                },
-                Err(err) if relays.is_empty() => return Err(err),
-                Err(err) => web_sys::console::warn_1(&err),
+            let fetched = fetch_relay_list(url)
+                .await
+                .map_err(|err| err.as_string().unwrap_or_else(|| format!("{err:?}")));
+            let resolved = resolve_relay_sources(relays, url, fetched)
+                .map_err(|err| JsValue::from_str(&format!("WasmNostrSignaler: {err}")))?;
+            if let Some(warning) = &resolved.warning {
+                web_sys::console::warn_1(&format!("WasmNostrSignaler: {warning}").into());
             }
+            relays = resolved.relays;
         }
         normalize_relays(relays).map_err(|err| JsValue::from_str(&err.to_string()))
     }
