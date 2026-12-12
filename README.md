@@ -369,7 +369,7 @@ to see every key and what it is set to.
 The default `iceServers` list has three public STUN servers and no TURN server. STUN helps peers establish direct connections. A TURN server relays traffic when a mobile network, carrier-grade NAT (CGNAT), or firewall prevents a direct connection.
 
 1. Confirm that both peers joined the same room with the same invite code. Try the same peers on a network where they can connect. If that works but a peer keeps waiting on tethering or a corporate network, try TURN.
-2. On both peers, add the example’s `iceServers` array to the JSON passed to `init_with_config`. This replaces the default list, so include any STUN servers you want to keep. Replace the TURN URL, `username`, and `credential` with values from a TURN server both peers can reach. If UDP is blocked, browser peers can use a TCP TURN endpoint such as `turn:turn.example.com:3478?transport=tcp` if the server offers it. Native peers currently require UDP to reach TURN.
+2. On both peers, add the example’s `iceServers` array to the JSON passed to `init_with_config`. This replaces the default list, so include any STUN servers you want to keep. Replace the TURN URL, `username`, and `credential` with values from a TURN server both peers can reach. If UDP is blocked, browser peers can use a TCP TURN endpoint such as `turn:turn.example.com:3478?transport=tcp` if the server offers it. Native peers currently require UDP to reach TURN, and TCP or `turns:` URLs give them no relay. See [TURN from native peers](CONNECTIVITY.md#turn-from-native-peers).
 3. Restart both peers, rejoin the room, and check that a message sent by one peer arrives at the other.
 
 ```json

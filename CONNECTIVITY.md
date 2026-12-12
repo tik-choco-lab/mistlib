@@ -143,6 +143,54 @@ also happens across real networks was not measured.
 - Relay outages, packet loss, and long-running sessions in this harness. The release suite
   ([qa/suite.mjs](qa/suite.mjs)) covers some of these for one build at a time.
 
+## TURN from native peers
+
+Last run on 2026-12-12, on `develop`. This is separate from the run above.
+
+The bundled ICE code of native peers can only reach a TURN server over UDP. `turn:` over TCP and
+`turns:` are accepted in `iceServers` but provide no relay. Browsers use their own TURN support,
+which MistLib does not change: it passes the URLs through. That was not measured here.
+
+| `iceServers` URL | To the TURN server | Native peer | Measured on loopback |
+| --- | --- | --- | --- |
+| `turn:host:3478`, `?transport=udp` | UDP | Supported, IPv4 servers only | Two peers limited to relay candidates connected and passed a data channel message |
+| `turn:host:3478?transport=tcp` | TCP | Not supported | No relay candidate. No TCP connection was attempted |
+| `turns:host:5349`, `?transport=tcp` | TLS over TCP | Not supported | No relay candidate. No TCP connection was attempted |
+| `turns:host:5349?transport=udp` | DTLS over UDP | Not supported | No relay candidate |
+
+After 0.8.0-beta.7, `init_with_config` and `set_config` report each URL in the unsupported rows, a
+TURN server given as an IPv6 address, and an invalid URL as a warning to the log callback, even when
+`RUST_LOG` is not set. The configuration is still accepted, because the same list may be shared with
+browser peers. Rust hosts can call `mistlib::config::ice_url_problems` before they apply a
+configuration.
+
+To repeat the measurement:
+
+```sh
+cargo test -p mistlib-native --locked --lib -- turn_over --nocapture
+```
+
+It starts a TURN server on `127.0.0.1`. Real networks, a network that blocks UDP, and third-party
+TURN servers were not tested.
+
+### Native peers on networks that block UDP
+
+There is no supported way to connect them yet. `peerRelay` does not help: it forwards through
+another room member, and reaching that member also needs UDP.
+
+The proposed way is to add TCP and TLS between the native peer and the TURN server, the standard
+transports in [RFC 8656](https://www.rfc-editor.org/rfc/rfc8656) that browsers already use. Only the
+connection to the server changes. The server still relays over UDP, so the other peer, signaling and
+the `iceServers` format stay the same. Before it is marked as supported, it needs:
+
+- Framing of STUN and ChannelData messages on the stream, and reconnect or failure when the stream
+  closes.
+- TLS that verifies the certificate against the host name in the URL, with no option to skip it.
+- A test on a network where UDP is dropped, for TCP and TLS separately, against a TURN server that
+  the operator has permission to use.
+- A measurement of delay under packet loss. TCP delivers in order, so one lost packet holds back
+  everything behind it, including unreliable messages.
+
 ## Measurements by apps built on MistLib
 
 Apps that embed MistLib measure their own layers. Those numbers are not MistLib SDK results and are

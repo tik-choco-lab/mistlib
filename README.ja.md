@@ -367,7 +367,7 @@ WASM で非推奨だが、この版でも動くもの:
 既定の `iceServers` には公開 STUN サーバーが 3 台含まれ、TURN サーバーは含まれません。STUN はピアの直接接続を支援します。モバイル回線、キャリアグレード NAT（CGNAT）、ファイアウォールなどで直接接続できない場合は、TURN サーバーが通信を中継します。
 
 1. 両方のピアが同じ招待コードで同じルームに参加していることを確認します。同じピアを別のネットワークで試し、そこで接続できてもテザリングや社内ネットワークでは待機が続く場合は、TURN を試します。
-2. 両方のピアで、`init_with_config` に渡す JSON に例の `iceServers` 配列を追加します。既定の一覧を置き換えるため、引き続き使う STUN サーバーも含めます。TURN の URL、`username`、`credential` は、両方のピアから到達できる TURN サーバーの値に置き換えます。UDP が遮断されている場合、ブラウザーのピアは、サーバーが対応していれば `turn:turn.example.com:3478?transport=tcp` のような TCP の TURN 接続先を使えます。ネイティブのピアが TURN サーバーに接続するには、現在 UDP が必要です。
+2. 両方のピアで、`init_with_config` に渡す JSON に例の `iceServers` 配列を追加します。既定の一覧を置き換えるため、引き続き使う STUN サーバーも含めます。TURN の URL、`username`、`credential` は、両方のピアから到達できる TURN サーバーの値に置き換えます。UDP が遮断されている場合、ブラウザーのピアは、サーバーが対応していれば `turn:turn.example.com:3478?transport=tcp` のような TCP の TURN 接続先を使えます。ネイティブのピアが TURN サーバーに接続するには、現在 UDP が必要です。TCP や `turns:` の URL を指定しても中継されません。詳しくは [TURN from native peers](CONNECTIVITY.md#turn-from-native-peers) を参照してください。
 3. 両方のピアを再起動してルームに入り直し、一方から送ったメッセージがもう一方に届くことを確認します。
 
 ```json

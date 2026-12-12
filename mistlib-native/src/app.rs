@@ -338,6 +338,7 @@ pub fn init_with_config(id: String, data: &[u8]) -> bool {
     };
     let signaling_url = config.signaling_url.clone();
 
+    crate::config::warn_ice_url_problems(&config.webrtc.ice_servers);
     ENGINE.l0.set_config(config);
     ENGINE.l0.initialize(NodeId(id), signaling_url);
     ensure_send_worker();
@@ -393,6 +394,11 @@ pub fn on_disconnected(node_id: NodeId) {
 pub fn set_config(data: &[u8]) {
     if let Ok(json_str) = std::str::from_utf8(data) {
         if let Some(config) = config_from_json(json_str) {
+            // A partial update keeps the current servers; do not repeat the warning.
+            let servers = &config.webrtc.ice_servers;
+            if *servers != ENGINE.l0.get_config().webrtc.ice_servers {
+                crate::config::warn_ice_url_problems(servers);
+            }
             ENGINE.l0.set_config(config);
         }
     }

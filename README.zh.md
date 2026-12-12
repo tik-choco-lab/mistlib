@@ -362,7 +362,7 @@ WASM 中已弃用、但在本版本中仍可使用的函数：
 默认的 `iceServers` 包含三个公共 STUN 服务器，不包含 TURN 服务器。STUN 帮助对等节点建立直连。移动网络、运营商级 NAT（CGNAT）或防火墙导致无法直连时，TURN 服务器可以中继流量。
 
 1. 确认两个节点使用相同的邀请码加入了同一房间。让同一对节点换个网络重试。如果换网后能连接，但使用手机热点或企业网络时一直等待，请尝试 TURN。
-2. 在两个节点上，将示例中的 `iceServers` 数组加入传给 `init_with_config` 的 JSON。该数组会替换默认列表，因此请保留仍需使用的 STUN 服务器。将 TURN URL、`username` 和 `credential` 替换为两个节点都能访问的 TURN 服务器所提供的值。如果 UDP 被封锁，且服务器支持 TCP，浏览器节点可以使用 `turn:turn.example.com:3478?transport=tcp` 这样的 TURN 端点。原生节点目前需要通过 UDP 访问 TURN 服务器。
+2. 在两个节点上，将示例中的 `iceServers` 数组加入传给 `init_with_config` 的 JSON。该数组会替换默认列表，因此请保留仍需使用的 STUN 服务器。将 TURN URL、`username` 和 `credential` 替换为两个节点都能访问的 TURN 服务器所提供的值。如果 UDP 被封锁，且服务器支持 TCP，浏览器节点可以使用 `turn:turn.example.com:3478?transport=tcp` 这样的 TURN 端点。原生节点目前需要通过 UDP 访问 TURN 服务器。TCP 或 `turns:` URL 不会为原生节点提供中继。详见 [TURN from native peers](CONNECTIVITY.md#turn-from-native-peers)。
 3. 重启两个节点并重新加入房间，确认一个节点发送的消息能被另一个节点收到。
 
 ```json
