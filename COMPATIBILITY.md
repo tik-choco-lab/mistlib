@@ -1,7 +1,7 @@
 # Compatibility
 
 Which MistLib packages work together, and what each combination was checked against. Last
-reviewed on 2026-12-11.
+reviewed on 2026-12-12.
 
 ## The rule
 
@@ -31,6 +31,18 @@ A project that already pins `@tik-choco/mistlib@0.7.3` fails to add it with npm 
 `@tik-choco/mistlib-web@0.3.1-beta.7` with `@tik-choco/mistlib@0.8.0-beta.6`, or let npm pick the
 0.7.1 engine. No `@tik-choco/mistlib-web` release requires 0.8.0-beta.7 yet.
 
+### Next beta: 0.8.0-beta.8
+
+`0.8.0-beta.8` is the version the crates, the READMEs and the agent skill in this checkout name.
+Until `npm view @tik-choco/mistlib@0.8.0-beta.8 version` prints it, it is a release candidate: the npm
+and jsDelivr pins and the release link in those files do not resolve yet. Compared with
+0.8.0-beta.7 it falls back to the last good relay list when fetching the list fails, and warns about
+ICE server URLs that native peers cannot use.
+
+It is planned together with `@tik-choco/mistlib-web@0.3.1-beta.8`, which has to require exactly
+`@tik-choco/mistlib` 0.8.0-beta.8. Check it with
+`npm view @tik-choco/mistlib-web@0.3.1-beta.8 peerDependencies` before you install the two together.
+
 Both Unity options use the same package name, `com.tik-choco.mistlib`. Install only one of them in
 a project.
 
@@ -56,10 +68,11 @@ in one Editor. Neither check has been run in a Unity Editor yet (see [Not checke
 
 | You run | Peer that matches | Peer that does not match |
 | --- | --- | --- |
-| [Hosted tutorial](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/) and [demos](https://tik-choco-lab.github.io/mistlib-examples/examples/web/demos.html) (CDN `0.8.0-beta.6`) | Another tab or device running them; the mistlib-examples Unity or Python wrapper after `just fetch 0.8.0-beta.6`; `@tik-choco/mistlib-web@0.3.1-beta.7` with `@tik-choco/mistlib@0.8.0-beta.6` | The README tutorial and npm `beta` (`0.8.0-beta.7`); npm `latest` (`0.7.3`); the mistlib-unity package (`0.7.1`) |
-| README [five-minute tutorial](README.md#five-minute-tutorial) and npm `beta` (`0.8.0-beta.7`) | Another tab or device running the README tutorial; native `v0.8.0-beta.7` release libraries | The hosted tutorial, demos and mistlib-examples (`0.8.0-beta.6`); npm `latest` (`0.7.3`); mistlib-unity (`0.7.1`) |
-| npm `latest` (`0.7.3`) | Native `v0.7.3` release libraries | Everything on `0.8.0-beta.6` or `0.8.0-beta.7`; mistlib-unity (`0.7.1`) |
-| mistlib-unity `0.7.1` | Another Unity project on mistlib-unity `0.7.1`; native `v0.7.1` release libraries; a web app on `@tik-choco/mistlib-web@0.3.0` with `@tik-choco/mistlib` 0.7.1 | Everything on `0.8.0-beta.6` or `0.8.0-beta.7`; npm `latest` (`0.7.3`) |
+| [Hosted tutorial](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/) and [demos](https://tik-choco-lab.github.io/mistlib-examples/examples/web/demos.html) (CDN `0.8.0-beta.6`) | Another tab or device running them; the mistlib-examples Unity or Python wrapper after `just fetch 0.8.0-beta.6`; `@tik-choco/mistlib-web@0.3.1-beta.7` with `@tik-choco/mistlib@0.8.0-beta.6` | The README tutorial (`0.8.0-beta.8`) and npm `beta` (`0.8.0-beta.7`); npm `latest` (`0.7.3`); the mistlib-unity package (`0.7.1`) |
+| npm `beta` (`0.8.0-beta.7`) | Another peer on npm `0.8.0-beta.7`; native `v0.8.0-beta.7` release libraries | The README tutorial in this checkout (`0.8.0-beta.8`); the hosted tutorial, demos and mistlib-examples (`0.8.0-beta.6`); npm `latest` (`0.7.3`); mistlib-unity (`0.7.1`) |
+| README [five-minute tutorial](README.md#five-minute-tutorial) (`0.8.0-beta.8`, once published) | Another tab or device running the README tutorial; native `v0.8.0-beta.8` release libraries | npm `0.8.0-beta.7`; the hosted tutorial, demos and mistlib-examples (`0.8.0-beta.6`); npm `latest` (`0.7.3`); mistlib-unity (`0.7.1`) |
+| npm `latest` (`0.7.3`) | Native `v0.7.3` release libraries | Everything on `0.8.0-beta.6` or later; mistlib-unity (`0.7.1`) |
+| mistlib-unity `0.7.1` | Another Unity project on mistlib-unity `0.7.1`; native `v0.7.1` release libraries; a web app on `@tik-choco/mistlib-web@0.3.0` with `@tik-choco/mistlib` 0.7.1 | Everything on `0.8.0-beta.6` or later; npm `latest` (`0.7.3`) |
 
 "Does not match" means a different engine version. Connections between different versions have not
 been tested (see [Not checked](#not-checked)), so treat them as unsupported.

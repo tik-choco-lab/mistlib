@@ -15,7 +15,7 @@
 
 MistLib は、メッセージング、共有ストレージ、メディアを使った P2P アプリを開発するための Rust ライブラリです。ブラウザ向けには WebAssembly、ゲームエンジンやデスクトップアプリ向けにはネイティブライブラリを提供します。ピアの発見には Nostr リレーを使うため、専用のシグナリングサーバーを運用する必要はありません。
 
-この README の対象は **mistlib v0.8.0-beta.7**。
+この README の対象は **mistlib v0.8.0-beta.8**。
 
 ## すぐ試す
 
@@ -64,7 +64,7 @@ P2P ゲームでプレイヤー同士がつながる仕組みや、サーバー�
 import init, {
   init_with_config, join_room_async, register_event_callback,
   send_message_in_room, Delivery, MistEvent,
-} from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.7/mistlib_wasm.js";
+} from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.8/mistlib_wasm.js";
 
 const id = prompt("Your player ID")?.trim();
 const inviteCode = prompt("Shared invite code")?.trim();
@@ -104,7 +104,7 @@ setInterval(() => {
 ## 5 分チュートリアル
 
 コードを書く前に試すなら、[公開中のチュートリアル](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/) を開いてください。以下は同じようなページを自分で作る手順です。公開中のチュートリアルとデモはまだエンジン 0.8.0-beta.6 を読み込むため、
-この手順で作るページ（0.8.0-beta.7）とは接続しません。接続できる版の組み合わせは
+この手順で作るページ（0.8.0-beta.8）とは接続しません。接続できる版の組み合わせは
 [COMPATIBILITY.md](COMPATIBILITY.md)（英語）を参照してください。
 
 1. 各端末で下のコードを専用ディレクトリに `index.html` として保存します。そのディレクトリで `python3 -m http.server 8000 --bind 127.0.0.1` を実行し、ブラウザで `http://localhost:8000` を開きます。1 台のブラウザでタブを 2 つ開いて試すこともできます。
@@ -132,7 +132,7 @@ try {
   const {
     default: init, init_with_config, join_room_async, send_message_in_room,
     register_event_callback, MistEvent, Delivery,
-  } = await import("https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.7/mistlib_wasm.js");
+  } = await import("https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.8/mistlib_wasm.js");
   await init();
   const ready = init_with_config(nodeId, JSON.stringify({
     signaling: { mode: "nostr", nostr: { inviteSalt: "mistlib-quickstart", inviteCode } },
@@ -168,7 +168,7 @@ try {
 例を試すときは対象バージョンを指定する。npm の dist-tag は各チャネルの最新版を指す。
 
 ```sh
-npm install --save-exact @tik-choco/mistlib@0.8.0-beta.7  # この README が対象とする版
+npm install --save-exact @tik-choco/mistlib@0.8.0-beta.8  # この README が対象とする版
 npm install @tik-choco/mistlib@beta                       # 最新の beta。beta のリリースごとに変わる
 npm install @tik-choco/mistlib                            # 最新の stable（`latest`）。この README と版が違うことがある
 ```
@@ -176,11 +176,11 @@ npm install @tik-choco/mistlib                            # 最新の stable（`
 ビルド工程を挟まないなら、同じ版を固定して CDN から直接 import してもよい。
 
 ```js
-import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.7/mistlib_wasm.js";
+import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.8/mistlib_wasm.js";
 ```
 
 ゲームエンジンやデスクトップアプリ向けには、同じ版のネイティブビルドを
-[対象バージョンのリリース](https://github.com/tik-choco-lab/mistlib/releases/tag/v0.8.0-beta.7)
+[対象バージョンのリリース](https://github.com/tik-choco-lab/mistlib/releases/tag/v0.8.0-beta.8)
 から取得する。プレリリースはタグから開く。`releases/latest` には stable のみが表示される。
 
 | 環境 | アセット | ライブラリ |

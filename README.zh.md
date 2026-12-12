@@ -15,7 +15,7 @@
 
 MistLib 是一个 Rust 库，用于构建支持消息传递、共享存储和媒体的 P2P 应用。它为浏览器提供 WebAssembly，为游戏引擎和桌面应用提供原生库。节点通过 Nostr 中继发现彼此，无需运维专用的信令服务器。
 
-本文适用于 **mistlib v0.8.0-beta.7**。
+本文适用于 **mistlib v0.8.0-beta.8**。
 
 ## 快速试用
 
@@ -64,7 +64,7 @@ MistLib 适用于无需专用游戏服务器的小规模对战或合作游戏。
 import init, {
   init_with_config, join_room_async, register_event_callback,
   send_message_in_room, Delivery, MistEvent,
-} from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.7/mistlib_wasm.js";
+} from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.8/mistlib_wasm.js";
 
 const id = prompt("Your player ID")?.trim();
 const inviteCode = prompt("Shared invite code")?.trim();
@@ -104,7 +104,7 @@ setInterval(() => {
 ## 五分钟教程
 
 如果想在写代码之前先试用，请打开[在线教程](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/)。以下步骤是自己制作同类页面的方法。在线教程和演示目前仍加载引擎 0.8.0-beta.6，因此无法与按这些步骤制作的页面
-（0.8.0-beta.7）连接。哪些版本可以互相连接，请参阅 [COMPATIBILITY.md](COMPATIBILITY.md)（英文）。
+（0.8.0-beta.8）连接。哪些版本可以互相连接，请参阅 [COMPATIBILITY.md](COMPATIBILITY.md)（英文）。
 
 1. 在每台设备上把下面的代码保存到独立目录中的 `index.html`。在该目录中运行 `python3 -m http.server 8000 --bind 127.0.0.1`，然后用现代浏览器打开 `http://localhost:8000`。也可以先用同一台设备上的两个标签页试用。
 2. 一台输入 `alice`，另一台输入 `bob`。为本次测试新选一个共享邀请码，并在两台设备上输入相同的值。双方都会加入 `lobby` 并使用默认的 Nostr 中继列表。
@@ -131,7 +131,7 @@ try {
   const {
     default: init, init_with_config, join_room_async, send_message_in_room,
     register_event_callback, MistEvent, Delivery,
-  } = await import("https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.7/mistlib_wasm.js");
+  } = await import("https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.8/mistlib_wasm.js");
   await init();
   const ready = init_with_config(nodeId, JSON.stringify({
     signaling: { mode: "nostr", nostr: { inviteSalt: "mistlib-quickstart", inviteCode } },
@@ -167,7 +167,7 @@ try {
 运行示例时请安装指定版本。npm 的 dist-tag 指向各发布渠道的最新版本。
 
 ```sh
-npm install --save-exact @tik-choco/mistlib@0.8.0-beta.7  # 本 README 对应的版本
+npm install --save-exact @tik-choco/mistlib@0.8.0-beta.8  # 本 README 对应的版本
 npm install @tik-choco/mistlib@beta                       # 最新的 beta，每次发布 beta 都会变化
 npm install @tik-choco/mistlib                            # 最新的 stable（`latest`），可能与本 README 的版本不同
 ```
@@ -175,11 +175,11 @@ npm install @tik-choco/mistlib                            # 最新的 stable（`
 不想引入构建流程？固定同一版本后直接从 CDN 引入：
 
 ```js
-import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.7/mistlib_wasm.js";
+import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.8/mistlib_wasm.js";
 ```
 
 面向游戏引擎和桌面应用，请从
-[对应版本的发布页](https://github.com/tik-choco-lab/mistlib/releases/tag/v0.8.0-beta.7)
+[对应版本的发布页](https://github.com/tik-choco-lab/mistlib/releases/tag/v0.8.0-beta.8)
 下载同一版本的原生构建。请通过标签打开预发布版本。`releases/latest` 只显示稳定版。
 
 | 平台 | 文件 | 库 |

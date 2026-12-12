@@ -15,7 +15,7 @@ English · [日本語](README.ja.md) · [简体中文](README.zh.md)
 
 MistLib is a Rust library for building P2P applications with messaging, shared storage, and media. It ships as WebAssembly for browsers and as a native library for engines and desktop apps. Peers discover each other through Nostr relays without a dedicated signaling server.
 
-This README covers **mistlib v0.8.0-beta.7**.
+This README covers **mistlib v0.8.0-beta.8**.
 
 ## Quick start
 
@@ -64,7 +64,7 @@ Save this as `index.html` and serve it as in the [five-minute tutorial](#five-mi
 import init, {
   init_with_config, join_room_async, register_event_callback,
   send_message_in_room, Delivery, MistEvent,
-} from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.7/mistlib_wasm.js";
+} from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.8/mistlib_wasm.js";
 
 const id = prompt("Your player ID")?.trim();
 const inviteCode = prompt("Shared invite code")?.trim();
@@ -104,7 +104,7 @@ setInterval(() => {
 ## Five-minute tutorial
 
 To try MistLib before writing any code, open the [hosted tutorial](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/) instead. The steps below build the same kind of page yourself. The hosted tutorial and demos still load
-engine 0.8.0-beta.6, so they do not meet a page built from these steps (0.8.0-beta.7). See
+engine 0.8.0-beta.6, so they do not meet a page built from these steps (0.8.0-beta.8). See
 [COMPATIBILITY.md](COMPATIBILITY.md) for which versions meet.
 
 1. On each device, save the code below as `index.html` in its own directory. In that directory, run `python3 -m http.server 8000 --bind 127.0.0.1` and open `http://localhost:8000` in a modern browser. Start with two tabs on one device if that's easier.
@@ -132,7 +132,7 @@ try {
   const {
     default: init, init_with_config, join_room_async, send_message_in_room,
     register_event_callback, MistEvent, Delivery,
-  } = await import("https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.7/mistlib_wasm.js");
+  } = await import("https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.8/mistlib_wasm.js");
   await init();
   const ready = init_with_config(nodeId, JSON.stringify({
     signaling: { mode: "nostr", nostr: { inviteSalt: "mistlib-quickstart", inviteCode } },
@@ -168,7 +168,7 @@ try {
 Install the exact version used in the examples. The npm dist-tags track their respective channels.
 
 ```sh
-npm install --save-exact @tik-choco/mistlib@0.8.0-beta.7  # the version this README describes
+npm install --save-exact @tik-choco/mistlib@0.8.0-beta.8  # the version this README describes
 npm install @tik-choco/mistlib@beta                       # latest beta
 npm install @tik-choco/mistlib                            # latest stable (latest)
 ```
@@ -176,11 +176,11 @@ npm install @tik-choco/mistlib                            # latest stable (lates
 You can import the same pinned version directly from a CDN.
 
 ```js
-import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.7/mistlib_wasm.js";
+import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.8/mistlib_wasm.js";
 ```
 
 For engines and desktop apps, download the native build of the same version from the
-[release for this version](https://github.com/tik-choco-lab/mistlib/releases/tag/v0.8.0-beta.7).
+[release for this version](https://github.com/tik-choco-lab/mistlib/releases/tag/v0.8.0-beta.8).
 Open prereleases by tag because `releases/latest` lists stable releases only.
 
 | Platform | Asset | Library |

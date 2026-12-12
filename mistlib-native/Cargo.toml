@@ -1,6 +1,6 @@
 [package]
 name = "mistlib-native"
-version = "0.8.0-beta.7"
+version = "0.8.0-beta.8"
 edition = "2021"
 license = "MPL-2.0"
 description = "Native peer-to-peer networking with WebRTC and QUIC for multiplayer games and other applications"

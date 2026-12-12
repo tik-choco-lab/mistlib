@@ -158,7 +158,7 @@ which MistLib does not change: it passes the URLs through. That was not measured
 | `turns:host:5349`, `?transport=tcp` | TLS over TCP | Not supported | No relay candidate. No TCP connection was attempted |
 | `turns:host:5349?transport=udp` | DTLS over UDP | Not supported | No relay candidate |
 
-After 0.8.0-beta.7, `init_with_config` and `set_config` report each URL in the unsupported rows, a
+From 0.8.0-beta.8 on, `init_with_config` and `set_config` report each URL in the unsupported rows, a
 TURN server given as an IPv6 address, and an invalid URL as a warning to the log callback, even when
 `RUST_LOG` is not set. The configuration is still accepted, because the same list may be shared with
 browser peers. Rust hosts can call `mistlib::config::ice_url_problems` before they apply a

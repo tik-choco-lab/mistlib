@@ -6,8 +6,8 @@ Browser peers use WebRTC. Native peers can also negotiate ICE+QUIC. Nostr relays
 
 ## Install
 
-- npm: `npm install --save-exact @tik-choco/mistlib@0.8.0-beta.7` installs the version the examples use. The `latest` dist-tag is the newest stable release and `beta` the newest beta.
-- CDN: import `https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.7/mistlib_wasm.js` in a browser module and await its default export before calling the Wasm API.
+- npm: `npm install --save-exact @tik-choco/mistlib@0.8.0-beta.8` installs the version the examples use. The `latest` dist-tag is the newest stable release and `beta` the newest beta.
+- CDN: import `https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.8/mistlib_wasm.js` in a browser module and await its default export before calling the Wasm API.
 - Rust: clone the repository and check out a release tag. Build the native library with `cargo build --release -p mistlib-native` from that checkout. For a Cargo path dependency on `mistlib-native`, apply the checkout’s vendored `[patch.crates-io]` entries in your own workspace root, with paths adjusted to the checkout. Engines can also use the C ABI from a prebuilt release.
 
 ## Main API
