@@ -1492,17 +1492,21 @@ async fn offer_resend_completes_the_handshake_after_the_first_offer_is_silently_
         "B did not reach Connected state"
     );
 
-    // Give any further (should-not-happen) resends -- the schedule
-    // (test values: 30ms/60ms + <=5ms jitter) -- a chance to also land,
-    // proving the resend stopped once the offer was answered.
+    // On a busy machine B's answer can take longer than the gap between the two
+    // scheduled resends (test values: 30ms/60ms + <=5ms jitter), so the second
+    // one may legitimately go out too. What must hold: at least one resend
+    // delivered the offer, and none follows once the handshake completed.
+    // `spawn_offer_resend_stops_once_the_offer_is_answered` covers the stop
+    // without depending on timing.
+    let resent = *offers_forwarded.lock().unwrap();
+    assert!(
+        (1..=OFFER_RESEND_MAX as usize).contains(&resent),
+        "expected 1..={OFFER_RESEND_MAX} resends to reach B, got {resent}"
+    );
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-
     assert_eq!(
         *offers_forwarded.lock().unwrap(),
-        1,
-        "exactly one resend must have reached B (the first Offer was dropped silently; \
-         B's answer must have arrived before the second scheduled resend, since the \
-         handshake completed) -- not zero (the fix wouldn't work at all) and not more than \
-         one (a resend must stop once the offer is answered)"
+        resent,
+        "a resend must stop once the offer is answered"
     );
 }

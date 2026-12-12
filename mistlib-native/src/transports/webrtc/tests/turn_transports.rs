@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
 use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
 use webrtc::turn::{
     auth::{generate_auth_key, AuthHandler},
@@ -178,7 +179,12 @@ async fn turn_over_udp_relays_data_between_relay_only_peers() {
     println!("udp: data received after {:?}", started.elapsed());
 
     a.close().await.unwrap();
-    b.close().await.unwrap();
+    // `a` has already ended the SCTP association, so `b` may fail to send its
+    // stream reset. `close` still finishes; only its final state matters here.
+    if let Err(error) = b.close().await {
+        println!("udp: closing after the remote peer: {error}");
+    }
+    assert_eq!(b.connection_state(), RTCPeerConnectionState::Closed);
     servers.turn.close().await.unwrap();
 }
 
