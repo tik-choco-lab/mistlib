@@ -1050,6 +1050,9 @@ pub(crate) type SendCommit<'a> =
     Box<dyn FnOnce(Bytes, DeliveryMethod) -> mistlib_core::error::Result<()> + 'a>;
 
 fn build_webrtc_api(setting_engine: SettingEngine) -> API {
+    #[cfg(all(test, unix))]
+    tests::raise_open_file_limit();
+
     let mut m = MediaEngine::default();
     // Answer-side codec pinning: register ONLY H264 (video) + Opus
     // (audio) instead of `register_default_codecs()`. That default set

@@ -5,24 +5,23 @@ use mistlib_core::stats::{EngineStats, NodeStats, SctpStats};
 use mistlib_core::transport::Transport;
 use mistlib_core::types::ConnectionState;
 
+/// `None` when the text has no readable `VmRSS` line, so that a missing value
+/// is not mistaken for a measured zero.
+fn parse_vm_rss_mb(status: &str) -> Option<f32> {
+    let rest = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?;
+    let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+    Some(kb as f32 / 1024.0)
+}
+
+/// Resident memory of this process, or `None` where `/proc/self/status` does
+/// not provide it (Windows, macOS).
+fn current_memory_mb() -> Option<f32> {
+    parse_vm_rss_mb(&fs::read_to_string("/proc/self/status").ok()?)
+}
+
 impl super::MistEngine {
-    fn current_memory_mb() -> f32 {
-        let Ok(status) = fs::read_to_string("/proc/self/status") else {
-            return 0.0;
-        };
-
-        status
-            .lines()
-            .find_map(|line| {
-                let rest = line.strip_prefix("VmRSS:")?;
-                let kb = rest
-                    .split_whitespace()
-                    .find_map(|p| p.parse::<u64>().ok())?;
-                Some(kb as f32 / 1024.0)
-            })
-            .unwrap_or(0.0)
-    }
-
     /// Stats stay a process-wide aggregate across all active sessions (v1;
     /// see SPEC-15): per-room SCTP/connection-state maps are merged, so a
     /// NodeId connected in more than one room collapses to a single entry.
@@ -148,12 +147,13 @@ impl super::MistEngine {
             })
             .collect();
 
+        let memory_mb = current_memory_mb();
         let stats = EngineStats {
             message_count: snapshot.message_count,
             send_bits: snapshot.send_bits,
             receive_bits: snapshot.receive_bits,
             rtt_millis,
-            memory_mb: Self::current_memory_mb(),
+            memory_mb: memory_mb.unwrap_or(0.0),
             world_send_bits: snapshot.world_send_bits,
             world_receive_bits: snapshot.world_receive_bits,
             world_message_count: snapshot.world_message_count,
@@ -171,6 +171,9 @@ impl super::MistEngine {
         match serde_json::to_string(&stats) {
             Ok(json) => {
                 let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+                // `memoryMb` stays a number for existing readers; this tells
+                // them whether it was measured.
+                value["memoryAvailable"] = memory_mb.is_some().into();
                 value["iceQuicMediaSendDrops"] = crate::transports::media_packet::SEND_DROPS
                     .load(std::sync::atomic::Ordering::Relaxed)
                     .into();
@@ -208,15 +211,33 @@ impl super::MistEngine {
                     .rtt_millis
                     .retain(|_, v| !v.is_nan() && !v.is_infinite());
                 format!(
-                    r#"{{"diagPeers":{},"diagConnectionStates":{},"diagPendingCandidates":{},"diagSerdeError":"{}","diagNanCount":{},"memoryMb":{}}}"#,
+                    r#"{{"diagPeers":{},"diagConnectionStates":{},"diagPendingCandidates":{},"diagSerdeError":"{}","diagNanCount":{},"memoryMb":{},"memoryAvailable":{}}}"#,
                     fixed.diag_peers,
                     fixed.diag_connection_states,
                     fixed.diag_pending_candidates,
                     e,
                     nan_count,
-                    fixed.memory_mb
+                    fixed.memory_mb,
+                    memory_mb.is_some()
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_vm_rss_mb;
+
+    #[test]
+    fn vm_rss_distinguishes_a_measured_zero_from_a_missing_value() {
+        assert_eq!(
+            parse_vm_rss_mb("Name:\tx\nVmRSS:\t    2048 kB\nThreads:\t1\n"),
+            Some(2.0)
+        );
+        assert_eq!(parse_vm_rss_mb("VmRSS:\t0 kB\n"), Some(0.0));
+        assert_eq!(parse_vm_rss_mb("Name:\tx\n"), None);
+        assert_eq!(parse_vm_rss_mb("VmRSS:\tunknown kB\n"), None);
+        assert_eq!(parse_vm_rss_mb(""), None);
     }
 }

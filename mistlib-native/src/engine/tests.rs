@@ -10,6 +10,12 @@ async fn engine_stats_json_keeps_the_public_shape() {
     }
     assert!(stats["rttMillis"].is_object());
     assert!(stats["nodes"].is_array());
+
+    // memoryMb is always a number; memoryAvailable says whether it is measured.
+    let memory_mb = stats["memoryMb"].as_f64().expect("memoryMb is a number");
+    let measured = cfg!(any(target_os = "linux", target_os = "android"));
+    assert_eq!(stats["memoryAvailable"], measured);
+    assert_eq!(memory_mb > 0.0, measured);
 }
 
 /// SPEC-15 multi-room session registry lifecycle. These exercise

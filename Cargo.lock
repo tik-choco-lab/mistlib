@@ -1165,6 +1165,7 @@ dependencies = [
  "bytes",
  "futures",
  "futures-util",
+ "libc",
  "mimalloc",
  "mistlib-core",
  "quinn",

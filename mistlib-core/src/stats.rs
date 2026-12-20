@@ -41,6 +41,8 @@ pub struct EngineStats {
     pub send_bits: u64,
     pub receive_bits: u64,
     pub rtt_millis: HashMap<String, f32>,
+    /// Resident memory. `0.0` also stands for "not measured"; in the native
+    /// stats JSON, use `memoryMb` only when `memoryAvailable` is `true`.
     pub memory_mb: f32,
     pub world_send_bits: u64,
     pub world_receive_bits: u64,
