@@ -2,9 +2,34 @@
 // No separate WebDriver/browser version pairing or silent live-test early returns.
 import { spawn, spawnSync } from 'node:child_process';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import http from 'node:http';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { until } from './clients.mjs';
+
+// The runner's HTTP server can leave a connection unserved when several arrive at once on a
+// machine with few cores, and the page then never loads. Pass it one request at a time, each
+// on its own connection. Nothing is retried: a request that fails still fails the test.
+async function serialProxy(target) {
+  let queue = Promise.resolve();
+  const server = http.createServer((request, response) => {
+    queue = queue.then(() => new Promise(done => {
+      const upstream = http.request(new URL(request.url, target),
+        { method: request.method, headers: { ...request.headers, connection: 'close' }, agent: false }, reply => {
+          response.writeHead(reply.statusCode, reply.headers);
+          reply.pipe(response);
+          reply.on('error', () => response.destroy());
+        });
+      upstream.on('error', () => response.destroy());
+      upstream.on('close', done);
+      response.on('close', () => { upstream.destroy(); done(); });
+      request.pipe(upstream);
+    }));
+  });
+  await new Promise(done => server.listen(0, '127.0.0.1', done));
+  return { url: `http://127.0.0.1:${server.address().port}/`,
+    close() { server.close(); server.closeAllConnections(); } };
+}
 
 await mkdir('qa/results', { recursive: true });
 const build = spawnSync('cargo', ['test', '-p', 'mistlib-wasm', '--target', 'wasm32-unknown-unknown',
@@ -29,7 +54,7 @@ try {
       env: { ...process.env, NO_HEADLESS: '1', WASM_BINDGEN_TEST_ADDRESS: '127.0.0.1:0' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    let log = '', failed;
+    let log = '', failed, proxy;
     child.stdout.on('data', data => { log += data; });
     child.stderr.on('data', data => { log += data; });
     child.on('error', error => { failed = error; });
@@ -43,7 +68,8 @@ try {
         return log.match(/http:\/\/(?:127\.0\.0\.1|localhost):\d+\/?/)?.[0];
       }, Boolean, 30000, `WASM runner startup: ${filter}`);
       const page = await context.newPage();
-      await page.goto(url);
+      proxy = await serialProxy(url);
+      await page.goto(proxy.url);
       const body = await until(() => page.textContent('body'), text => text?.includes('test result:'),
         120000, `WASM browser completion: ${filter}`);
       log += '\n' + body;
@@ -52,7 +78,7 @@ try {
         Number(summary[3]) === 0 && Number(summary[4]) === 0, `failed, skipped, or empty WASM group: ${body}`);
       group.executed = Number(summary[2]); group.passed = true;
     } finally {
-      await context.close(); child.kill('SIGKILL');
+      await context.close(); proxy?.close(); child.kill('SIGKILL');
       const name = filter.startsWith('transport::peer_relay') ? 'peer-relay' : filter.split('::')[0];
       await writeFile(`qa/results/wasm-${name}.log`, log);
     }

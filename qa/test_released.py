@@ -3,6 +3,7 @@
 import io
 import json
 from pathlib import Path
+import posixpath
 import tarfile
 import unittest
 
@@ -43,7 +44,8 @@ def public_tree():
             path = target.split("#")[0]
             if not path or ":" in path:
                 continue
-            relative = (Path(name).parent / path).as_posix()
+            # Resolve "..", or a stub for skills/mistlib/../../README.md would unpack over README.md.
+            relative = posixpath.normpath((Path(name).parent / path).as_posix())
             if (ROOT / relative).exists() and relative not in files:
                 files[relative] = "stub"
     # The skills may name the version in prose; make COMPATIBILITY.md list it.
