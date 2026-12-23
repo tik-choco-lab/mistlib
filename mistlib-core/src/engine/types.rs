@@ -30,6 +30,16 @@ impl RunningContext {
             .unwrap_or(&*self.transport)
     }
 
+    /// Peer identity lookup backed by the bootstrap signaler's protocol table
+    /// (Nostr only); `None` for every peer without one, which disables the
+    /// legacy stream continuation.
+    pub(super) fn peer_identity(&self, node: &NodeId) -> Option<(String, bool)> {
+        self.websocket_signaler
+            .as_ref()?
+            .protocols()?
+            .identity(node)
+    }
+
     /// Returns the active connection states from the appropriate transport.
     pub(super) fn active_connection_states(&self) -> Vec<(NodeId, ConnectionState)> {
         if let Some(nt) = &self.network_transport {
@@ -53,6 +63,7 @@ pub enum EngineEvent {
     AoiLeft(NodeId),
     AoiNodesUpdated(Vec<u8>),
     NodePositionUpdated(NodeId, Vec<u8>),
+    NdPositionUpdated(NodeId, Vec<u8>),
     AllConnectionsLost(NodeId),
 }
 
@@ -69,6 +80,7 @@ impl EngineEvent {
             Self::AoiLeft(id) => (EVENT_AOI_LEFT, id, b"left".to_vec()),
             Self::AoiNodesUpdated(data) => (EVENT_AOI_NODES, rust(), data),
             Self::NodePositionUpdated(id, data) => (EVENT_NODE_POSITION_UPDATED, id, data),
+            Self::NdPositionUpdated(id, data) => (EVENT_ND_POSITION_UPDATED, id, data),
             Self::AllConnectionsLost(id) => (
                 EVENT_ALL_CONNECTIONS_LOST,
                 id,

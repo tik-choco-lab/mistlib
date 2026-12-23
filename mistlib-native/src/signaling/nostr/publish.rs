@@ -1,8 +1,8 @@
 use super::{signaling_label, NostrSignaler};
 use mistlib_core::signaling::nostr::DiscoveryPriority;
 use mistlib_core::signaling::nostr::{
-    build_discovery_event_with_transports, build_message_event_with_sequence_and_joined_at,
-    event_frame_json, next_outgoing_sequence,
+    build_discovery_announcement, build_message_event_with_protocol, event_frame_json,
+    next_outgoing_sequence,
 };
 use mistlib_core::signaling::{SignalingData, SignalingType};
 use mistlib_core::stats::STATS;
@@ -152,15 +152,26 @@ impl NostrSignaler {
     }
 
     pub(super) async fn publish_discovery(&self, room_id: &str) -> mistlib_core::error::Result<()> {
+        self.publish_discovery_announcement(room_id, false).await
+    }
+
+    pub(super) async fn publish_discovery_announcement(
+        &self,
+        room_id: &str,
+        profile_reply: bool,
+    ) -> mistlib_core::error::Result<()> {
         let identity = self.current_identity().await;
         let joined_at = *self.local_joined_at.lock().await;
-        let event = build_discovery_event_with_transports(
+        let transports = crate::transports::selector::announced_transports();
+        let event = build_discovery_announcement(
             &self.codec_config,
             &self.crypto,
             &identity,
             room_id,
             joined_at,
-            crate::transports::selector::announced_transports(),
+            transports,
+            Some(&self.protocols.announcement(transports)),
+            profile_reply,
         )?;
         tracing::debug!(
             "[NostrIdentity] node={} pubkey={} joined_at={}",
@@ -241,6 +252,7 @@ impl NostrSignaler {
             .lock()
             .await
             .is_superseded(receiver_pubkey)
+            || !self.protocols.allows_identity(receiver_pubkey)
         {
             if data.signaling_type == SignalingType::Request && priority.is_none() {
                 tracing::info!(
@@ -263,7 +275,7 @@ impl NostrSignaler {
         // misses our discovery re-announce and only ever sees our targeted
         // messages -- see `bind_node_with_epoch` on the receiving side.
         let joined_at = *self.local_joined_at.lock().await;
-        let event = build_message_event_with_sequence_and_joined_at(
+        let event = build_message_event_with_protocol(
             &self.codec_config,
             &self.crypto,
             &identity,
@@ -271,6 +283,10 @@ impl NostrSignaler {
             data,
             sequence,
             joined_at,
+            Some((
+                &self.protocols,
+                crate::transports::selector::announced_transports(),
+            )),
         )?;
         if !self.session_is_current(expected_epoch)
             || (reserved && !self.exchanges.lock().await.pending(receiver_pubkey))

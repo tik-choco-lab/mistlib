@@ -318,6 +318,9 @@ impl QueuedSend {
 #[derive(Clone)]
 pub struct PeerSharedHandles {
     pub connection_states: Arc<StdRwLock<HashMap<NodeId, ConnectionState>>>,
+    // Installed by the selector before starting this room. Share the live
+    // counter, not a snapshot from when this WebRTC peer was created.
+    pub(crate) external_active: Option<Arc<std::sync::atomic::AtomicUsize>>,
     pub peers: Arc<RwLock<HashMap<NodeId, Arc<Peer>>>>,
     /// Sync mirror of `peers`' keyset -- see
     /// `WebRtcTransport::send_queues`'s doc comment. Threaded through here
@@ -1272,6 +1275,7 @@ impl PeerSharedHandles {
         tracing::info!("[IsolationRecovery] action=scheduled delay_ms={delay_ms}");
         let recovery_epoch = self.isolation_recovery_epoch.clone();
         let connection_states = self.connection_states.clone();
+        let external_active = self.external_active.clone();
         let signaler = self.signaler.clone();
         let backoff = self.recovery_backoff.clone();
         tokio::spawn(async move {
@@ -1296,7 +1300,10 @@ impl PeerSharedHandles {
                         | ConnectionState::Reconnecting
                 )
             });
-            if !isolated {
+            // A failed WebRTC attempt can coexist with many healthy
+            // ICE+QUIC links. Rotating the identity here makes all of
+            // those peers process a spurious Rejoin and tear down a link.
+            if !isolated || external_active.is_some_and(|count| count.load(Ordering::Relaxed) > 0) {
                 tracing::info!("[IsolationRecovery] action=skip reason=active_peer");
                 return;
             }

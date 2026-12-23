@@ -1,0 +1,189 @@
+name: Compatibility
+
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [develop, main]
+  schedule:
+    - cron: '37 4 * * 1'
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      candidate:
+        type: boolean
+        required: true
+        description: Use the exact Linux and Wasm artifacts built by Quality
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  MISTLIB_BUILD_COMMIT: ${{ github.sha }}
+  MISTLIB_BUILD_DIRTY: 'false'
+  QA_PYTHON: python
+
+jobs:
+  quick:
+    if: >-
+      ${{ !inputs.candidate &&
+      (github.event_name == 'pull_request' ||
+       (github.event_name == 'push' && !startsWith(github.event.head_commit.message, 'release: v'))) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 'lts/*'
+          check-latest: true
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: compat-ubuntu-24.04
+      - run: npm ci --prefix qa --ignore-scripts --no-audit --no-fund
+      - run: python qa/compat_fetch.py --baselines qa/compat/baselines.json --out target/compat/artifacts
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: cargo build --release --locked -p mistlib-native
+      - name: Run one trial per native pair over loopback
+        run: >-
+          node qa/compat_matrix.mjs --baselines qa/compat/baselines.json
+          --artifacts target/compat/artifacts --dev-native target/release/libmistlib.so
+          --quick --out target/compat/results/quick
+      - name: Compare exported C APIs
+        if: ${{ !cancelled() }}
+        run: >-
+          python qa/api_diff.py --surface c_abi --dev-native target/release/libmistlib.so
+          --out target/compat/results/api
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: compat-quick-attempt-${{ github.run_attempt }}
+          path: |
+            target/compat/results/quick/matrix.json
+            target/compat/results/quick/MATRIX.md
+            target/compat/results/api/
+          if-no-files-found: warn
+
+  # Rust API differences are reported, never gated, before 1.0. The baseline inventories are
+  # too large to commit, so they are regenerated here from each pinned commit's source,
+  # accepted only when its git tree SHA matches qa/compat/baselines.json.
+  rust-api:
+    if: ${{ !inputs.candidate }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: compat-rust-api-ubuntu-24.04
+      - name: Fetch the pinned artifacts and verified sources
+        run: >-
+          python qa/compat_fetch.py --baselines qa/compat/baselines.json
+          --out target/compat/artifacts --sources target/compat/src-verified
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: Generate the Rust API inventories of the pinned releases
+        run: python qa/api_diff.py --refresh-baselines --surface rust --baseline-sources target/compat/src-verified
+      - name: Compare the Rust API (report only)
+        run: python qa/api_diff.py --surface rust --out target/compat/results/api-rust
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: compat-rust-api-attempt-${{ github.run_attempt }}
+          path: target/compat/results/api-rust/
+          if-no-files-found: warn
+
+  full:
+    if: inputs.candidate || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 'lts/*'
+          check-latest: true
+          cache: npm
+          cache-dependency-path: qa/package-lock.json
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: compat-ubuntu-24.04
+      - run: npm ci --prefix qa --ignore-scripts --no-audit --no-fund
+      - run: node qa/node_modules/playwright/cli.js install --with-deps chromium
+      - run: python qa/compat_fetch.py --baselines qa/compat/baselines.json --out target/compat/artifacts
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - uses: actions/download-artifact@v8
+        if: inputs.candidate
+        with:
+          name: candidate-native-linux-x86_64
+          path: dist
+      - uses: actions/download-artifact@v8
+        if: inputs.candidate
+        with:
+          name: candidate-wasm
+          path: dist
+      - uses: taiki-e/install-action@v2
+        if: ${{ !inputs.candidate }}
+        with:
+          tool: wasm-pack@0.15.0
+      - name: Build local artifacts for the scheduled run
+        if: ${{ !inputs.candidate }}
+        run: |
+          cargo build --release --locked -p mistlib-native
+          wasm-pack build mistlib-wasm --target web --release -- --locked
+          python qa/package.py wasm --pkg mistlib-wasm/pkg --out dist
+      - name: Select the native library and npm tarball
+        id: artifacts
+        env:
+          USE_QUALITY_ARTIFACTS: ${{ inputs.candidate }}
+        run: |
+          version=$(python qa/package.py version)
+          native=target/release/libmistlib.so
+          if [ "$USE_QUALITY_ARTIFACTS" = true ]; then
+            python -m zipfile -e "dist/mistlib-native-linux-x86_64-v$version.zip" work/compat
+            native=work/compat/libmistlib.so
+          fi
+          {
+            echo "VERSION=$version"
+            echo "NATIVE=$native"
+            echo "PACKAGE=dist/tik-choco-mistlib-$version.tgz"
+          } >> "$GITHUB_ENV"
+      - name: Run three trials per pair over loopback with Chromium
+        run: >-
+          node qa/compat_matrix.mjs --baselines qa/compat/baselines.json --artifacts target/compat/artifacts
+          --dev-native "$NATIVE" --dev-package "$PACKAGE" --browser chromium --trials 3
+          --out target/compat/results/full
+      - name: Compare C, TypeScript and Rust APIs
+        if: ${{ !cancelled() && steps.artifacts.outcome == 'success' }}
+        run: >-
+          python qa/api_diff.py --dev-native "$NATIVE" --dev-package "$PACKAGE"
+          --out target/compat/results/api
+      - name: Require compatibility evidence for this candidate
+        if: ${{ !cancelled() && inputs.candidate }}
+        run: >-
+          python qa/gate.py compat --dist dist --matrix target/compat/results/full/matrix.json
+          --api target/compat/results/api/api-diff.json --commit "$GITHUB_SHA" --version "$VERSION"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: compat-full-attempt-${{ github.run_attempt }}
+          path: |
+            target/compat/results/full/matrix.json
+            target/compat/results/full/MATRIX.md
+            target/compat/results/api/
+          if-no-files-found: warn

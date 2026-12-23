@@ -16,6 +16,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[cfg(test)]
+mod tests;
+
 struct Host {
     webrtc: Arc<WasmWebRtcTransport>,
     room_id: String,
@@ -91,6 +94,18 @@ impl RelayedTransport {
     fn relayed(&self, node: &NodeId) -> bool {
         self.webrtc.get_connection_state(node) != ConnectionState::Connected
             && self.relay.carries(node)
+    }
+
+    fn active_states_with_relays(
+        &self,
+        relayed: Vec<(NodeId, ConnectionState)>,
+    ) -> Vec<(NodeId, ConnectionState)> {
+        // Match get_connection_state: a live circuit keeps the peer connected
+        // during direct retries and must only occupy one logical slot.
+        let mut states = self.webrtc.get_active_connection_states();
+        states.retain(|(id, _)| !relayed.iter().any(|(peer, _)| peer == id));
+        states.extend(relayed);
+        states
     }
 }
 
@@ -228,6 +243,9 @@ impl Transport for RelayedTransport {
     }
 
     async fn connect(&self, node: &NodeId) -> Result<()> {
+        if !self.webrtc.signaler.peer_protocol(node).can_connect() {
+            return Ok(());
+        }
         self.relay.note_connect(node);
         self.webrtc.connect(node).await
     }
@@ -281,5 +299,9 @@ impl Transport for RelayedTransport {
         let mut nodes = self.webrtc.get_connected_nodes();
         nodes.extend(self.relay.states().into_iter().map(|(node, _)| node));
         nodes
+    }
+
+    fn get_active_connection_states(&self) -> Vec<(NodeId, ConnectionState)> {
+        self.active_states_with_relays(self.relay.states())
     }
 }

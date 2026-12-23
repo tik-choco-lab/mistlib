@@ -1,5 +1,5 @@
 // Pure aggregation for connect_eval.mjs: success rates and timing percentiles per step.
-export const STEPS = ['first', 'messages', 'rejoin', 'restart', 'signaling-recovery'];
+export const STEPS = ['first', 'messages', 'rejoin', 'restart', 'signaling-recovery', 'broadcast', 'transfer'];
 
 // Nearest-rank percentile on a sorted copy; null for no samples.
 export function percentile(values, p) {

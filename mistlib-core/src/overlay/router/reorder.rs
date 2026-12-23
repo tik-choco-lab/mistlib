@@ -101,6 +101,37 @@ impl ReorderBuffer {
                 .is_some_and(|state| state.next_expected > 1)
     }
 
+    /// True when this buffer holds any state (even an empty one) for `from`.
+    pub fn has_source(&self, from: &NodeId) -> bool {
+        self.sources.contains_key(from)
+    }
+
+    /// Sources whose stream is contiguous (nothing buffered, no open gap) and
+    /// already advanced past seq 1, with the seq expected next. Sources with
+    /// buffered-but-undelivered frames are excluded: their cursor does not say
+    /// what was actually delivered.
+    pub fn contiguous_cursors(&self) -> Vec<(NodeId, u64)> {
+        self.sources
+            .iter()
+            .filter(|(_, s)| s.next_expected > 1 && s.buffered.is_empty() && s.gap_since.is_none())
+            .map(|(id, s)| (id.clone(), s.next_expected))
+            .collect()
+    }
+
+    /// Creates state for a source that has none, expecting `next_expected`
+    /// next. Returns false (and changes nothing) if the source already has state.
+    pub fn seed_cursor(&mut self, from: &NodeId, next_expected: u64) -> bool {
+        if self.sources.contains_key(from) {
+            return false;
+        }
+        let now = Instant::now();
+        self.evict_sources_if_needed(from, now);
+        let mut state = SourceState::new(now);
+        state.next_expected = next_expected;
+        self.sources.insert(from.clone(), state);
+        true
+    }
+
     /// Accepts an inbound message and returns the messages now deliverable, in order.
     pub fn accept(
         &mut self,

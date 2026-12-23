@@ -36,6 +36,7 @@ thread_local! {
 }
 
 pub fn init_storage(config: &StorageConfig) {
+    opfs::reset_directory();
     let capacity = config.max_capacity_mb * 1024 * 1024;
 
     let registry = WANT_REGISTRY.with(|r| r.clone());

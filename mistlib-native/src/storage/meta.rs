@@ -3,7 +3,9 @@
 //! limits are enforced at the API boundary (core `storage::meta` helpers);
 //! the hex `encode_meta_key` filename is filesystem-safe by construction, so
 //! no path-traversal check beyond it is needed here.
+//! `set` and `delete` return only once the change is durable on this node.
 
+use super::durable;
 use async_trait::async_trait;
 use mistlib_core::error::{MistError, Result};
 use mistlib_core::storage::meta::encode_meta_key;
@@ -18,7 +20,7 @@ pub struct NativeMetaStore {
 impl NativeMetaStore {
     pub async fn new<P: AsRef<Path>>(path: P) -> Result<Self> {
         let base_dir = path.as_ref().to_path_buf();
-        fs::create_dir_all(&base_dir)
+        durable::create_dir(&base_dir)
             .await
             .map_err(|e| MistError::Internal(format!("Failed to create meta dir: {}", e)))?;
         Ok(Self { base_dir })
@@ -32,7 +34,7 @@ impl NativeMetaStore {
 #[async_trait]
 impl MetaStore for NativeMetaStore {
     async fn set(&self, key: &str, data: &[u8]) -> Result<()> {
-        fs::write(self.key_path(key), data)
+        durable::replace(self.key_path(key), data)
             .await
             .map_err(|e| MistError::Internal(format!("Failed to write meta '{}': {}", key, e)))
     }
@@ -49,14 +51,9 @@ impl MetaStore for NativeMetaStore {
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
-        match fs::remove_file(self.key_path(key)).await {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(MistError::Internal(format!(
-                "Failed to delete meta '{}': {}",
-                key, e
-            ))),
-        }
+        durable::remove(self.key_path(key))
+            .await
+            .map_err(|e| MistError::Internal(format!("Failed to delete meta '{}': {}", key, e)))
     }
 }
 

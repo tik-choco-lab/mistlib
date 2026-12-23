@@ -1,6 +1,5 @@
 use super::{EngineState, MistEngine, RunningContext};
 use crate::signaling::MessageContent;
-use crate::transport::{NetworkEvent, NetworkEventHandler};
 use std::collections::HashSet;
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::Arc;
@@ -12,19 +11,11 @@ use tokio::sync::oneshot;
 /// cleanup to finish before starting the new session anyway.
 const CLEANUP_WAIT_TIMEOUT_MS: u64 = 5000;
 
-struct NetworkEventSender(mpsc::UnboundedSender<NetworkEvent>);
-
 struct LeaveCleanup {
     transport: Arc<dyn crate::transport::Transport>,
     network_transport: Option<Arc<dyn crate::transport::Transport>>,
     websocket_signaler: Option<Arc<dyn crate::signaling::Signaler>>,
     nodes: HashSet<crate::types::NodeId>,
-}
-
-impl NetworkEventHandler for NetworkEventSender {
-    fn on_event(&self, event: NetworkEvent) {
-        let _ = self.0.send(event);
-    }
 }
 
 impl MistEngine {
@@ -67,6 +58,11 @@ impl MistEngine {
         let cleanup = {
             let state = self.state.lock().expect("state lock poisoned");
             if let EngineState::Running(ctx) = &*state {
+                // The session's reorder buffer dies with it; keep the cursors of
+                // unbroken legacy streams for the next session of this room.
+                if let Some(overlay) = &ctx.overlay {
+                    overlay.record_continuations(&|node| ctx.peer_identity(node));
+                }
                 let mut nodes: HashSet<_> =
                     ctx.transport.get_connected_nodes().into_iter().collect();
                 if let Some(nt) = &ctx.network_transport {
@@ -130,19 +126,17 @@ impl MistEngine {
             .run_generation
             .fetch_add(1, AtomicOrdering::Relaxed)
             .wrapping_add(1);
-        let (tx, mut rx) = mpsc::unbounded_channel::<NetworkEvent>();
+        let (adapter, mut rx) = super::network_inbox(ctx.overlay.as_ref());
 
         let ctx_arc = Arc::new(ctx);
         *self.state.lock().expect("state lock poisoned") = EngineState::Running(ctx_arc.clone());
 
         if let Some(nt) = &ctx_arc.network_transport {
-            nt.start(Arc::new(NetworkEventSender(tx.clone())))
-                .await
-                .map_err(|e| e.to_string())?;
+            nt.start(adapter.clone()).await.map_err(|e| e.to_string())?;
         }
         ctx_arc
             .transport
-            .start(Arc::new(NetworkEventSender(tx)))
+            .start(adapter)
             .await
             .map_err(|e| e.to_string())?;
 

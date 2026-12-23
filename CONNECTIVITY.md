@@ -137,7 +137,7 @@ also happens across real networks was not measured.
 - Windows and macOS. Only Linux x86_64 was run.
 - Firefox, Safari, and mobile browsers. Only Chromium was run.
 - Two machines, real NAT, STUN or TURN, public Nostr relays, and the field conditions C1–C4.
-- Peers on different engine versions. These are not supported, see
+- Peers on different engine versions. These are outside the supported scope, see
   [COMPATIBILITY.md](COMPATIBILITY.md).
 - The `0.7.1` Wasm build in a browser. It is not on a current npm tag.
 - Relay outages, packet loss, and long-running sessions in this harness. The release suite
@@ -158,7 +158,7 @@ which MistLib does not change: it passes the URLs through. That was not measured
 | `turns:host:5349`, `?transport=tcp` | TLS over TCP | Not supported | No relay candidate. No TCP connection was attempted |
 | `turns:host:5349?transport=udp` | DTLS over UDP | Not supported | No relay candidate |
 
-From 0.8.0-beta.8 on, `init_with_config` and `set_config` report each URL in the unsupported rows, a
+From 0.8.0-beta.9 on, `init_with_config` and `set_config` report each URL in the unsupported rows, a
 TURN server given as an IPv6 address, and an invalid URL as a warning to the log callback, even when
 `RUST_LOG` is not set. The configuration is still accepted, because the same list may be shared with
 browser peers. Rust hosts can call `mistlib::config::ice_url_problems` before they apply a

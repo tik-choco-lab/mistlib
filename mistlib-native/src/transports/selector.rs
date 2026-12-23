@@ -95,7 +95,7 @@ pub(crate) fn legacy_media_only() -> bool {
     webrtc_media && !packet_media
 }
 
-const fn transports_for(ice_quic: bool) -> &'static [&'static str] {
+pub(crate) const fn transports_for(ice_quic: bool) -> &'static [&'static str] {
     if ice_quic {
         &[TRANSPORT_WEBRTC, TRANSPORT_ICE_QUIC_V1]
     } else {
@@ -238,9 +238,20 @@ impl LinkTable {
             .insert(node.clone(), caps);
     }
 
-    /// The link [`select_link`] chooses for `node`.
+    fn permits_ice_quic(&self, node: &NodeId) -> bool {
+        self.webrtc
+            .signaler
+            .peer_protocol(node)
+            .permits(TRANSPORT_ICE_QUIC_V1)
+    }
+
+    /// A protocol announcement can restrict, but never replace, CONNECT capabilities.
     pub(crate) fn selected_kind(&self, node: &NodeId) -> LinkKind {
-        select_link(self.local, self.remote_caps(node))
+        if self.permits_ice_quic(node) {
+            select_link(self.local, self.remote_caps(node))
+        } else {
+            LinkKind::WebRtc
+        }
     }
 
     /// The link a new connection to `node` should use: the selection rule,
@@ -344,7 +355,7 @@ impl LinkSelector {
     /// joins WebRTC's for the room-wide connection limit.
     pub(crate) fn with_ice_quic(mut self, quic: Arc<IceQuicPeers>) -> Self {
         self.links.webrtc.set_external_active(quic.active_counter());
-        let _ = self.links.webrtc.ice_quic_media.set(Arc::downgrade(&quic));
+        let _ = self.links.webrtc.ice_quic_peers.set(Arc::downgrade(&quic));
         Arc::get_mut(&mut self.links)
             .expect("links are not shared before the peer relay is attached")
             .quic = Some(quic);
@@ -407,7 +418,14 @@ impl LinkSelector {
     /// connect), which must already see the sender's capabilities.
     /// `handle_message` learns them as well; learning twice is harmless.
     pub(crate) fn observe_signaling(&self, data: &mistlib_core::signaling::SignalingData) {
-        if data.signaling_type == SignalingType::Request {
+        if data.signaling_type == SignalingType::Rejoin {
+            // The replacement key may be an old build whose Request is empty.
+            self.links
+                .remote
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&data.sender_id);
+        } else if data.signaling_type == SignalingType::Request {
             if let Some(names) = decode_connect_request_transports(&data.data) {
                 self.links.learn_remote_caps(
                     &data.sender_id,
@@ -886,6 +904,9 @@ impl Transport for LinkSelector {
     }
 
     async fn connect(&self, node: &NodeId) -> Result<()> {
+        if !self.links.webrtc.signaler.peer_protocol(node).can_connect() {
+            return Ok(());
+        }
         if let Some(relay) = self.peer_relay() {
             relay.note_connect(node);
         }
@@ -978,14 +999,9 @@ impl Transport for LinkSelector {
 impl SignalingHandler for LinkSelector {
     async fn handle_message(&self, msg: MessageContent) -> Result<()> {
         if let MessageContent::Data(data) = &msg {
+            self.observe_signaling(data);
             match data.signaling_type {
                 SignalingType::Request => {
-                    if let Some(names) = decode_connect_request_transports(&data.data) {
-                        self.links.learn_remote_caps(
-                            &data.sender_id,
-                            LinkCaps::from_names(names.iter().map(String::as_str)),
-                        );
-                    }
                     // WebRTC answers a CONNECT Request by offering; for a pair
                     // that selects ICE+QUIC, offer ICE+QUIC instead.
                     if let Some(quic) = self.quic() {
@@ -1002,7 +1018,7 @@ impl SignalingHandler for LinkSelector {
                 }
                 SignalingType::IceQuicOffer | SignalingType::IceQuicAnswer => {
                     match self.quic() {
-                        Some(quic) if ICE_QUIC_LINK_WIRED => {
+                        Some(quic) if ICE_QUIC_LINK_WIRED && self.links.permits_ice_quic(&data.sender_id) => {
                             if data.signaling_type == SignalingType::IceQuicOffer {
                                 quic.handle_offer(&data.sender_id, &data.data);
                             } else {
@@ -1149,6 +1165,32 @@ mod tests {
             panic!("expected the WebRTC link");
         };
         assert!(Arc::ptr_eq(link, &webrtc));
+    }
+
+    #[test]
+    fn rejoin_cannot_inherit_ice_quic_from_a_previous_identity() {
+        let webrtc = Arc::new(WebRtcTransport::new(
+            Arc::new(NoopSignaler),
+            NodeId("local".into()),
+        ));
+        let selector = LinkSelector::with_local_caps(webrtc, LOCAL_CAPS_ICE_QUIC);
+        let MessageContent::Data(mut request) = capability_request("peer", "local") else {
+            unreachable!()
+        };
+        selector.observe_signaling(&request);
+        assert_eq!(
+            selector.links.selected_kind(&request.sender_id),
+            LinkKind::IceQuic
+        );
+        request.signaling_type = SignalingType::Rejoin;
+        selector.observe_signaling(&request);
+        request.signaling_type = SignalingType::Request;
+        request.data.clear();
+        selector.observe_signaling(&request);
+        assert_eq!(
+            selector.links.selected_kind(&request.sender_id),
+            LinkKind::WebRtc
+        );
     }
 
     #[test]

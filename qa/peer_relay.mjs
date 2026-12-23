@@ -2,16 +2,16 @@
 // through native nodes with `peerRelay.serve`, using the unchanged public API.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { parseArgs } from 'node:util';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { browserClient, nativeClient, until } from './clients.mjs';
 import { hostPackage } from './host.mjs';
 import { startRelay } from './relay.mjs';
 
-const { values: args } = parseArgs({ options: Object.fromEntries(
-  ['native', 'package', 'browser', 'out'].map(key => [key, { type: 'string' }])) });
+const { values: args } = parseArgs({ options: { nd: { type: 'boolean' }, ...Object.fromEntries(
+  ['native', 'package', 'browser', 'out'].map(key => [key, { type: 'string' }])) } });
 for (const key of ['native', 'package', 'browser', 'out']) assert(args[key], `--${key} is required`);
 const output = resolve(args.out), logs = output.replace(/\.json$/, '') + '-logs';
 await mkdir(dirname(output), { recursive: true });
@@ -60,7 +60,7 @@ async function phase(name, action) {
   }
 }
 
-const host = await hostPackage(args.package);
+const host = await hostPackage(args.package, { unpacked: args.nd && (await stat(args.package)).isDirectory() });
 resources.add(host);
 const browserType = (await import('playwright'))[args.browser];
 
@@ -75,10 +75,18 @@ async function scenario(label, action) {
     Object.assign(client, { node });
     resources.add(client); opened.push(client);
     await client.info();
-    await client.command({ op: 'init', node, config: { iceServers: [], aoiRange: 100, peerRelay,
+    const spatial = args.nd ? { ndRooms: { [room]: { dimensions: 7, aoiRange: 5 } } } : { aoiRange: 100 };
+    await client.command({ op: 'init', node, config: { iceServers: [], ...spatial, peerRelay,
       signaling: { mode: 'nostr', nostr: { relays: [nostr.url], inviteSalt: 'relay-qa', inviteCode: nonce } } } });
     await client.command({ op: 'join', room });
-    await client.command({ op: 'position', room, position: [opened.length, 0, 0] });
+    if (args.nd) {
+      await until(() => client.events(), events => events.some(e => e.room === room && e.kind === '10'),
+        CONNECT_MS, 'joined ND relay room');
+      const accepted = await client.command({ op: 'position-nd', room, position: ndPoint(opened.length) });
+      if (kind === 'native') assert(accepted);
+    } else {
+      await client.command({ op: 'position', room, position: [opened.length, 0, 0] });
+    }
     return client;
   };
   const kill = async client => { resources.delete(client); opened.splice(opened.indexOf(client), 1); await client.close(); };
@@ -97,6 +105,37 @@ const waitEvents = (client, peer, expected, timeout = CONNECT_MS) => until(() =>
   .then(events => assert.deepEqual(events, expected, `${client.name} events for ${peer.node}`));
 const relayStats = async client => (await client.command({ op: 'stats' })).peerRelay;
 const viaOf = async (client, peer) => (await relayStats(client)).relayedPeers.find(entry => entry.id === peer.node)?.via;
+const ndPoint = last => [1, 2, 3, 4, 5, 6, last];
+
+// Change only axis seven and require both browsers to observe the same
+// transition. The relay is also a room member, so filter snapshots by ID.
+async function checkNd(room, a, z, via) {
+  // Wait for the first location refresh after the circuit came up. A new
+  // transport can deliver app messages before its first spatial update.
+  await Promise.all([[a, z], [z, a]].map(([client, peer]) =>
+    until(() => client.events(), history => {
+      const nodes = history.findLast(e => e.kind === 'aoi' && e.room === room);
+      return nodes && JSON.parse(text(nodes)).some(n => n.id === peer.node);
+    }, CONNECT_MS, 'initial ND peer in AOI')));
+  for (const last of [25, 8]) {
+    const pairs = [[a, z, last], [z, a, 3]];
+    const marks = await Promise.all(pairs.map(async ([client]) => (await client.events()).length));
+    await z.command({ op: 'position-nd', room, position: ndPoint(last) });
+    await Promise.all(pairs.map(async ([client, peer, expected], i) => {
+      await until(() => client.events(), history => {
+        const events = history.slice(marks[i]).filter(e => e.room === room);
+        const nodes = events.findLast(e => e.kind === 'aoi');
+        const neighbors = events.findLast(e => e.kind === '4');
+        if (!nodes || !neighbors) return false;
+        const point = event => JSON.parse(text(event)).find(n => n.id === peer.node)?.coordinates;
+        if (!isDeepStrictEqual(point(neighbors), ndPoint(expected))) return false;
+        return isDeepStrictEqual(point(nodes), last === 25 ? undefined : ndPoint(expected))
+          && events.some(e => e.sender === peer.node && e.kind === (last === 25 ? '6' : '5'));
+      }, CONNECT_MS, 'ND relay AOI transition');
+      assert.equal(await viaOf(client, peer), via);
+    }));
+  }
+}
 const received = async (client, prefix) => (await client.events()).filter(event => event.kind === 'raw' &&
   text(event).startsWith(prefix)).map(event => Number(text(event).slice(prefix.length).split(':')[0]));
 const send = (from, to, room, body) => from.command({ op: 'send', room, target: to.node, data: Array.from(Buffer.from(body)) });
@@ -191,6 +230,7 @@ try {
       return { connectionMs, forwardedBytes: stats.forwardedBytes };
     });
     const relayed = {};
+    if (args.nd) await phase('nd-relayed-aoi', async () => checkNd(room, a, z, (await relayOf()).node));
     await phase('relayed-performance', async () => {
       relayed.rtt = await roundTrips(room, a, z);
       relayed.storage = await storageTransfer(a, z, 0x26a50001);
@@ -256,6 +296,7 @@ try {
       const direct = { rtt: await roundTrips(room, a, z), storage: await storageTransfer(a, z, 0x26a50002) };
       return { upgradeMs, messages: sends.length, direct };
     });
+    if (args.nd) await phase('nd-direct-aoi', async () => checkNd(room, a, z, undefined));
     await phase('relayed-after-direct-lost', async () => {
       const before = await peerEvents(a, z);
       // Break the established pair the way a network change would.

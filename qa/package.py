@@ -209,11 +209,15 @@ def check_readme_versions(directory, expected, *, update=False):
             updates[path] = README_PIN.sub(lambda match: match[1] + expected, text)
         elif found != {expected}:
             raise ValueError(f"{name}: pins {', '.join(sorted(found))}; expected {expected}")
+        for match in _DEVELOP_LINK.finditer(text):
+            raise ValueError(f"{name}: {match[0]} points at unreleased develop; link to main or a release tag")
 
     for path, text in updates.items():
         path.write_bytes(text.encode("utf-8"))
 
 
+# Users and agents read the released documents; develop can describe behavior no release has.
+_DEVELOP_LINK = re.compile(r"https://github\.com/tik-choco-lab/mistlib/(?:blob|tree)/develop\b[^\s)]*")
 _SKILL_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _MARKDOWN_LINK = re.compile(r"\[[^\]]*\]\(([^()\s]+)\)")
 _SEMVER = re.compile(r"(?<![\w.])v?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?![\w-]|\.[0-9])")

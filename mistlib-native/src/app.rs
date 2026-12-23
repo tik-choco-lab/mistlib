@@ -8,6 +8,7 @@ use crate::engine::*;
 use mistlib_core::action::OverlayAction;
 use mistlib_core::config::Config;
 use mistlib_core::layers::L0Engine;
+use mistlib_core::signaling::Signaler;
 use mistlib_core::transport::Transport;
 use mistlib_core::types::{ConnectionState, DeliveryMethod, NodeId};
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
@@ -321,6 +322,7 @@ fn config_from_json(data: &str) -> Option<Config> {
         }
     }
 
+    config.validate_nd_rooms().ok()?;
     config.validate_signaling().then_some(config)
 }
 
@@ -375,12 +377,29 @@ pub fn update_position(x: f32, y: f32, z: f32) {
 
 /// Room-scoped `update_position`: only `room_id`'s session sees it.
 pub fn update_position_in_room(room_id: String, x: f32, y: f32, z: f32) {
+    if ENGINE
+        .get_session_sync(&room_id)
+        .is_some_and(|ctx| ctx.nd().is_some())
+    {
+        return;
+    }
     {
         let mut cache = POSITION_CACHE_BY_ROOM.lock().unwrap();
         cache.insert(room_id, PositionUpdate { x, y, z });
     }
 
     ensure_position_worker();
+}
+
+/// Validate and coalesce on the session itself so a leave/rejoin cannot
+/// deliver a pending array to another room or another generation.
+pub fn update_position_nd_in_room(room_id: &str, coordinates: &[f32]) -> bool {
+    crate::layers::native_l0::joined_session(room_id).is_some_and(|ctx| {
+        !ctx.cancel.is_cancelled()
+            && ctx
+                .nd()
+                .is_some_and(|nd| nd.update_position(coordinates).is_ok())
+    })
 }
 
 pub fn on_connected(node_id: NodeId) {
@@ -799,6 +818,9 @@ async fn position_worker() {
 
         if let Some(update) = roomless_update {
             for (_, ctx) in &sessions {
+                if ctx.nd().is_some() {
+                    continue;
+                }
                 if let Some(l1) = ctx.l1_transport.as_ref() {
                     l1.update_position(update.x, update.y, update.z);
                 }
@@ -807,6 +829,9 @@ async fn position_worker() {
 
         for (room_id, update) in per_room_updates {
             if let Some((_, ctx)) = sessions.iter().find(|(id, _)| *id == room_id) {
+                if ctx.nd().is_some() {
+                    continue;
+                }
                 if let Some(l1) = ctx.l1_transport.as_ref() {
                     l1.update_position(update.x, update.y, update.z);
                 }
@@ -825,6 +850,22 @@ pub fn get_stats() -> String {
     let cached = STATS_CACHE.lock().unwrap().clone();
     let mut stats: serde_json::Value =
         serde_json::from_str(&cached).unwrap_or_else(|_| serde_json::json!({}));
+    use crate::transports::selector;
+    let sessions = ENGINE.sessions.read().unwrap().clone();
+    let mut incompatible = Vec::new();
+    for (room, ctx) in &sessions {
+        if let Some(peers) = ctx.bootstrap_signaler.as_ref().and_then(|s| s.protocols()) {
+            incompatible.extend(peers.incompatible_peers(room));
+        }
+    }
+    // The process-wide transport switch is set when the first session is built.
+    let transports = if sessions.is_empty() {
+        let enabled = ENGINE.config.lock().unwrap().webrtc.ice_quic;
+        selector::transports_for(enabled && !selector::legacy_media_only())
+    } else {
+        selector::announced_transports()
+    };
+    stats["protocol"] = mistlib_core::protocol::diagnostics(transports, incompatible);
     stats["storage"] =
         serde_json::to_value(mistlib_core::storage::telemetry::STORAGE_COUNTERS.snapshot())
             .unwrap();

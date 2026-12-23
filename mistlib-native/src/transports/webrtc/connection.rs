@@ -79,7 +79,11 @@ impl WebRtcTransport {
             send_tx,
         });
 
-        peer.unordered_capability.set_local(true);
+        peer.unordered_capability.set_local(
+            self.signaler
+                .peer_protocol(&remote_id)
+                .permits(mistlib_core::protocol::RELIABLE_UNORDERED_V1),
+        );
         let event_tx = self.spawn_event_forwarder(cancel_token.clone());
 
         let media_tx = self.media_tx.clone();

@@ -45,6 +45,12 @@ pub(super) struct FlatConfig {
     connection_mode: Option<String>,
     node_list_exchange_mode: Option<String>,
     peer_relay: Option<super::PeerRelayConfig>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::nd::optional_rooms"
+    )]
+    nd_rooms: Option<std::collections::BTreeMap<String, super::NdRoomConfig>>,
 }
 
 impl FlatConfig {
@@ -85,6 +91,7 @@ impl FlatConfig {
             connection_mode: Some(c.dnve.connection_mode.as_str().to_owned()),
             node_list_exchange_mode: Some(c.dnve.node_list_exchange_mode.as_str().to_owned()),
             peer_relay: Some(c.peer_relay.clone()),
+            nd_rooms: (!c.nd_rooms.is_empty()).then(|| c.nd_rooms.clone()),
         }
     }
 
@@ -213,6 +220,9 @@ impl FlatConfig {
         if let Some(v) = self.peer_relay {
             v.validate()?;
             c.peer_relay = v;
+        }
+        if let Some(rooms) = self.nd_rooms {
+            c.nd_rooms = rooms;
         }
         c.normalize_legacy_signaling();
         Ok(())

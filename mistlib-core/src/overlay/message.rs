@@ -10,6 +10,9 @@ pub const OVERLAY_MSG_PING: u32 = 3;
 pub const OVERLAY_MSG_PONG: u32 = 4;
 /// 旧 NodeList mode の位置更新メッセージ。現在の送信側は self を含む NodeList を使う。
 pub const OVERLAY_MSG_POSITION: u32 = 5;
+/// ND v1 is hop-local. These types never carry application data.
+pub const OVERLAY_MSG_ND_POSITION: u32 = u32::from_le_bytes(*b"NDP1");
+pub const OVERLAY_MSG_ND_LIST: u32 = u32::from_le_bytes(*b"NDL1");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverlayMessage {
@@ -18,16 +21,24 @@ pub struct OverlayMessage {
 }
 
 impl OverlayMessage {
-    pub fn is_internal_control(&self) -> bool {
+    pub fn is_nd_control(&self) -> bool {
         matches!(
             self.message_type,
-            OVERLAY_MSG_HEARTBEAT
-                | OVERLAY_MSG_REQUEST_NODE_LIST
-                | OVERLAY_MSG_NODE_LIST
-                | OVERLAY_MSG_PING
-                | OVERLAY_MSG_PONG
-                | OVERLAY_MSG_POSITION
+            OVERLAY_MSG_ND_POSITION | OVERLAY_MSG_ND_LIST
         )
+    }
+
+    pub fn is_internal_control(&self) -> bool {
+        self.is_nd_control()
+            || matches!(
+                self.message_type,
+                OVERLAY_MSG_HEARTBEAT
+                    | OVERLAY_MSG_REQUEST_NODE_LIST
+                    | OVERLAY_MSG_NODE_LIST
+                    | OVERLAY_MSG_PING
+                    | OVERLAY_MSG_PONG
+                    | OVERLAY_MSG_POSITION
+            )
     }
 }
 
@@ -45,6 +56,10 @@ pub struct OverlayEnvelope {
 }
 
 impl OverlayEnvelope {
+    pub fn is_nd_control(&self) -> bool {
+        matches!(&self.content, MessageContent::Overlay(msg) if msg.is_nd_control())
+    }
+
     pub fn new(from: NodeId, to: NodeId, hop_count: u32, content: MessageContent) -> Self {
         Self {
             from,
@@ -101,6 +116,8 @@ mod tests {
             OVERLAY_MSG_PING,
             OVERLAY_MSG_PONG,
             OVERLAY_MSG_POSITION,
+            OVERLAY_MSG_ND_POSITION,
+            OVERLAY_MSG_ND_LIST,
         ] {
             assert!(OverlayMessage {
                 message_type,

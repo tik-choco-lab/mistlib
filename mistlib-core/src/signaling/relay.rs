@@ -48,12 +48,20 @@ impl RoutedSignaler {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl Signaler for RoutedSignaler {
+    fn protocols(&self) -> Option<&crate::protocol::PeerProtocols> {
+        self.bootstrap.protocols()
+    }
+
     fn has_overlay_route(&self, peer: &NodeId) -> bool {
         self.overlay.has_signaling_route(peer)
     }
     async fn send_signaling(&self, to: &NodeId, msg: MessageContent) -> crate::error::Result<()> {
         if to.is_server() || to.is_broadcast() {
             return self.bootstrap.send_signaling(to, msg).await;
+        }
+
+        if !self.peer_protocol(to).can_connect() {
+            return Err(crate::error::MistError::RouteNotFound(to.clone()));
         }
 
         // A learned multi-hop route is hearsay: after `to` restarts, two
@@ -146,6 +154,10 @@ impl Signaler for RoutedSignaler {
         self.bootstrap.resolve_peer_key(peer).await;
     }
 
+    async fn request_discovery_keys(&self, preferred: &[u64]) {
+        self.bootstrap.request_discovery_keys(preferred).await;
+    }
+
     async fn reset_session_with_reason(&self, reason: &str) -> crate::error::Result<()> {
         // Identity rotation does not change a known peer's bootstrap ingress.
         // Clearing this on a no-rotation recovery strands subsequent nudges in
@@ -197,6 +209,9 @@ impl RoutedSignalingHandler {
 impl SignalingHandler for RoutedSignalingHandler {
     async fn handle_message(&self, msg: MessageContent) -> crate::error::Result<()> {
         if let MessageContent::Data(data) = &msg {
+            if !self.routes.peer_protocol(&data.sender_id).can_connect() {
+                return Ok(());
+            }
             self.routes.remember_route(&data.sender_id, self.ingress);
             // Confirmed negotiation traffic refreshes both ingresses. Discovery
             // alone must not complete the exchange that delivers our identity.

@@ -50,6 +50,8 @@ pub struct SessionCtx {
     pub(crate) node_store: Arc<StdMutex<NodeStore>>,
     pub(crate) aoi_nodes: Arc<StdMutex<HashSet<NodeId>>>,
     pub(crate) connection_loss: mistlib_core::events::ConnectionLossTracker,
+    /// See [`Self::lock_inbound_delivery`].
+    pub(crate) inbound_delivery: StdMutex<()>,
     /// Cancels this session's background loops (AOI/neighbor + overlay tick,
     /// the network event pump, and the signaling loop) without touching any
     /// other active session. Cancelled once, from `leave_room`/`leave_room_id`.
@@ -125,8 +127,39 @@ impl P2pSignalingDispatcher {
 }
 
 impl SessionCtx {
+    /// `(signaling pubkey, is_legacy)` for `node`, from this room's bootstrap
+    /// signaler (Nostr only). `None` disables the legacy stream continuation.
+    pub(crate) fn peer_identity(&self, node: &NodeId) -> Option<(String, bool)> {
+        self.bootstrap_signaler
+            .as_ref()?
+            .protocols()?
+            .identity(node)
+    }
+
+    /// Hold from releasing frames out of the reorder buffer until all of them are dispatched.
+    /// The network event pump and the periodic flush run on different tasks, and the buffer's
+    /// own lock only covers the release: without this, a frame that arrives while a flushed gap
+    /// is still being dispatched overtakes the rest of it. Never hold it across an `.await`.
+    pub(crate) fn lock_inbound_delivery(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.inbound_delivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Records the unbroken legacy inbound streams of this session for the
+    /// room's next session. Call at teardown, before the signaler is closed.
+    pub(crate) fn record_stream_continuations(&self) {
+        if let Some(overlay) = &self.overlay {
+            overlay.record_continuations(&|node| self.peer_identity(node));
+        }
+    }
+
+    pub(crate) fn nd(&self) -> Option<&mistlib_core::overlay::nd::NdStrategy> {
+        self.overlay.as_ref()?.nd().map(Arc::as_ref)
+    }
+
     pub(crate) fn ensure_node_registered(&self, node_id: &NodeId) {
-        if node_id.is_server() {
+        if node_id.is_server() || self.nd().is_some() {
             return;
         }
         let mut store = self.node_store.lock().unwrap();
@@ -282,13 +315,23 @@ impl MistEngine {
     }
 
     /// Picks which active session a roomless unicast send to `target` should
-    /// go through: the first (in join order) whose node store already knows
-    /// about `target`, falling back to the first joined session (SPEC-15
+    /// go through: the first (in join order) whose node store or ND router
+    /// knows `target`, falling back to the first joined session (SPEC-15
     /// rule 5).
     pub async fn resolve_unicast_session(&self, target: &NodeId) -> Option<Arc<SessionCtx>> {
         let sessions = self.sessions_snapshot().await;
         for (_, ctx) in &sessions {
-            if ctx.node_store.lock().unwrap().nodes.contains_key(target) {
+            let known = if let Some(router) = ctx.overlay.as_ref().filter(|ov| ov.nd().is_some()) {
+                router
+                    .routing_table
+                    .lock()
+                    .unwrap()
+                    .get_next_hop(target)
+                    .is_some()
+            } else {
+                ctx.node_store.lock().unwrap().nodes.contains_key(target)
+            };
+            if known {
                 return Some(ctx.clone());
             }
         }

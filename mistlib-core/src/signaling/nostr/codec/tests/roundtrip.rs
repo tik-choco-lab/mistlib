@@ -256,3 +256,36 @@ fn zero_message_sequence_is_rejected() {
             .is_err()
     );
 }
+
+#[test]
+fn protocol_discovery_uses_the_unmodified_legacy_reader() {
+    use crate::protocol::Announcement;
+    let (_, codec, crypto) = config();
+    let identity = TemporarySignalingIdentity::generate();
+    for transports in [&[][..], &["webrtc", "iq1"][..]] {
+        let local = Announcement::local(transports);
+        let event = build_discovery_event_with_protocol(
+            &codec,
+            &crypto,
+            &identity,
+            "room",
+            Some(7),
+            transports,
+            Some(&local),
+        )
+        .unwrap();
+        let frame = event_frame_json(&event).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&frame).unwrap();
+        let mut wire: NostrEvent = serde_json::from_value(value[1].clone()).unwrap();
+        // The discovery decoder still knows only the pre-mistproto fields.
+        let decoded = decode_discovery_event(&codec, &crypto, &wire, "room").unwrap();
+        assert_eq!(decoded.signaling_pubkey, identity.public_key);
+        assert_eq!(decoded.joined_at, Some(7));
+        assert_eq!(decoded.transports, transports);
+        assert_eq!(Announcement::from_tags(&wire.tags), Some(local));
+        // Removing the announcement without re-signing must invalidate the event.
+        wire.tags.pop();
+        wire.refresh_id();
+        assert!(decode_discovery_event(&codec, &crypto, &wire, "room").is_err());
+    }
+}

@@ -200,6 +200,19 @@ class ReadmeVersionTest(unittest.TestCase):
                 check_readme_versions(directory, "0.8.0-beta.7", update=True)
             self.assertEqual((directory / "README.md").read_text(encoding="utf-8"), pinned)
 
+    def test_public_documents_must_not_link_to_develop(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            self.write(directory, "0.8.0-beta.6")
+            llms = directory / "llms.txt"
+            llms.write_text(llms.read_text(encoding="utf-8") +
+                            "\n[API](https://github.com/tik-choco-lab/mistlib/blob/develop/README.md#api)\n",
+                            encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"llms\.txt: .*blob/develop/README\.md#api points at unreleased"):
+                check_readme_versions(directory, "0.8.0-beta.6")
+            llms.write_text(llms.read_text(encoding="utf-8").replace("/blob/develop/", "/blob/main/"), encoding="utf-8")
+            check_readme_versions(directory, "0.8.0-beta.6")
+
 
 class SkillTest(unittest.TestCase):
     SKILL = ("---\nname: demo\ndescription: Use when testing the skill checks.\n---\n\n# Demo\n\n"

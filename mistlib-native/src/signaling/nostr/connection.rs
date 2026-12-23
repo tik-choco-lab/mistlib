@@ -19,9 +19,10 @@ use tokio::time::Instant;
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
 use tokio_util::sync::CancellationToken;
 
-/// Per-attempt deadline used by the reconnect supervisor of an already-opened
-/// relay (`spawn_relay_supervisor`). The initial connection uses the bounded
-/// retry schedule below instead.
+/// Per-attempt deadline of background reconnects: the supervisor of an
+/// already-opened relay (`spawn_relay_supervisor`) and a join retried after it
+/// failed (`connect_once`). The initial connection uses the bounded retry
+/// schedule below instead.
 pub(super) const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Deadline of one initial connection attempt (TCP + TLS + WebSocket upgrade).
@@ -42,6 +43,16 @@ pub(super) const RELAY_CONNECT_MAX_ATTEMPTS: u32 = 4;
 const RELAY_CONNECT_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
 /// Do not start an attempt that would have less time than this to finish.
 const RELAY_CONNECT_MIN_ATTEMPT: Duration = Duration::from_secs(1);
+
+/// How often one relay is tried while a connection stage runs.
+#[derive(Clone, Copy)]
+enum RelayAttempts {
+    Single(Duration),
+    /// The schedule of [`next_initial_attempt`].
+    Burst,
+}
+
+const LOCAL_ATTEMPT: RelayAttempts = RelayAttempts::Single(RELAY_CONNECT_ATTEMPT_TIMEOUT);
 
 type RelayStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -193,6 +204,23 @@ impl NostrSignaler {
         &self,
         incoming_tx: mpsc::Sender<MessageContent>,
     ) -> crate::error::Result<()> {
+        self.connect_stages(incoming_tx, true).await
+    }
+
+    /// One attempt per relay, without the initial retry burst. For callers
+    /// that repeat the whole connection on their own backoff.
+    pub(crate) async fn connect_once(
+        &self,
+        incoming_tx: mpsc::Sender<MessageContent>,
+    ) -> crate::error::Result<()> {
+        self.connect_stages(incoming_tx, false).await
+    }
+
+    async fn connect_stages(
+        &self,
+        incoming_tx: mpsc::Sender<MessageContent>,
+        retry_remote: bool,
+    ) -> crate::error::Result<()> {
         *self.retry_incoming.lock().await = Some(incoming_tx.clone());
         let cancel = CancellationToken::new();
         {
@@ -210,10 +238,11 @@ impl NostrSignaler {
         };
         // Loopback relays in the local-first stages get a single attempt so a
         // dead local relay falls back to the remote stage without delay; the
-        // remote stage retries (see `connect_relay_with_retry`).
+        // remote stage retries (see `connect_relay_with_retry`) or, without
+        // `retry_remote`, gets one attempt with the longer background deadline.
         if !local.is_empty()
             && self
-                .connect_relay_set(&local, &incoming_tx, &cancel, false)
+                .connect_relay_set(&local, &incoming_tx, &cancel, LOCAL_ATTEMPT)
                 .await
         {
             return Ok(());
@@ -240,7 +269,7 @@ impl NostrSignaler {
             let (listed_local, others) = split_local_relays(remaining);
             if !listed_local.is_empty()
                 && self
-                    .connect_relay_set(&listed_local, &incoming_tx, &cancel, false)
+                    .connect_relay_set(&listed_local, &incoming_tx, &cancel, LOCAL_ATTEMPT)
                     .await
             {
                 return Ok(());
@@ -250,8 +279,13 @@ impl NostrSignaler {
             }
             remaining = others;
         }
+        let remote = if retry_remote {
+            RelayAttempts::Burst
+        } else {
+            RelayAttempts::Single(RELAY_CONNECT_TIMEOUT)
+        };
         if self
-            .connect_relay_set(&remaining, &incoming_tx, &cancel, true)
+            .connect_relay_set(&remaining, &incoming_tx, &cancel, remote)
             .await
         {
             Ok(())
@@ -266,8 +300,8 @@ impl NostrSignaler {
         )
     }
 
-    /// Opens every relay of one stage in parallel. With `retry`, each relay
-    /// follows the bounded schedule of [`next_initial_attempt`]; a relay stops
+    /// Opens every relay of one stage in parallel. With
+    /// [`RelayAttempts::Burst`], each relay follows the bounded schedule of [`next_initial_attempt`]; a relay stops
     /// retrying (after its in-flight attempt) once another relay of the set
     /// has opened, so one dead relay does not hold the join open for the
     /// whole budget.
@@ -276,7 +310,7 @@ impl NostrSignaler {
         relays: &[String],
         incoming_tx: &mpsc::Sender<MessageContent>,
         cancel: &CancellationToken,
-        retry: bool,
+        attempts: RelayAttempts,
     ) -> bool {
         let any_connected = CancellationToken::new();
         let results = join_all(relays.iter().map(|relay| {
@@ -288,7 +322,7 @@ impl NostrSignaler {
                     biased;
                     _ = cancel.cancelled() => return false,
                     result = self.connect_relay_with_retry(
-                        relay, incoming_tx.clone(), cancel.clone(), retry, &any_connected,
+                        relay, incoming_tx.clone(), cancel.clone(), attempts, &any_connected,
                     ) => result,
                 };
                 match result {
@@ -320,12 +354,15 @@ impl NostrSignaler {
         relay: &str,
         incoming_tx: mpsc::Sender<MessageContent>,
         cancel: CancellationToken,
-        retry: bool,
+        mode: RelayAttempts,
         any_connected: &CancellationToken,
     ) -> crate::error::Result<oneshot::Receiver<()>> {
         let started = Instant::now();
         let mut attempts = 0;
-        let mut attempt_timeout = RELAY_CONNECT_ATTEMPT_TIMEOUT;
+        let (retry, mut attempt_timeout) = match mode {
+            RelayAttempts::Single(timeout) => (false, timeout),
+            RelayAttempts::Burst => (true, RELAY_CONNECT_ATTEMPT_TIMEOUT),
+        };
         loop {
             attempts += 1;
             let failure = match self.open_relay(relay, attempt_timeout, &cancel).await {

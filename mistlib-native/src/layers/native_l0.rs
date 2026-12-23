@@ -1,6 +1,7 @@
 pub(crate) mod init;
 mod room;
 mod storage;
+pub(crate) use room::joined_session;
 
 use crate::engine::ENGINE;
 use async_trait::async_trait;

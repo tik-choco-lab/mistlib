@@ -20,7 +20,12 @@ export async function startRelay() {
   const send = (socket, value) => {
     if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(value));
   };
+  // Clients that connect to `${url}/<name>` can have the events from one of them
+  // to another held back, to delay or prevent a single pair's connection.
+  const names = new Map(), authors = new Map(), held = new Map();
   const deliver = (socket, subscription, event) => {
+    const queue = held.get(`${authors.get(event.pubkey)}>${names.get(socket)}`);
+    if (queue) return queue.push([socket, subscription, event]);
     setTimeout(() => {
       if (faults.offline) return;
       send(socket, ['EVENT', subscription, event]);
@@ -28,10 +33,11 @@ export async function startRelay() {
       if (faults.duplicate) send(socket, ['EVENT', subscription, event]);
     }, faults.delayMs);
   };
-  server.on('connection', socket => {
+  server.on('connection', (socket, request) => {
     if (faults.offline) return socket.terminate();
+    names.set(socket, request.url.slice(1));
     subscribers.set(socket, new Map());
-    socket.on('close', () => subscribers.delete(socket));
+    socket.on('close', () => { subscribers.delete(socket); names.delete(socket); });
     socket.on('error', () => {});
     socket.on('message', bytes => {
       let message;
@@ -49,6 +55,7 @@ export async function startRelay() {
       } else if (message[0] === 'EVENT') {
         const event = message[1];
         counts.events++;
+        authors.set(event.pubkey, names.get(socket));
         send(socket, ['OK', event.id, true, '']);
         if (faults.dropNextEvent) {
           faults.dropNextEvent = false;
@@ -71,6 +78,12 @@ export async function startRelay() {
   return {
     url: `ws://127.0.0.1:${server.address().port}`,
     faults, counts,
+    hold(from, to) { if (!held.has(`${from}>${to}`)) held.set(`${from}>${to}`, []); },
+    release(from, to, { discard = false } = {}) {
+      const queue = held.get(`${from}>${to}`) ?? [];
+      held.delete(`${from}>${to}`);
+      if (!discard) for (const entry of queue) deliver(...entry);
+    },
     outage() {
       faults.offline = true;
       for (const socket of server.clients) { counts.disconnected++; socket.terminate(); }

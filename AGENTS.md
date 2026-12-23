@@ -51,9 +51,10 @@ show behavior on real networks, behind NAT or in the Unity Editor. Do not report
 ## Changing versions or public documents
 
 This repository is synced from a private development repository. The sync replaces the
-documents, `skills/`, `.github/` and `qa/`. A change made only here is reported by the next sync,
-and the maintainers carry it upstream before they release. Keep such changes small and say so in
-the pull request.
+documents, `skills/`, `.github/`, `qa/` and the crates. A change made only here is not lost: the
+next sync stops until the maintainers merge it into the development repository with a tool that
+maps each public path to its source. Keep such changes small and say so in the pull
+request.
 
 When a version changes, update COMPATIBILITY.md, the three READMEs, `llms.txt` and `skills/` in
 the same commit, then run `python qa/package.py readme-version` and

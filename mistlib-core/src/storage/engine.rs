@@ -586,8 +586,16 @@ impl<B: BlockStore, P: PeerResolver> StorageEngine<B, P> {
 
     async fn resolve_or_fetch(&self, cid: &str, codec: u64) -> Result<Vec<u8>> {
         if let Some(data) = self.store.load_block(cid).await? {
-            self.manager.lock().unwrap().touch(cid);
-            return Ok(data);
+            // A local block can be damaged (disk error, or a power cut during a write of an older
+            // version). Never return it as content; fetching it again also repairs the copy.
+            if self.store.compute_cid(&data, codec).await? == cid {
+                self.manager.lock().unwrap().touch(cid);
+                return Ok(data);
+            }
+            warn!(
+                "StorageEngine: local block {} is damaged; trying peers",
+                cid
+            );
         }
         let data = self
             .resolver

@@ -2,7 +2,6 @@ use crate::engine::{SessionCtx, ENGINE};
 use crate::signaling::{BootstrapSignaler, NostrSignaler, WebSocketSignaler};
 use crate::transports::{LinkSelector, WebRtcTransport};
 use mistlib_core::config::{Config, SignalingMode};
-use mistlib_core::overlay::dnve3::strategy::DNVE3Strategy;
 use mistlib_core::overlay::node_store::NodeStore;
 use mistlib_core::overlay::OverlayRouter;
 use mistlib_core::overlay::OverlayTransport;
@@ -45,13 +44,20 @@ fn set_signaling_url(url: String) {
 /// overlay/DNVE3, node store) but does not start or announce it. The caller
 /// (`room::join_room`) inserts the result into the session registry and then
 /// starts it before reporting ROOM_JOINED and running the network pump.
-pub(super) async fn build_session_context(room_id: String, local_id: NodeId) -> Arc<SessionCtx> {
+pub(super) async fn build_session_context(
+    room_id: String,
+    local_id: NodeId,
+) -> mistlib_core::Result<Arc<SessionCtx>> {
     let config = ENGINE.config.lock().unwrap().clone();
     let node_store = Arc::new(StdMutex::new(NodeStore::new()));
 
-    let signaler = build_signaler(&config, &local_id);
     let (overlay_transport, router) =
-        build_overlay_transport(&config, &local_id, &node_store, room_id.clone());
+        build_overlay_transport(&config, &local_id, &node_store, room_id.clone())?;
+    let signaler = build_signaler(
+        &config,
+        &local_id,
+        router.nd().map(|nd| nd.protocol_features()),
+    );
     let routed_signaler = Arc::new(RoutedSignaler::new(
         signaler.clone() as Arc<dyn Signaler>,
         overlay_transport.clone(),
@@ -99,6 +105,9 @@ pub(super) async fn build_session_context(room_id: String, local_id: NodeId) -> 
         }
     }
     let link_selector = Arc::new(link_selector);
+    if let Some(nd) = router.nd() {
+        nd.bind_session(&signaler, link_selector.clone());
+    }
     let ws_signaling_handler = Arc::new(RoutedSignalingHandler::new(
         routed_signaler.clone(),
         link_selector.clone() as Arc<dyn SignalingHandler>,
@@ -111,12 +120,7 @@ pub(super) async fn build_session_context(room_id: String, local_id: NodeId) -> 
     ));
     let l1 = build_l1_transport(&overlay_transport, &node_store, &local_id, room_id.clone());
 
-    // Storage is a process-wide singleton shared by every room (SPEC-15 rule
-    // 8, blocks are content-addressed so sharing is correct dedup); the
-    // OnceCell guard inside makes repeat calls (one per room join) a cheap no-op.
-    init_storage(&config).await;
-
-    Arc::new(SessionCtx {
+    Ok(Arc::new(SessionCtx {
         room_id,
         transport: overlay_transport.clone(),
         link_selector: Some(link_selector),
@@ -132,11 +136,16 @@ pub(super) async fn build_session_context(room_id: String, local_id: NodeId) -> 
         node_store,
         aoi_nodes: Arc::new(StdMutex::new(std::collections::HashSet::new())),
         connection_loss: Default::default(),
+        inbound_delivery: Default::default(),
         cancel: CancellationToken::new(),
-    })
+    }))
 }
 
-fn build_signaler(config: &Config, local_id: &NodeId) -> Arc<BootstrapSignaler> {
+fn build_signaler(
+    config: &Config,
+    local_id: &NodeId,
+    nd_features: Option<[String; 2]>,
+) -> Arc<BootstrapSignaler> {
     match config.signaling.mode {
         SignalingMode::WebSocket => Arc::new(BootstrapSignaler::WebSocket(Arc::new(
             WebSocketSignaler::new(&config.signaling_url),
@@ -149,6 +158,7 @@ fn build_signaler(config: &Config, local_id: &NodeId) -> Arc<BootstrapSignaler> 
                 .expect("Nostr signaling mode requires validated Nostr config");
             Arc::new(BootstrapSignaler::Nostr(Arc::new(
                 NostrSignaler::new(local_id.clone(), nostr_config)
+                    .with_nd_features(nd_features)
                     .with_local_relay_preference(config.signaling.mode == SignalingMode::NostrAuto)
                     .with_respond_to_all(config.peer_relay.serve),
             )))
@@ -220,21 +230,15 @@ fn build_overlay_transport(
     local_id: &NodeId,
     node_store: &Arc<StdMutex<NodeStore>>,
     room_id: String,
-) -> (Arc<OverlayTransport>, Arc<OverlayRouter>) {
-    let mut router = OverlayRouter::new(config, node_store.clone(), local_id.clone());
-    router.add_strategy(Arc::new(DNVE3Strategy::new(
-        config,
-        node_store.clone(),
-        local_id.clone(),
-        router.routing_table.clone(),
-    )));
+) -> mistlib_core::Result<(Arc<OverlayTransport>, Arc<OverlayRouter>)> {
+    let router = OverlayRouter::for_room(config, node_store.clone(), local_id.clone(), &room_id)?;
     let router_arc = Arc::new(router);
 
     let transport = Arc::new(OverlayTransport {
         router: router_arc.clone(),
         action_handler: Arc::new(SessionActionHandler { room_id }),
     });
-    (transport, router_arc)
+    Ok((transport, router_arc))
 }
 
 fn build_l1_transport(
@@ -249,8 +253,4 @@ fn build_l1_transport(
         local_id.clone(),
         room_id,
     ))
-}
-
-async fn init_storage(config: &Config) {
-    crate::storage::init_storage(&config.storage, None).await;
 }

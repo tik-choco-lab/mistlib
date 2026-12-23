@@ -1,13 +1,17 @@
 # Compatibility
 
 Which MistLib packages work together, and what each combination was checked against. Last
-reviewed on 2026-12-12.
+reviewed on 2026-12-23.
 
 ## The rule
 
-Every peer in a room must load the **same engine version**. The Unity wrappers require an exact
-engine version, and the wire protocol may change between releases. Mixing versions, such as 0.7.x
-with 0.8.x, has not been tested and is not supported.
+Only peers that load the **same engine version** are supported. The Unity wrappers require an
+exact engine version, and the wire protocol may change between releases. Mixed versions, such as
+0.7.x with 0.8.x, are outside the supported scope: some combinations have connected in individual
+checks, but no mixed combination is guaranteed to connect or to stay compatible. Such checks are
+recorded separately, per combination, by the project that ran them (for example the
+[mistlib-examples compatibility record](https://github.com/tik-choco-lab/mistlib-examples/blob/develop/COMPATIBILITY.md)),
+and are not part of the supported scope.
 
 Check the loaded engine with `get_version()` (Wasm, native C ABI), or with your wrapper's version
 query, on every peer before you debug discovery or NAT.
@@ -31,17 +35,41 @@ A project that already pins `@tik-choco/mistlib@0.7.3` fails to add it with npm 
 `@tik-choco/mistlib-web@0.3.1-beta.7` with `@tik-choco/mistlib@0.8.0-beta.6`, or let npm pick the
 0.7.1 engine. No `@tik-choco/mistlib-web` release requires 0.8.0-beta.7 yet.
 
-### Next beta: 0.8.0-beta.8
+### Next beta: 0.8.0-beta.9
 
-`0.8.0-beta.8` is the version the crates, the READMEs and the agent skill in this checkout name.
-Until `npm view @tik-choco/mistlib@0.8.0-beta.8 version` prints it, it is a release candidate: the npm
-and jsDelivr pins and the release link in those files do not resolve yet. Compared with
-0.8.0-beta.7 it falls back to the last good relay list when fetching the list fails, and warns about
-ICE server URLs that native peers cannot use.
+The next beta is `0.8.0-beta.9`. `0.8.0-beta.8` was a development version and was never published,
+so the published betas go from `0.8.0-beta.7` to `0.8.0-beta.9`. Until
+`npm view @tik-choco/mistlib@0.8.0-beta.9 version` prints it, it is a release candidate: npm and
+jsDelivr pins and release links that name it do not resolve yet. Compared with 0.8.0-beta.7 it
+falls back to the last good relay list when fetching the list fails, and warns about ICE server
+URLs that native peers cannot use.
 
-It is planned together with `@tik-choco/mistlib-web@0.3.1-beta.8`, which has to require exactly
-`@tik-choco/mistlib` 0.8.0-beta.8. Check it with
-`npm view @tik-choco/mistlib-web@0.3.1-beta.8 peerDependencies` before you install the two together.
+These changes since 0.8.0-beta.7 do not cover the same builds. "Native" is the native libraries,
+which Unity and Python wrappers load once they move to this version. "Wasm" is the npm package, the
+CDN files and the Wasm bundle.
+
+| Change in 0.8.0-beta.9 | Native | Wasm |
+| --- | --- | --- |
+| Recovery when no Nostr relay can be reached at first, for example because the relay starts later | Yes. After `RoomJoinFailed` the engine keeps retrying in the background, at most about 36 seconds apart, and reports `RoomJoined` when it succeeds. Leave the room to stop it. Configuration errors are not retried | **No.** The join fails as before. The app has to call `join_room` or `join_room_async` again |
+| Synchronizing stored blocks and metadata to disk before a write reports success | Yes. On Linux and macOS the file and its directory entry are synchronized. On Windows only the file contents are; the rename is not waited for | **No.** A write succeeds when the browser closes the file in the Origin Private File System. Whether it survives a power cut depends on the browser |
+| Detecting a damaged local block and fetching it again | Yes | Yes |
+| Announcing the library version and wire generation in discovery, and refusing an incompatible peer with a reason in `get_stats()` | Yes | Yes |
+| Rooms with a chosen number of coordinates (`ndRooms`, experimental, off unless configured) | Yes, `update_position_nd_in_room` | Yes, `update_position_nd_in_room` |
+| `memoryAvailable` in `get_stats()`, which tells a measured `memoryMb` from one that is not available | Yes. `true` on Linux, `false` on Windows and macOS | **No.** The field is absent |
+
+A damaged block is one whose bytes do not match its content ID (CID). It is never returned as
+content. The engine fetches it from a peer that has it and replaces the local copy; if no peer can
+provide it, the read fails. Storing data reports success for this node only and does not mean that
+another peer has a copy.
+
+Every peer in an `ndRooms` room has to run 0.8.0-beta.9 or later and use the same number of
+dimensions, unit, range and message size limit for that room. Peers with other settings are refused.
+Rooms that are not listed in `ndRooms` keep the three-axis position API. The Unity, Python and
+JavaScript wrappers do not expose the new function yet.
+
+No `@tik-choco/mistlib-web` release requires 0.8.0-beta.9 yet. The wrapper requires an exact engine
+version, so check `npm view @tik-choco/mistlib-web@beta peerDependencies` before you install the two
+together.
 
 Both Unity options use the same package name, `com.tik-choco.mistlib`. Install only one of them in
 a project.
@@ -66,16 +94,19 @@ in one Editor. Neither check has been run in a Unity Editor yet (see [Not checke
 
 ## Which combinations can talk to each other
 
-| You run | Peer that matches | Peer that does not match |
+| You run | Peer on the same engine version (supported) | Peer on another engine version (not supported) |
 | --- | --- | --- |
-| [Hosted tutorial](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/) and [demos](https://tik-choco-lab.github.io/mistlib-examples/examples/web/demos.html) (CDN `0.8.0-beta.6`) | Another tab or device running them; the mistlib-examples Unity or Python wrapper after `just fetch 0.8.0-beta.6`; `@tik-choco/mistlib-web@0.3.1-beta.7` with `@tik-choco/mistlib@0.8.0-beta.6` | The README tutorial (`0.8.0-beta.8`) and npm `beta` (`0.8.0-beta.7`); npm `latest` (`0.7.3`); the mistlib-unity package (`0.7.1`) |
-| npm `beta` (`0.8.0-beta.7`) | Another peer on npm `0.8.0-beta.7`; native `v0.8.0-beta.7` release libraries | The README tutorial in this checkout (`0.8.0-beta.8`); the hosted tutorial, demos and mistlib-examples (`0.8.0-beta.6`); npm `latest` (`0.7.3`); mistlib-unity (`0.7.1`) |
-| README [five-minute tutorial](README.md#five-minute-tutorial) (`0.8.0-beta.8`, once published) | Another tab or device running the README tutorial; native `v0.8.0-beta.8` release libraries | npm `0.8.0-beta.7`; the hosted tutorial, demos and mistlib-examples (`0.8.0-beta.6`); npm `latest` (`0.7.3`); mistlib-unity (`0.7.1`) |
+| [Hosted tutorial](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/) and [demos](https://tik-choco-lab.github.io/mistlib-examples/examples/web/demos.html) (CDN `0.8.0-beta.6`) | Another tab or device running them; the mistlib-examples Unity or Python wrapper after `just fetch 0.8.0-beta.6`; `@tik-choco/mistlib-web@0.3.1-beta.7` with `@tik-choco/mistlib@0.8.0-beta.6` | The README tutorial (`0.8.0-beta.9`) and npm `beta` (`0.8.0-beta.7`); npm `latest` (`0.7.3`); the mistlib-unity package (`0.7.1`) |
+| npm `beta` (`0.8.0-beta.7`) | Another peer on npm `0.8.0-beta.7`; native `v0.8.0-beta.7` release libraries | The README tutorial in this checkout (`0.8.0-beta.9`); the hosted tutorial, demos and mistlib-examples (`0.8.0-beta.6`); npm `latest` (`0.7.3`); mistlib-unity (`0.7.1`) |
+| README [five-minute tutorial](README.md#five-minute-tutorial) (`0.8.0-beta.9`, once published) | Another tab or device running the README tutorial; native `v0.8.0-beta.9` release libraries | npm `0.8.0-beta.7`; the hosted tutorial, demos and mistlib-examples (`0.8.0-beta.6`); npm `latest` (`0.7.3`); mistlib-unity (`0.7.1`) |
 | npm `latest` (`0.7.3`) | Native `v0.7.3` release libraries | Everything on `0.8.0-beta.6` or later; mistlib-unity (`0.7.1`) |
 | mistlib-unity `0.7.1` | Another Unity project on mistlib-unity `0.7.1`; native `v0.7.1` release libraries; a web app on `@tik-choco/mistlib-web@0.3.0` with `@tik-choco/mistlib` 0.7.1 | Everything on `0.8.0-beta.6` or later; npm `latest` (`0.7.3`) |
 
-"Does not match" means a different engine version. Connections between different versions have not
-been tested (see [Not checked](#not-checked)), so treat them as unsupported.
+"Not supported" means a different engine version. A connection between such peers may succeed in a
+particular check, but it is not guaranteed. The release checks cover only the published builds
+pinned in `qa/compat/baselines.json`, on Linux with Chromium (see
+[the 2026-12-18 measurement](#measured-on-2026-12-18-published-releases-against-the-development-build)
+and [Not checked](#not-checked)).
 
 To message a browser from Unity today, use the
 [mistlib-examples Unity wrapper](https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser),
@@ -120,6 +151,22 @@ On 0.8.0-beta.7 or later, register `NULL` for each callback from
 
 On 0.8.0-beta.6 and earlier, expect the first `ReliableOrdered` messages after a reconnect to
 arrive about 8 seconds late. Messages sent with `Unreliable` or `ReliableUnordered` are not held.
+
+### Messages sent before `PeerConnected` to `v0.7.3` and `v0.6.6`
+
+In a room of three or more, a peer that rejoins or restarts and immediately sends `ReliableOrdered`
+messages can have some of them lost or delivered out of order by a `v0.7.3` or `v0.6.6` receiver. The
+first messages wait for the direct connection while later ones are forwarded by a third peer and
+arrive first. It also happens when every peer runs `v0.7.3`.
+
+- Send to a peer only after `PeerConnected` for it. This avoided the problem in 40 of 40 local trials
+  from a `0.8.0-beta.8` development build to `v0.7.3`, native only. It is not tested with `v0.6.6` or
+  in browsers.
+- Or update the receiving peer to `0.8.0-beta.7` or later. The problem did not occur with those
+  receivers in the same local tests, native only.
+
+These tests delayed the direct connection on purpose, on one machine with a local relay. How often
+this happens in normal use has not been measured.
 
 ### Measured on 2026-12-10
 
@@ -171,6 +218,38 @@ The slowest delivery after a rejoin or restart was 83 ms, so the released versio
 messages for about 8 seconds. Crash detection still takes 8–12 seconds. The same limits as above
 apply: one machine, loopback relay, no Firefox, Unity, Windows or macOS run.
 
+### Measured on 2026-12-18: published releases against the development build
+
+`qa/compat_matrix.mjs` starts a published release and the development build (`0.8.0-beta.8`)
+side by side and runs first connection, messages both ways, rejoin, restart, signaling recovery,
+broadcast and a 256 KiB storage transfer each way. Published builds are pinned by tag, commit and
+SHA-256 in `qa/compat/baselines.json`. Same setup as above: one Linux x86_64 machine, a loopback
+relay, no STUN or TURN, headless Chromium 159, one trial per pair.
+
+Every step passed for native–native, Wasm–Wasm and both native–Wasm directions against
+`v0.7.3`, `v0.8.0-beta.7` and `v0.6.6`. Against `v0.7.3` and `v0.6.6`, `ReliableOrdered`
+messages after a rejoin still arrive about 8–9 seconds late, because the older peer keeps the
+previous sequence numbers (fixed in 0.8.0-beta.7).
+
+Since then, a development build that leaves and rejoins a room in the same process continues
+receiving such a peer's messages where the previous session stopped. It does so only when the peer
+keeps the same signaling identity and its first message carries exactly the next number, so no
+message is skipped. Otherwise, and after a restart or a signaling recovery, the development build
+still holds the messages for about 8 seconds. A `v0.7.3` native peer that renewed its signaling
+identity while the other peer was away falls into this case.
+
+This does not widen [the rule](#the-rule): mixed versions remain unsupported. From now on, the
+release workflow (`compat.yml`) blocks a release when the candidate fails a pair marked `pass` in
+`qa/compat/expectations.json`. Today those are the pairs with the newest published build,
+`v0.8.0-beta.7`. Pairs with `v0.7.3` and `v0.6.6` are recorded only. Leaving the latest stable
+`v0.7.3` out of the blocking pairs is provisional: it avoids a gate that fails on the 8–9 second
+delay above, and will be reviewed. That delay is recorded per trial, apart from the pass counts.
+
+Peers on `0.8.0-beta.9` and later announce their library version and wire generation in discovery.
+`get_stats()` reports them under `protocol`, together with any peer that was refused and why.
+Peers that announce nothing, which includes every published release, are treated as the current
+wire generation 4.
+
 ## What was checked
 
 On 2026-12-10, on Linux x86_64 with Rust 1.94.0 (`rust-toolchain.toml`), at `develop` (engine
@@ -221,4 +300,5 @@ On 2026-12-11, the published versions again:
 - Windows and macOS native libraries. Only the Linux build was run.
 - The tutorial page and the examples in a browser. The discovery change also applies to Wasm; the
   engine was run in headless Chromium for the connection checks in [CONNECTIVITY.md](CONNECTIVITY.md).
-- Two peers connecting over public Nostr relays, and connections between different engine versions.
+- Two peers connecting over public Nostr relays. Mixed engine versions on Windows, macOS, Firefox,
+  WebKit or two machines (the 2026-12-18 run above is Linux and Chromium only).

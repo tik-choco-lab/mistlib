@@ -54,10 +54,26 @@ pub(crate) fn tick_actions(
     connected_nodes: &[NodeId],
     timeout_count: u32,
 ) -> Vec<OverlayAction> {
+    tick_tracked(
+        local_node_id,
+        hop_count,
+        connected_nodes,
+        timeout_count,
+        &STATS.ping_health,
+    )
+}
+
+pub(crate) fn tick_tracked(
+    local_node_id: &NodeId,
+    hop_count: u32,
+    connected_nodes: &[NodeId],
+    timeout_count: u32,
+    health: &super::PingTracker,
+) -> Vec<OverlayAction> {
     let mut actions = Vec::new();
 
     for target in connected_nodes {
-        let misses = STATS.note_ping_sent(target, timeout_count);
+        let misses = health.note_ping_sent(target, timeout_count);
         // Edge-triggered: `misses` only ever equals `timeout_count` on the tick
         // it first crosses the threshold (it keeps climbing past it on every
         // later miss), so this fires exactly once per suspect episode until an
@@ -108,13 +124,21 @@ pub(crate) fn handle_ping(
 }
 
 pub(crate) fn handle_pong(from: NodeId, payload: &[u8]) -> Vec<OverlayAction> {
+    handle_tracked_pong(from, payload, &STATS.ping_health)
+}
+
+pub(crate) fn handle_tracked_pong(
+    from: NodeId,
+    payload: &[u8],
+    health: &super::PingTracker,
+) -> Vec<OverlayAction> {
     if payload.len() < 8 {
         return Vec::new();
     }
     let sent_time = u64::from_le_bytes(payload[..8].try_into().unwrap_or_default());
     let now = monotonic_micros();
     let rtt_ms = now.saturating_sub(sent_time) as f32 / 1000.0;
-    let was_suspect = STATS.note_pong_received(&from);
+    let was_suspect = health.note_inbound_activity(&from);
     STATS.set_rtt(from.clone(), rtt_ms);
 
     if was_suspect {
@@ -141,20 +165,20 @@ mod tests {
         let mut counter = TransportReceiveCounter::default();
         assert!(!counter.observe("transport", 100));
         for _ in 0..=3 {
-            stats.note_ping_sent(&peer, 3);
+            stats.ping_health.note_ping_sent(&peer, 3);
         }
         assert_eq!(stats.ping_consecutive_misses(&peer), 3);
         assert!(!counter.observe("transport", 100));
-        assert_eq!(stats.note_ping_sent(&peer, 3), 4);
+        assert_eq!(stats.ping_health.note_ping_sent(&peer, 3), 4);
         assert!(counter.observe("transport", 101));
         assert!(stats.note_inbound_activity(&peer));
         assert_eq!(stats.ping_consecutive_misses(&peer), 0);
-        assert_eq!(stats.note_ping_sent(&peer, 3), 0);
+        assert_eq!(stats.ping_health.note_ping_sent(&peer, 3), 0);
         // A new counter, reset counter, or changed selected pair is a baseline.
         assert!(!counter.observe("transport", 1));
         assert!(!counter.observe("other-pair", 1000));
         assert!(!TransportReceiveCounter::default().observe("transport", 1000));
-        assert_eq!(stats.note_ping_sent(&peer, 3), 1);
+        assert_eq!(stats.ping_health.note_ping_sent(&peer, 3), 1);
         assert!(counter.observe("other-pair", 1001));
         assert!(!stats.note_inbound_activity(&peer));
     }

@@ -112,6 +112,12 @@ pub fn emit_relay_connected(node_id: NodeId, room_id: String) {
 }
 
 pub fn emit_peer_disconnected(node_id: NodeId, room_id: String) {
+    handle_direct_peer_disconnected(node_id, room_id, true);
+}
+
+/// Keep transport, storage, and routing cleanup independent of whether the
+/// application received a matching peer-connected event.
+pub(crate) fn handle_direct_peer_disconnected(node_id: NodeId, room_id: String, notify_host: bool) {
     if crate::app::session_relayed(&room_id)
         .is_some_and(|relayed| !relayed.note_direct_disconnected(&node_id))
     {
@@ -120,11 +126,15 @@ pub fn emit_peer_disconnected(node_id: NodeId, room_id: String) {
         crate::storage::WANT_REGISTRY.with(|registry| registry.sender_reset(&node_id, &room_id));
         return;
     }
-    emit_relay_disconnected(node_id, room_id);
+    handle_peer_disconnected(node_id, room_id, notify_host);
 }
 
 /// Also used directly by the peer relay once a relayed peer is gone.
 pub fn emit_relay_disconnected(node_id: NodeId, room_id: String) {
+    handle_peer_disconnected(node_id, room_id, true);
+}
+
+fn handle_peer_disconnected(node_id: NodeId, room_id: String, notify_host: bool) {
     reset_storage_senders(&room_id, &node_id);
     // Per-session (multi-room contract point 9): only the affected room's
     // transport/engine react, not every joined room's.
@@ -142,6 +152,9 @@ pub fn emit_relay_disconnected(node_id: NodeId, room_id: String) {
     // handling (request_peers/connect) still governs the actual retry.
     if let Some(engine) = crate::app::session_engine(&room_id) {
         engine.notify_peer_disconnected();
+    }
+    if !notify_host {
+        return;
     }
     let callback = EVENT_CALLBACK.with(|cb| cb.borrow().as_ref().cloned());
     if let Some(f) = callback {

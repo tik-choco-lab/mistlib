@@ -1796,3 +1796,151 @@ fn isolated_keepalive_has_no_history_and_closes_on_its_eose() {
     // This threshold applies equally while isolated and connected.
     assert!(is_relay_idle(Duration::from_secs(60), 60_000));
 }
+
+#[wasm_bindgen_test]
+fn nd_profile_discovery_refusal_is_visible_even_without_a_relay_for_the_reply() {
+    use mistlib_core::protocol::DiscoveryAdmission;
+    use mistlib_core::signaling::nostr::build_discovery_announcement;
+    let room = "nd-mismatch";
+    let local = WasmNostrSignaler::new(NodeId("local".into()), NostrSignalingConfig::default())
+        .with_nd_features(Some(["nd1.37".into(), "ndp.01abcdef2345".into()]));
+    let remote = WasmNostrSignaler::new(NodeId("remote".into()), NostrSignalingConfig::default())
+        .with_nd_features(Some(["nd1.7".into(), "ndp.01abcdef2346".into()]));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    for (receiver, sender, is_reply) in [(&local, &remote, false), (&remote, &local, true)] {
+        *receiver.room_id.lock().unwrap() = Some(room.into());
+        let event = build_discovery_announcement(
+            &sender.codec_config,
+            &sender.crypto,
+            &sender.identity,
+            room,
+            None,
+            &[],
+            Some(&sender.protocols.announcement(&[])),
+            is_reply,
+        )
+        .unwrap();
+        receiver.process_event(event.clone(), &tx).unwrap();
+        assert!(rx.try_recv().is_err());
+        assert!(receiver.requested_pubkeys.lock().unwrap().is_empty());
+        assert_eq!(receiver.protocols.incompatible_peers(room).len(), 1);
+        assert_eq!(
+            receiver.protocols.observe_discovery(
+                &sender.identity.public_key,
+                &[],
+                &event.tags,
+                web_time::Instant::now() + Duration::from_secs(60),
+            ),
+            DiscoveryAdmission::Refuse
+        );
+    }
+}
+
+#[wasm_bindgen_test]
+fn nd_request_must_prove_the_same_profile_before_binding() {
+    use mistlib_core::signaling::nostr::build_message_event_with_protocol;
+    let room = "nd-protocol";
+    let peer = |id: &str, n: &str| {
+        WasmNostrSignaler::new(NodeId(id.into()), NostrSignalingConfig::default())
+            .with_nd_features(Some([format!("nd1.{n}"), "ndp.01abcdef2345".into()]))
+    };
+    let local = peer("local", "37");
+    let matching = peer("matching", "37");
+    let wrong = peer("wrong", "38");
+    let legacy = WasmNostrSignaler::new(NodeId("legacy".into()), NostrSignalingConfig::default());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let message = |sender: &WasmNostrSignaler, receiver: &WasmNostrSignaler, kind| {
+        let mut msg = discovery_signal(&sender.local_node_id, room);
+        msg.receiver_id = receiver.local_node_id.clone();
+        msg.signaling_type = kind;
+        build_message_event_with_protocol(
+            &sender.codec_config,
+            &sender.crypto,
+            &sender.identity,
+            &receiver.identity.public_key,
+            &msg,
+            1,
+            Some(7),
+            Some((&sender.protocols, &[])),
+        )
+        .unwrap()
+    };
+    for (receiver, sender, kind) in [
+        (&local, &legacy, SignalingType::Request),
+        (&legacy, &local, SignalingType::Request),
+        (&local, &wrong, SignalingType::Request),
+        (&local, &matching, SignalingType::Offer),
+    ] {
+        *receiver.room_id.lock().unwrap() = Some(room.into());
+        receiver
+            .process_event(message(sender, receiver, kind), &tx)
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        assert!(receiver
+            .discovery_table
+            .lock()
+            .unwrap()
+            .active_pubkeys()
+            .is_empty());
+        assert!(!receiver
+            .protocols
+            .allows_identity(&sender.identity.public_key));
+    }
+    assert!(!local.peer_protocol(&matching.local_node_id).can_connect());
+    let request = message(&matching, &local, SignalingType::Request);
+    local.process_event(request.clone(), &tx).unwrap();
+    assert!(
+        matches!(rx.try_recv().unwrap(), MessageContent::Data(msg) if msg.signaling_type == SignalingType::Request)
+    );
+    assert!(local
+        .peer_protocol(&matching.local_node_id)
+        .permits("nd1.37"));
+    local.process_event(request, &tx).unwrap();
+    assert!(rx.try_recv().is_err());
+}
+
+#[wasm_bindgen_test]
+fn incompatible_discovery_blocks_the_identifying_request() {
+    use mistlib_core::protocol::Announcement;
+    use mistlib_core::signaling::nostr::build_discovery_event_with_protocol;
+    let local = WasmNostrSignaler::new(NodeId("local".into()), NostrSignalingConfig::default());
+    let peer = WasmNostrSignaler::new(NodeId("peer".into()), NostrSignalingConfig::default());
+    let room = "protocol";
+    *local.room_id.lock().unwrap() = Some(room.into());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let announcement = Announcement {
+        wire_generation: 6,
+        min_wire_generation: 5,
+        library_version: "0.9.0".into(),
+        features: vec![],
+    };
+    let discovery = build_discovery_event_with_protocol(
+        &peer.codec_config,
+        &peer.crypto,
+        &peer.identity,
+        room,
+        None,
+        &[],
+        Some(&announcement),
+    )
+    .unwrap();
+    local.process_event(discovery, &tx).unwrap();
+    assert!(local.requested_pubkeys.lock().unwrap().is_empty());
+    assert_eq!(local.protocols.incompatible_peers(room).len(), 1);
+    let request = build_message_event(
+        &peer.codec_config,
+        &peer.crypto,
+        &peer.identity,
+        &local.identity.public_key,
+        &discovery_signal(&peer.local_node_id, room),
+    )
+    .unwrap();
+    local.process_event(request, &tx).unwrap();
+    assert!(rx.try_recv().is_err());
+    assert!(local
+        .discovery_table
+        .lock()
+        .unwrap()
+        .active_pubkeys()
+        .is_empty());
+}

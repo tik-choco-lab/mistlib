@@ -80,6 +80,18 @@ impl ActionHandler for MistEngine {
             match action {
                 OverlayAction::SendMessage { .. } => unreachable!("sends use the ordered queue"),
                 OverlayAction::Connect { to } => {
+                    if ctx
+                        .overlay
+                        .as_ref()
+                        .is_some_and(|router| router.nd().is_some())
+                    {
+                        if let Some(signaler) = &ctx.websocket_signaler {
+                            if !signaler.peer_protocol(&to).can_connect() {
+                                signaler.resolve_peer_key(&to).await;
+                                return;
+                            }
+                        }
+                    }
                     if let Err(e) = ctx.preferred_transport().connect(&to).await {
                         tracing::warn!("Failed to connect to {}: {:?}", to.0, e);
                     }
@@ -310,6 +322,25 @@ impl MistEngine {
         .await;
         if let Err(err) = result {
             tracing::warn!("Failed to forward overlay action: {err}");
+        }
+    }
+
+    /// Keep periodic liveness probes from accumulating behind a stalled
+    /// writer. ND positions and lists use a separate replaceable refresh.
+    pub(super) fn dispatch_nd_tick(&self, action: OverlayAction) {
+        if let OverlayAction::SendMessage { to, .. } = &action {
+            if self
+                .send_queues
+                .lock()
+                .unwrap()
+                .get(to)
+                .is_some_and(|q| q.state.lock().unwrap().frames.len() >= 6)
+            {
+                return;
+            }
+        }
+        if let Err(err) = self.try_dispatch_send(action) {
+            tracing::debug!("ND tick send skipped: {err}");
         }
     }
 

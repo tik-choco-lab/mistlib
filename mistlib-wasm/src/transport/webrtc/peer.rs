@@ -573,6 +573,11 @@ impl Peer {
         );
     }
 
+    /// Whether teardown owes the host a peer-disconnected event for this PC.
+    pub(super) fn take_connection_announcement(&self) -> bool {
+        self.connection_announced.swap(false, Ordering::SeqCst)
+    }
+
     pub fn close_all(&self, node: &NodeId) {
         // Intentional replacement/disconnect/close suppresses queued callbacks.
         self.failure_recorded.store(true, Ordering::SeqCst);
@@ -1283,8 +1288,11 @@ impl Peer {
                 lock.remove(&from_close_for_cleanup);
             }
             peer.close_all(&from_close);
-            // peerが確実に1回だけ取り出せた場合のみ切断通知を送る（重複防止済み）
-            crate::app::emit_peer_disconnected(from_close.clone(), room_id_close.clone());
+            crate::app::handle_direct_peer_disconnected(
+                from_close.clone(),
+                room_id_close.clone(),
+                peer.take_connection_announcement(),
+            );
         }) as Box<dyn FnMut(web_sys::Event)>);
         dc.set_onclose(Some(onclose.as_ref().unchecked_ref()));
         onclose.forget();

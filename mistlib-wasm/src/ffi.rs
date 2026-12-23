@@ -70,6 +70,7 @@ const _: () = {
     assert!(MistEvent::RoomJoined as u32 == EVENT_ROOM_JOINED);
     assert!(MistEvent::RoomJoinFailed as u32 == EVENT_ROOM_JOIN_FAILED);
     assert!(MistEvent::RoomLeft as u32 == EVENT_ROOM_LEFT);
+    assert!(MistEvent::NdPositionUpdated as u32 == EVENT_ND_POSITION_UPDATED);
     assert!(MistMediaEvent::TrackAdded as u32 == MEDIA_EVENT_TRACK_ADDED);
     assert!(MistMediaEvent::TrackRemoved as u32 == MEDIA_EVENT_TRACK_REMOVED);
     assert!(Delivery::Reliable as u32 == DELIVERY_RELIABLE);
@@ -118,6 +119,12 @@ pub fn update_position(x: f32, y: f32, z: f32) {
 #[wasm_bindgen]
 pub fn update_position_in_room(room_id: String, x: f32, y: f32, z: f32) -> Result<(), JsValue> {
     crate::app::update_position_in_room(room_id, x, y, z)
+}
+
+/// Set all axes in one explicitly configured ND room. The input is copied.
+#[wasm_bindgen]
+pub fn update_position_nd_in_room(room_id: &str, coordinates: &[f32]) -> Result<(), JsValue> {
+    crate::app::update_position_nd_in_room(room_id, coordinates)
 }
 
 #[wasm_bindgen]

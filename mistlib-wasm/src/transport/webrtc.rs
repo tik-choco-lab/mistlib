@@ -599,7 +599,7 @@ impl WasmWebRtcTransport {
                     }
                     if let Some((id, bytes)) = sample {
                         if peer.inbound_activity.record_transport_bytes(&id, bytes)
-                            && mistlib_core::stats::STATS.note_inbound_activity(&node)
+                            && mistlib_core::stats::note_transport_activity(&*signaler, &node)
                         {
                             cancel_suspect_grace(
                                 &node,
@@ -756,7 +756,7 @@ impl WasmWebRtcTransport {
                         // close_all detaches the browser callbacks. In particular,
                         // grace expiry cannot rely on DataChannel.onclose to tell
                         // the host that an established peer was lost.
-                        if peer.connection_announced.swap(false, Ordering::SeqCst) {
+                        if peer.take_connection_announcement() {
                             let room = room_id.read().unwrap_or_else(|e| e.into_inner()).clone();
                             crate::app::emit_peer_disconnected(node.clone(), room);
                         } else {
@@ -1161,7 +1161,11 @@ impl WasmWebRtcTransport {
         peer.signaler = Some(self.signaler.clone());
         let peer = Arc::new(peer);
         peer.configure_bulk_pacing(&self.storage_transfer.read().unwrap());
-        peer.unordered_capability.set_local(true);
+        peer.unordered_capability.set_local(
+            self.signaler
+                .peer_protocol(&remote_id)
+                .permits(mistlib_core::protocol::RELIABLE_UNORDERED_V1),
+        );
         let candidate_generation = self
             .next_candidate_generation
             .fetch_add(1, Ordering::Relaxed);
@@ -1579,7 +1583,7 @@ impl WasmWebRtcTransport {
             // A connectivity watchdog can race with liveness grace after the
             // DataChannel has opened. Its cleanup detaches onclose just like
             // the sweeper, so established peers still need a host notification.
-            if peer.connection_announced.swap(false, Ordering::SeqCst) {
+            if peer.take_connection_announcement() {
                 let room = room_id.read().unwrap_or_else(|e| e.into_inner()).clone();
                 crate::app::emit_peer_disconnected(node.clone(), room);
             } else {
@@ -2951,25 +2955,12 @@ impl Transport for WasmWebRtcTransport {
                 }
                 peer.write_data_channel(node, &dc, &data, method).await
             }
-            SendAction::Fail => {
-                if node_state == ConnectionState::Connected
-                    && dc.as_ref().is_some_and(|dc| {
-                        matches!(
-                            dc.ready_state(),
-                            web_sys::RtcDataChannelState::Closed
-                                | web_sys::RtcDataChannelState::Closing
-                        )
-                    })
-                {
-                    self.connection_states
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(node.clone(), ConnectionState::Connecting);
-                }
-                Err(mistlib_core::error::MistError::Internal(
-                    "Not connected".to_string(),
-                ))
-            }
+            // A failed application send is not a connection transition.
+            // The channel-close handler and sweeper own teardown; downgrading
+            // Connected to Connecting here can hide this peer from cleanup.
+            SendAction::Fail => Err(mistlib_core::error::MistError::Internal(
+                "Not connected".to_string(),
+            )),
         }
     }
 
@@ -3027,6 +3018,12 @@ impl Transport for WasmWebRtcTransport {
             );
         }
         Ok(())
+    }
+
+    // RunningContext holds a dyn Transport. Its connected-only default
+    // would hide pending attempts from the topology's connection budget.
+    fn get_active_connection_states(&self) -> Vec<(NodeId, ConnectionState)> {
+        WasmWebRtcTransport::get_active_connection_states(self)
     }
 
     fn get_connected_nodes(&self) -> Vec<NodeId> {
@@ -3551,6 +3548,9 @@ impl WasmWebRtcTransport {
         node: &NodeId,
         response: bool,
     ) -> mistlib_core::error::Result<()> {
+        if !self.signaler.peer_protocol(node).can_connect() {
+            return Ok(());
+        }
         if !self.pair_backoff.lock().unwrap().can_initiate(
             node,
             web_time::Instant::now(),

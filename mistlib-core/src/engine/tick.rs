@@ -9,6 +9,42 @@ impl MistEngine {
         // Lock ordering: state -> config -> node_store -> self_id -> aoi_nodes.
         let (connected_ids, states) = self.step_connections();
 
+        let nd = self.nd();
+        if let Some(nd) = &nd {
+            for event in nd.aoi_events(&self.aoi_nodes, &connected_ids) {
+                self.emit(event);
+            }
+        } else {
+            self.dispatch_legacy_aoi(&connected_ids);
+        }
+        if self.connection_loss.update(connected_ids.len()) {
+            let id = self.self_id.lock().expect("self_id lock poisoned").clone();
+            self.emit(EngineEvent::AllConnectionsLost(id));
+        }
+
+        let nodes = if let Some(nd) = &nd {
+            nd.neighbors_json(&connected_ids)
+        } else {
+            let store = self.node_store.lock().expect("node_store lock poisoned");
+            store.get_connected_nodes_json(&connected_ids).into_bytes()
+        };
+        if !nodes.is_empty() {
+            self.emit(EngineEvent::NeighborsUpdated(nodes));
+        }
+        for action in self.step_overlay_tick(&states) {
+            // A later ND refresh supersedes a missed update. Do not queue
+            // waiters behind an already congested transport.
+            if nd.is_some() {
+                self.dispatch_nd_tick(action);
+            } else {
+                self.handle_action(action);
+            }
+        }
+
+        self.step_reorder_flush();
+    }
+
+    fn dispatch_legacy_aoi(&self, connected_ids: &HashSet<NodeId>) {
         let (expire_duration, aoi_range) = {
             let cfg = self.config.lock().expect("config lock poisoned");
             (
@@ -17,7 +53,7 @@ impl MistEngine {
             )
         };
 
-        let (aoi_entered, aoi_left) = self.step_aoi(aoi_range, expire_duration, &connected_ids);
+        let (aoi_entered, aoi_left) = self.step_aoi(aoi_range, expire_duration, connected_ids);
         for id in aoi_entered {
             self.emit(EngineEvent::AoiEntered(id));
         }
@@ -48,24 +84,6 @@ impl MistEngine {
         for (id, payload) in positions {
             self.emit(EngineEvent::NodePositionUpdated(id, payload));
         }
-        if self.connection_loss.update(connected_ids.len()) {
-            let id = self.self_id.lock().expect("self_id lock poisoned").clone();
-            self.emit(EngineEvent::AllConnectionsLost(id));
-        }
-
-        let nodes = {
-            let store = self.node_store.lock().expect("node_store lock poisoned");
-            store.get_connected_nodes_json(&connected_ids).into_bytes()
-        };
-        if !nodes.is_empty() {
-            self.emit(EngineEvent::NeighborsUpdated(nodes));
-        }
-
-        for action in self.step_overlay_tick(&states) {
-            self.handle_action(action);
-        }
-
-        self.step_reorder_flush();
     }
 
     /// Delivers per-source reorder-buffer gaps that timed out without new

@@ -6,7 +6,7 @@ use mistlib::ffi::{register_event_callback, register_event_callback_v2};
 use mistlib::{dispatch_event, register_raw_handler, EVENT_RAW};
 use mistlib_core::types::NodeId;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
 const PEER: &str = "ffi-callback-reload-peer";
@@ -15,6 +15,7 @@ const PEER: &str = "ffi-callback-reload-peer";
 static DOMAIN_ALIVE: AtomicBool = AtomicBool::new(false);
 static CALLS: AtomicUsize = AtomicUsize::new(0);
 static CALLS_AFTER_FREE: AtomicUsize = AtomicUsize::new(0);
+static FIRST_CALL: Mutex<Option<mpsc::Sender<()>>> = Mutex::new(None);
 
 unsafe extern "C" fn on_event_v2(
     _: u32,
@@ -28,6 +29,9 @@ unsafe extern "C" fn on_event_v2(
     let from = unsafe { std::slice::from_raw_parts(from_ptr, from_len) };
     if from != PEER.as_bytes() {
         return;
+    }
+    if let Some(started) = FIRST_CALL.lock().unwrap().take() {
+        let _ = started.send(());
     }
     // Widen the window in which an unsafe unregister would return early.
     std::thread::sleep(Duration::from_millis(5));
@@ -56,13 +60,18 @@ fn unregistered_callbacks_are_never_called_after_the_domain_is_freed() {
     for _session in 0..3 {
         CALLS.store(0, Ordering::SeqCst);
         DOMAIN_ALIVE.store(true, Ordering::SeqCst);
+        let (started_tx, started_rx) = mpsc::channel();
+        *FIRST_CALL.lock().unwrap() = Some(started_tx);
         register_event_callback(Some(on_event_v1));
         register_event_callback_v2(Some(on_event_v2));
         for _ in 0..20 {
             send(b"message");
         }
-        // Leave Play Mode while events are still queued and in flight.
-        std::thread::sleep(Duration::from_millis(10));
+        // Wait for dispatch to start even when the host is busy, then leave
+        // Play Mode while events are still queued and the callback is running.
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("callback did not start");
         register_event_callback_v2(None);
         register_event_callback(None);
         DOMAIN_ALIVE.store(false, Ordering::SeqCst);

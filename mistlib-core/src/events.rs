@@ -19,6 +19,7 @@ macro_rules! application_event_codes {
             ROOM_JOINED, EVENT_ROOM_JOINED, RoomJoined, 10;
             ROOM_JOIN_FAILED, EVENT_ROOM_JOIN_FAILED, RoomJoinFailed, 11;
             ROOM_LEFT, EVENT_ROOM_LEFT, RoomLeft, 12;
+            ND_POSITION_UPDATED, EVENT_ND_POSITION_UPDATED, NdPositionUpdated, 13;
         }
     };
 }
@@ -100,6 +101,7 @@ mod tests {
                 (10, "ROOM_JOINED"),
                 (11, "ROOM_JOIN_FAILED"),
                 (12, "ROOM_LEFT"),
+                (13, "ND_POSITION_UPDATED"),
                 (100, "TRACK_ADDED"),
                 (101, "TRACK_REMOVED"),
             ]

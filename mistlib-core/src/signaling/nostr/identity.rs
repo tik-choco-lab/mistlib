@@ -124,6 +124,7 @@ fn newer_epoch(stored: Option<u64>, incoming: Option<u64>) -> Option<u64> {
 
 #[derive(Default, Debug)]
 pub struct DiscoveryTable {
+    protocols: std::sync::Arc<crate::protocol::PeerProtocols>,
     by_pubkey: HashMap<String, DiscoveryEntry>,
     node_to_pubkey: HashMap<NodeId, NodeBinding>,
     superseded: HashMap<String, u64>,
@@ -138,6 +139,40 @@ pub struct DiscoveryTable {
 }
 
 impl DiscoveryTable {
+    pub fn with_nd_features(features: Option<[String; 2]>) -> Self {
+        Self {
+            protocols: std::sync::Arc::new(crate::protocol::PeerProtocols::new(features)),
+            ..Self::default()
+        }
+    }
+
+    pub fn protocols(&self) -> std::sync::Arc<crate::protocol::PeerProtocols> {
+        self.protocols.clone()
+    }
+
+    /// Check the sender again under the table lock immediately before binding
+    /// its NodeId. Only a verified and replay-checked Request may supply a
+    /// discovery here. A bare signaling message cannot establish an ND pin.
+    pub fn admit_message_protocol(
+        &self,
+        key: &str,
+        transports: &[&str],
+        discovery: Option<&super::event::NostrEvent>,
+    ) -> bool {
+        match discovery {
+            Some(event) => {
+                !self.is_superseded(key)
+                    && event.pubkey == key
+                    && self.protocols.observe(
+                        key,
+                        &self.protocols.announcement(transports),
+                        &event.tags,
+                    )
+            }
+            None => self.protocols.allows_identity(key),
+        }
+    }
+
     pub fn insert_pubkey(&mut self, signaling_pubkey: String, expires_at: u64) {
         let topology_rank = signaling_pubkey.clone();
         self.insert_pubkey_with_rank(signaling_pubkey, expires_at, topology_rank);
@@ -347,6 +382,9 @@ impl DiscoveryTable {
         };
 
         self.insert_pubkey_with_rank_at(signaling_pubkey.clone(), expires_at, topology_rank, now);
+        if !outcome.is_known() || self.protocols.requires_nd() {
+            self.protocols.bind(&node_id, &signaling_pubkey);
+        }
         self.node_to_pubkey.insert(
             node_id,
             NodeBinding {
@@ -410,6 +448,9 @@ impl DiscoveryTable {
 
     pub fn retry_token(&mut self, node: &NodeId) -> Option<String> {
         let pubkey = self.pubkey_for_node(node)?;
+        if !self.protocols.allows_identity(&pubkey) {
+            return None;
+        }
         Some(format!(
             "{}:{:?}:{:?}",
             pubkey,
@@ -434,11 +475,38 @@ impl DiscoveryTable {
         let mut keys: Vec<_> = self
             .by_pubkey
             .iter()
-            .filter(|(key, _)| !bound.contains(key) && !self.superseded.contains_key(*key))
+            .filter(|(key, _)| {
+                !bound.contains(key)
+                    && !self.superseded.contains_key(*key)
+                    && self.protocols.allows_identity(key)
+            })
             .map(|(key, entry)| (std::cmp::Reverse(entry.expires_at), key.clone()))
             .collect();
         keys.sort();
         keys.into_iter().map(|(_, key)| key).collect()
+    }
+
+    /// Empty preferences preserve ordinary relay key resolution. With ND
+    /// introductions, only locally verified, live, unbound identities may be
+    /// queried. Reject an ambiguous short tag rather than guessing a key.
+    pub fn resolution_keys(&mut self, preferred: &[u64]) -> Vec<String> {
+        let keys = self.unbound_pubkeys();
+        if preferred.is_empty() {
+            return keys;
+        }
+        let mut matches = HashMap::new();
+        for key in keys {
+            if let Some(tag) = self.protocols.nd_lookup_tag(&key) {
+                matches
+                    .entry(tag)
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(key));
+            }
+        }
+        preferred
+            .iter()
+            .filter_map(|tag| matches.remove(tag).flatten())
+            .collect()
     }
 
     pub fn is_superseded(&self, pubkey: &str) -> bool {
@@ -545,7 +613,10 @@ impl DiscoveryTable {
         let mut ranked: Vec<(String, String)> = self
             .by_pubkey
             .values()
-            .filter(|entry| !self.departed.contains_key(&entry.signaling_pubkey))
+            .filter(|entry| {
+                !self.departed.contains_key(&entry.signaling_pubkey)
+                    && self.protocols.allows_identity(&entry.signaling_pubkey)
+            })
             .map(|entry| (entry.topology_rank.clone(), entry.signaling_pubkey.clone()))
             .collect();
 
@@ -602,6 +673,7 @@ impl DiscoveryTable {
     }
 
     pub fn clear(&mut self) {
+        self.protocols.clear();
         self.by_pubkey.clear();
         self.node_to_pubkey.clear();
         self.superseded.clear();
@@ -964,6 +1036,44 @@ mod tests {
 #[cfg(test)]
 mod courtesy_tests {
     use super::*;
+    #[test]
+    fn nd_lookups_only_order_unbound_verified_advertisements_and_never_bind() {
+        let mut table =
+            DiscoveryTable::with_nd_features(Some(["nd1.7".into(), "ndp.123456abcdef".into()]));
+        let now = now_unix_seconds();
+        let protocols = table.protocols();
+        let announcement = protocols.announcement(&[]);
+        let tags = [announcement.tag()];
+        for (i, key) in ["near", "other", "far", "bound", "expired"]
+            .iter()
+            .enumerate()
+        {
+            assert!(protocols.observe(key, &announcement, &tags));
+            let deadline = if *key == "expired" {
+                now - 1
+            } else {
+                now + 100 + i as u64
+            };
+            table.insert_pubkey(key.to_string(), deadline);
+        }
+        table.bind_node(NodeId("verified".into()), "bound".into(), now + 110);
+        table.insert_pubkey("unsigned".into(), now + 500);
+        assert!(!protocols.observe("rejected", &announcement, &[]));
+        table.insert_pubkey("rejected".into(), now + 501);
+        let labels = [
+            "unsigned", "expired", "bound", "rejected", "near", "missing", "near", "far",
+        ]
+        .map(|key| protocols.nd_lookup_tag(key).unwrap());
+        assert_eq!(table.resolution_keys(&labels), ["near", "far"]);
+        assert_eq!(table.resolution_keys(&[]), ["far", "other", "near"]);
+        assert_eq!(table.bindings().len(), 1);
+        assert!(!protocols.admits_nd_node(&NodeId("near".into())));
+        let different =
+            DiscoveryTable::with_nd_features(Some(["nd1.7".into(), "ndp.000000000000".into()]));
+        let foreign = different.protocols().nd_lookup_tag("near").unwrap();
+        assert!(table.resolution_keys(&[foreign]).is_empty());
+    }
+
     #[test]
     fn unbound_pubkeys_lists_only_live_unidentified_peers_newest_first() {
         let mut table = DiscoveryTable::default();

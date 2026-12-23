@@ -25,11 +25,50 @@ impl ForwardTargets {
 
 impl OverlayRouter {
     pub fn handle_envelope(&self, envelope: OverlayEnvelope, from: NodeId) -> HandleEnvelopeResult {
-        // `from` is the transport neighbor, whereas `envelope.from` may be
-        // a relayed source. Even duplicates and local echoes prove this link
-        // is alive, so record activity before dedupe or destination filtering.
+        self.handle_received_envelope(envelope, from, None)
+    }
+
+    /// Queued transport events retain their original link generation.
+    pub fn handle_received_envelope(
+        &self,
+        envelope: OverlayEnvelope,
+        from: NodeId,
+        arrival: Option<crate::overlay::nd::Arrival>,
+    ) -> HandleEnvelopeResult {
         let mut actions = Vec::new();
-        if crate::stats::STATS.note_inbound_activity(&from) {
+        // A position is authoritative only on its owner's transport link.
+        // Never forward ND controls, learn a route from them, reorder them as
+        // application messages or hand them to a legacy strategy.
+        if envelope.is_nd_control() {
+            if let (Some(nd), MessageContent::Overlay(msg)) = (self.nd(), &envelope.content) {
+                let arrival = arrival.unwrap_or_else(|| nd.arrival());
+                if let Some(clear) = nd.note_control_activity(&from, arrival) {
+                    if clear {
+                        actions.push(OverlayAction::ClearSuspect { to: from.clone() });
+                    }
+                    if envelope.from == from
+                        && envelope.to == self.local_node_id
+                        && envelope.seq == 0
+                        && envelope.hop_count == 0
+                        && envelope.msg_id != 0
+                        && self.mark_seen(&envelope)
+                    {
+                        nd.receive_at(&from, msg.message_type, &msg.payload, arrival);
+                    }
+                }
+            }
+            return HandleEnvelopeResult {
+                actions,
+                should_deliver: false,
+            };
+        }
+        // `from` is the transport neighbor. Even a duplicate is evidence
+        // that this link is alive.
+        let clear = match self.nd() {
+            Some(nd) => nd.pings().note_inbound_activity(&from),
+            None => crate::stats::STATS.note_inbound_activity(&from),
+        };
+        if clear {
             actions.push(OverlayAction::ClearSuspect { to: from.clone() });
         }
         if !self.mark_seen(&envelope) {

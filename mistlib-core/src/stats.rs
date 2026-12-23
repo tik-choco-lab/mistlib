@@ -83,11 +83,67 @@ pub struct SctpStats {
 /// by the time the next PING is about to go out; `consecutive_misses` counts
 /// how many rounds in a row that has happened. An occasional miss is expected
 /// since PING travels Unreliable; only the configured threshold is suspect.
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct PingHealth {
     awaiting: bool,
     consecutive_misses: u32,
     suspect: bool,
+}
+
+/// Connections to the same NodeId in two ND rooms have independent grace
+/// periods. Transport byte samples and overlay frames share the room tracker.
+#[derive(Default, Debug)]
+pub(crate) struct PingTracker(Mutex<HashMap<NodeId, PingHealth>>);
+
+impl PingTracker {
+    pub(crate) fn retain(&self, mut keep: impl FnMut(&NodeId) -> bool) {
+        self.0.lock().unwrap().retain(|id, _| keep(id));
+    }
+
+    pub(crate) fn forget(&self, node: &NodeId) {
+        self.0.lock().unwrap().remove(node);
+    }
+
+    /// Records that a PING is about to be (re)sent to `node_id`. If the previous
+    /// round had no inbound traffic, bumps the consecutive-miss counter;
+    /// otherwise resets it. Returns the updated miss count.
+    pub(crate) fn note_ping_sent(&self, node_id: &NodeId, timeout_count: u32) -> u32 {
+        let mut health = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = health.entry(node_id.clone()).or_default();
+        if entry.awaiting {
+            entry.consecutive_misses = entry.consecutive_misses.saturating_add(1);
+        } else {
+            entry.consecutive_misses = 0;
+        }
+        entry.awaiting = true;
+        if timeout_count > 0 && entry.consecutive_misses == timeout_count {
+            entry.suspect = true;
+        }
+        entry.consecutive_misses
+    }
+
+    /// Any inbound frame or transport-byte growth proves the link peer is alive. Reset the
+    /// miss streak and consume the suspect latch without touching RTT. Unknown
+    /// peers need no entry: only the ping tick starts tracking them. This hot
+    /// path performs one lookup and does not clone the node ID or allocate.
+    pub fn note_inbound_activity(&self, node_id: &NodeId) -> bool {
+        let mut health = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = health.get_mut(node_id) else {
+            return false;
+        };
+        entry.awaiting = false;
+        entry.consecutive_misses = 0;
+        std::mem::take(&mut entry.suspect)
+    }
+}
+
+/// Record byte growth for the same room that issued the connectivity probe.
+pub fn note_transport_activity(signaler: &dyn crate::signaling::Signaler, node: &NodeId) -> bool {
+    signaler
+        .protocols()
+        .and_then(|p| p.nd_pings().map(AsRef::as_ref))
+        .unwrap_or(&STATS.ping_health)
+        .note_inbound_activity(node)
 }
 
 pub struct MistStats {
@@ -103,7 +159,7 @@ pub struct MistStats {
     pub dropped_receive_events: AtomicU64,
     pub dropped_ffi_events: AtomicU64,
     pub rtt_millis: Mutex<Arc<HashMap<NodeId, f32>>>,
-    ping_health: Mutex<HashMap<NodeId, PingHealth>>,
+    ping_health: PingTracker,
 }
 
 #[derive(Clone)]
@@ -143,7 +199,7 @@ impl MistStats {
             dropped_receive_events: AtomicU64::new(0),
             dropped_ffi_events: AtomicU64::new(0),
             rtt_millis: Mutex::new(Arc::new(HashMap::new())),
-            ping_health: Mutex::new(HashMap::new()),
+            ping_health: PingTracker::default(),
         }
     }
 
@@ -255,52 +311,19 @@ impl MistStats {
             let map = Arc::make_mut(&mut arc);
             map.remove(node_id);
         }
-        if let Ok(mut health) = self.ping_health.lock() {
+        if let Ok(mut health) = self.ping_health.0.lock() {
             health.remove(node_id);
         }
     }
 
-    /// Records that a PING is about to be (re)sent to `node_id`. If the previous
-    /// round had no inbound traffic, bumps the consecutive-miss counter;
-    /// otherwise resets it. Returns the updated miss count.
-    pub(crate) fn note_ping_sent(&self, node_id: &NodeId, timeout_count: u32) -> u32 {
-        let mut health = self.ping_health.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = health.entry(node_id.clone()).or_default();
-        if entry.awaiting {
-            entry.consecutive_misses = entry.consecutive_misses.saturating_add(1);
-        } else {
-            entry.consecutive_misses = 0;
-        }
-        entry.awaiting = true;
-        if timeout_count > 0 && entry.consecutive_misses == timeout_count {
-            entry.suspect = true;
-        }
-        entry.consecutive_misses
-    }
-
-    /// Records a PONG without changing RTT (the caller measures that separately).
-    /// Returns whether a matching `ClearSuspect` is needed.
-    pub(crate) fn note_pong_received(&self, node_id: &NodeId) -> bool {
-        self.note_inbound_activity(node_id)
-    }
-
-    /// Any inbound frame or transport-byte growth proves the link peer is alive. Reset the
-    /// miss streak and consume the suspect latch without touching RTT. Unknown
-    /// peers need no entry: only the ping tick starts tracking them. This hot
-    /// path performs one lookup and does not clone the node ID or allocate.
     pub fn note_inbound_activity(&self, node_id: &NodeId) -> bool {
-        let mut health = self.ping_health.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = health.get_mut(node_id) else {
-            return false;
-        };
-        entry.awaiting = false;
-        entry.consecutive_misses = 0;
-        std::mem::take(&mut entry.suspect)
+        self.ping_health.note_inbound_activity(node_id)
     }
 
     #[cfg(test)]
     pub(crate) fn ping_consecutive_misses(&self, node_id: &NodeId) -> u32 {
         self.ping_health
+            .0
             .lock()
             .unwrap()
             .get(node_id)
@@ -401,7 +424,7 @@ mod tests {
     fn inbound_activity_for_untracked_peer_does_not_allocate_health_entry() {
         let stats = MistStats::new();
         assert!(!stats.note_inbound_activity(&NodeId("untracked".into())));
-        assert!(stats.ping_health.lock().unwrap().is_empty());
+        assert!(stats.ping_health.0.lock().unwrap().is_empty());
     }
 
     #[test]

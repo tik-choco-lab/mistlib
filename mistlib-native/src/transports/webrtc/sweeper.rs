@@ -18,6 +18,21 @@ const SWEEPER_INTERVAL_MS: u64 = 2000;
 
 const BOOTSTRAP_MAINTENANCE_BUDGET: Duration = Duration::from_millis(100);
 
+/// Both routes may briefly know the same peer during a fallback. Only an
+/// established link satisfies discovery's target, once per node.
+pub(super) fn bootstrap_peer_count(
+    rtc: &std::collections::HashMap<NodeId, ConnectionState>,
+    quic_connected: &[NodeId],
+) -> usize {
+    rtc.values()
+        .filter(|state| **state == ConnectionState::Connected)
+        .count()
+        + quic_connected
+            .iter()
+            .filter(|id| rtc.get(*id) != Some(&ConnectionState::Connected))
+            .count()
+}
+
 /// Sweeper livelock fix: how long the no-peer-registered branch waits before
 /// treating a bare `Connecting`/`Reconnecting` reservation (a
 /// `connection_states` entry with nothing yet in `self.peers`) as abandoned
@@ -475,6 +490,7 @@ impl WebRtcTransport {
         }
 
         let handles = self.peer_handles();
+        let quic = self.ice_quic_peers.get().cloned().unwrap_or_default();
         let cancel_for_task = cancel.clone();
         // Captured before the spawn so per-instance env overrides (read once
         // at construction -- see `WebRtcTransport::{reconnect_cooldown_ms,
@@ -499,13 +515,14 @@ impl WebRtcTransport {
                     _ = cancel_for_task.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_millis(SWEEPER_INTERVAL_MS.min(1000))) => {}
                 }
-                let connected = handles
-                    .connection_states
-                    .read()
-                    .unwrap()
-                    .values()
-                    .filter(|state| **state == ConnectionState::Connected)
-                    .count();
+                let connected = {
+                    // Read the two transports without nesting their locks.
+                    let other = quic
+                        .upgrade()
+                        .map(|q| q.connected_nodes())
+                        .unwrap_or_default();
+                    bootstrap_peer_count(&handles.connection_states.read().unwrap(), &other)
+                };
                 // Bound relay backpressure and let shutdown interrupt an in-flight probe.
                 tokio::select! {
                     biased;
@@ -530,6 +547,9 @@ impl WebRtcTransport {
                     })
                     .map(|(node, _)| node.clone())
                     .collect();
+                if let Some(quic) = quic.upgrade() {
+                    busy.extend(quic.active_states().into_iter().map(|(id, _)| id));
+                }
                 busy.extend(
                     handles
                         .connect_request_attempt_ids
@@ -640,7 +660,10 @@ impl WebRtcTransport {
                     }
                     if let Some((id, bytes)) = sample {
                         if peer.inbound_activity.record_transport_bytes(&id, bytes)
-                            && mistlib_core::stats::STATS.note_inbound_activity(&node)
+                            && mistlib_core::stats::note_transport_activity(
+                                &*handles.signaler,
+                                &node,
+                            )
                         {
                             handles.clear_suspect(&node);
                         }

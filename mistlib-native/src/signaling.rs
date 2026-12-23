@@ -15,12 +15,16 @@ pub enum BootstrapSignaler {
 }
 
 impl BootstrapSignaler {
+    /// `background` marks a join retried after its failure was reported: Nostr
+    /// then tries each relay once instead of using the initial retry burst.
     pub async fn connect(
         &self,
         incoming_tx: mpsc::Sender<MessageContent>,
+        background: bool,
     ) -> crate::error::Result<()> {
         match self {
             Self::WebSocket(signaler) => signaler.connect(incoming_tx).await,
+            Self::Nostr(signaler) if background => signaler.connect_once(incoming_tx).await,
             Self::Nostr(signaler) => signaler.connect(incoming_tx).await,
         }
     }
@@ -28,6 +32,13 @@ impl BootstrapSignaler {
 
 #[async_trait]
 impl Signaler for BootstrapSignaler {
+    fn protocols(&self) -> Option<&mistlib_core::protocol::PeerProtocols> {
+        match self {
+            Self::WebSocket(_) => None,
+            Self::Nostr(signaler) => signaler.protocols(),
+        }
+    }
+
     async fn send_signaling(
         &self,
         to: &mistlib_core::types::NodeId,
@@ -101,6 +112,12 @@ impl Signaler for BootstrapSignaler {
         match self {
             Self::WebSocket(signaler) => signaler.resolve_peer_key(peer).await,
             Self::Nostr(signaler) => signaler.resolve_peer_key(peer).await,
+        }
+    }
+
+    async fn request_discovery_keys(&self, preferred: &[u64]) {
+        if let Self::Nostr(signaler) = self {
+            signaler.request_discovery_keys(preferred).await;
         }
     }
 

@@ -1,0 +1,40 @@
+name: Published release check
+
+# Re-checks the newest stable and beta releases as users meet them: Release assets, npm
+# dist-tags, the CDN file, version pins and skills at the tag, and every project link in
+# the documents. Catches links and hosted pages that break after a release.
+on:
+  schedule:
+    - cron: '41 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to check (empty: newest stable and beta)'
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [latest, beta]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          CHANNEL: ${{ matrix.channel }}
+        run: |
+          if [ -n "$VERSION" ]; then
+            [ "$CHANNEL" = latest ] || exit 0
+            python qa/released.py --version "$VERSION"
+          else
+            python qa/released.py --latest "$CHANNEL"
+          fi

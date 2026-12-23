@@ -1,3 +1,4 @@
+mod durable;
 pub mod fs;
 pub mod meta;
 pub mod provider;
@@ -85,6 +86,9 @@ impl SelfPositionSource for EngineSessionPositions {
         sessions
             .into_iter()
             .filter_map(|(_, ctx)| {
+                if ctx.nd().is_some() {
+                    return None;
+                }
                 ctx.node_store
                     .lock()
                     .unwrap()
@@ -105,20 +109,26 @@ impl SelfPositionSource for EngineSessionPositions {
 static SWEEPER_STARTED: AtomicBool = AtomicBool::new(false);
 
 pub async fn init_storage(storage_config: &StorageConfig, cache_dir: Option<std::path::PathBuf>) {
+    if let Err(error) = try_init_storage(storage_config, cache_dir).await {
+        tracing::error!("Storage initialization failed: {error}");
+    }
+}
+
+pub async fn try_init_storage(
+    storage_config: &StorageConfig,
+    cache_dir: Option<std::path::PathBuf>,
+) -> mistlib_core::Result<()> {
     if STORAGE.initialized() {
-        return;
+        return Ok(());
     }
 
     let base_dir = cache_dir.unwrap_or_else(|| std::env::temp_dir().join("mistlib_blocks"));
     // Meta lives in a subdirectory of the block dir; a directory name can
     // never collide with a CID block file, and `NativeBlockStore` refuses
     // non-CID names anyway.
-    let meta = crate::storage::meta::NativeMetaStore::new(base_dir.join("meta"))
-        .await
-        .expect("Failed to init meta store");
-    let store = NativeBlockStore::new(base_dir)
-        .await
-        .expect("Failed to init block store");
+    // The block directory's FORMAT guards metadata too.
+    let store = NativeBlockStore::new(&base_dir).await?;
+    let meta = crate::storage::meta::NativeMetaStore::new(base_dir.join("meta")).await?;
 
     let resolver = NetworkPeerResolver::new_with_transfer(
         Arc::new(EngineSessionTransports) as Arc<dyn TransportSource>,
@@ -149,6 +159,7 @@ pub async fn init_storage(storage_config: &StorageConfig, cache_dir: Option<std:
     if STORAGE.set(Arc::new(storage)).is_ok() {
         maybe_start_decay_sweeper(storage_config);
     }
+    Ok(())
 }
 
 /// Spawns the periodic spatial-decay sweep (SPEC-16) if `spatialDecayEnabled`

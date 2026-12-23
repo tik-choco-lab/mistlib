@@ -24,7 +24,9 @@ pub use events::{
     emit_peer_connected, emit_peer_disconnected, emit_relay_connected, emit_relay_disconnected,
     emit_room_join_failed, emit_room_joined, emit_room_left, register_event_callback,
 };
-pub(crate) use events::{reset_storage_room, reset_storage_senders};
+pub(crate) use events::{
+    handle_direct_peer_disconnected, reset_storage_room, reset_storage_senders,
+};
 pub use media::{
     emit_media_track_event, get_local_track, publish_local_track, register_local_track,
     register_media_event_callback, remove_local_track, set_local_track_audience,
@@ -199,6 +201,7 @@ fn config_from_json(data: &str) -> Option<Config> {
         }
     }
 
+    config.validate_nd_rooms().ok()?;
     config.validate_signaling().then_some(config)
 }
 
@@ -291,7 +294,9 @@ fn apply_update_position(engine: &Arc<MistEngine>, self_id: &NodeId, x: f32, y: 
 pub fn update_position(x: f32, y: f32, z: f32) {
     let self_id = self_id();
     for engine in all_session_engines() {
-        apply_update_position(&engine, &self_id, x, y, z);
+        if engine.nd().is_none() {
+            apply_update_position(&engine, &self_id, x, y, z);
+        }
     }
 }
 
@@ -299,8 +304,22 @@ pub fn update_position_in_room(room_id: String, x: f32, y: f32, z: f32) -> Resul
     let Some(engine) = session_engine(&room_id) else {
         return Err(JsValue::from_str(&format!("Room not joined: {}", room_id)));
     };
+    if engine.nd().is_some() {
+        return Err(JsValue::from_str(
+            "use update_position_nd_in_room for an ND room",
+        ));
+    }
     apply_update_position(&engine, &self_id(), x, y, z);
     Ok(())
+}
+
+pub fn update_position_nd_in_room(room_id: &str, coordinates: &[f32]) -> Result<(), JsValue> {
+    let engine = session_engine(room_id).ok_or_else(|| JsValue::from_str("room not joined"))?;
+    let nd = engine
+        .nd()
+        .ok_or_else(|| JsValue::from_str("room has no active ND session"))?;
+    nd.update_position(coordinates)
+        .map_err(|error| JsValue::from_str(&error.to_string()))
 }
 
 /// Merges a `NodeStore::get_connected_nodes_json`/`get_all_nodes_json` array
@@ -320,10 +339,13 @@ fn neighbors_json_for(engine: &Arc<MistEngine>) -> String {
     let connected_nodes = running_ctx(engine)
         .map(|ctx| ctx.transport.get_connected_nodes())
         .unwrap_or_default();
+    let connected_set: std::collections::HashSet<_> = connected_nodes.into_iter().collect();
+    if let Some(nd) = engine.nd() {
+        return nd.nodes_json(&connected_set, false);
+    }
     let Ok(store) = engine.node_store.try_lock() else {
         return "[]".to_string();
     };
-    let connected_set: std::collections::HashSet<_> = connected_nodes.into_iter().collect();
     store.get_connected_nodes_json(&connected_set)
 }
 
@@ -331,16 +353,23 @@ fn all_nodes_json_for(engine: &Arc<MistEngine>) -> String {
     let connected_nodes = running_ctx(engine)
         .map(|ctx| ctx.transport.get_connected_nodes())
         .unwrap_or_default();
+    let connected_set: std::collections::HashSet<_> = connected_nodes.into_iter().collect();
+    if let Some(nd) = engine.nd() {
+        return nd.nodes_json(&connected_set, true);
+    }
     let Ok(store) = engine.node_store.try_lock() else {
         return "[]".to_string();
     };
-    let connected_set: std::collections::HashSet<_> = connected_nodes.into_iter().collect();
     store.get_all_nodes_json(&connected_set)
 }
 
 pub fn get_neighbors() -> String {
     let mut merged = HashMap::new();
-    for engine in all_session_engines() {
+    // The roomless union has a single XYZ schema and deduplicates by ID.
+    for engine in all_session_engines()
+        .into_iter()
+        .filter(|e| e.nd().is_none())
+    {
         merge_json_array_by_id(&mut merged, &neighbors_json_for(&engine));
     }
     serde_json::to_string(&merged.into_values().collect::<Vec<_>>())
@@ -349,7 +378,10 @@ pub fn get_neighbors() -> String {
 
 pub fn get_all_nodes() -> String {
     let mut merged = HashMap::new();
-    for engine in all_session_engines() {
+    for engine in all_session_engines()
+        .into_iter()
+        .filter(|e| e.nd().is_none())
+    {
         merge_json_array_by_id(&mut merged, &all_nodes_json_for(&engine));
     }
     serde_json::to_string(&merged.into_values().collect::<Vec<_>>())
@@ -567,11 +599,15 @@ pub fn get_stats() -> String {
         .map(|(k, v)| (k.0.clone(), *v))
         .collect();
 
+    let mut incompatible = Vec::new();
     let nodes: Vec<_> = SESSIONS.with(|sessions| {
         sessions
             .borrow()
             .iter_in_join_order()
-            .flat_map(|(_, session)| {
+            .flat_map(|(room, session)| {
+                if let Some(protocols) = session.webrtc.signaler.protocols() {
+                    incompatible.extend(protocols.incompatible_peers(room));
+                }
                 let queues = session.engine.bulk_queue_stats();
                 session
                     .webrtc
@@ -597,6 +633,7 @@ pub fn get_stats() -> String {
     }
     let stats = serde_json::json!({
         "peerRelay": peer_relay,
+        "protocol": mistlib_core::protocol::diagnostics(&[], incompatible),
         "messageCount": snapshot.message_count,
         "sendBits": snapshot.send_bits,
         "receiveBits": snapshot.receive_bits,

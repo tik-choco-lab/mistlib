@@ -25,6 +25,250 @@ fn event_from_published_frame(frame: &str) -> NostrEvent {
     serde_json::from_value(items[1].clone()).unwrap()
 }
 
+async fn next_event(rx: &mut mpsc::Receiver<String>) -> NostrEvent {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let frame = rx.recv().await.expect("publisher stopped");
+            if frame.starts_with("[\"EVENT\"") {
+                return event_from_published_frame(&frame);
+            }
+        }
+    })
+    .await
+    .expect("missing Nostr event")
+}
+
+fn nd_signaler(node: &str) -> NostrSignaler {
+    NostrSignaler::new(NodeId(node.into()), config())
+        .with_nd_features(Some(["nd1.37".into(), "ndp.01abcdef2345".into()]))
+}
+
+#[tokio::test]
+async fn nd_mismatch_reannounces_to_a_late_joiner_without_ping_pong_or_requests() {
+    let room = "nd-mismatch";
+    let early = nd_signaler("early");
+    let late = NostrSignaler::new(NodeId("late".into()), config())
+        .with_nd_features(Some(["nd1.37".into(), "ndp.01abcdef2346".into()]));
+    early.set_room_id(room).await.unwrap();
+    late.set_room_id(room).await.unwrap();
+    let (tx, mut early_wire) = mpsc::channel(8);
+    early.senders.lock().await.push(tx);
+    let (tx, mut late_wire) = mpsc::channel(8);
+    late.senders.lock().await.push(tx);
+    let (incoming, mut received) = mpsc::channel(8);
+
+    // The late participant missed the initial advertisement on the relay.
+    late.publish_discovery(room).await.unwrap();
+    early
+        .process_event(next_event(&mut late_wire).await, incoming.clone())
+        .await
+        .unwrap();
+    let reply = next_event(&mut early_wire).await;
+    assert_eq!(reply.kind, early.codec_config.discovery_kind);
+    assert_eq!(reply.tag_value("mistproto_reply"), Some("1"));
+    assert!(!serde_json::to_string(&reply)
+        .unwrap()
+        .contains(&late.identity.public_key));
+    late.process_event(reply, incoming.clone()).await.unwrap();
+    for node in [&early, &late] {
+        let diagnostics =
+            mistlib_core::protocol::diagnostics(&[], node.protocols.incompatible_peers(room));
+        let reason = diagnostics["incompatiblePeers"][0]["reason"]
+            .as_str()
+            .unwrap();
+        assert!(reason.contains("ndp.01abcdef2345") && reason.contains("ndp.01abcdef2346"));
+        assert!(node.requested_pubkeys.lock().await.is_empty());
+        assert!(node
+            .discovery_table
+            .lock()
+            .await
+            .active_pubkeys()
+            .is_empty());
+    }
+    assert!(late_wire.try_recv().is_err());
+    // A fresh signed ordinary advertisement from the same key cannot
+    // trigger a second publication.
+    late.publish_discovery(room).await.unwrap();
+    early
+        .process_event(next_event(&mut late_wire).await, incoming)
+        .await
+        .unwrap();
+    assert!(early_wire.try_recv().is_err());
+    assert!(received.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn nd_late_join_handshake_uses_a_verified_request_then_allows_offers() {
+    let room = "late-join";
+    let a = nd_signaler("early");
+    let b = nd_signaler("late");
+    a.set_room_id(room).await.unwrap();
+    b.set_room_id(room).await.unwrap();
+    let (tx, mut early) = mpsc::channel(8);
+    a.senders.lock().await.push(tx);
+    let (tx, mut late) = mpsc::channel(8);
+    b.senders.lock().await.push(tx);
+    let (incoming, mut received) = mpsc::channel(8);
+
+    // Only A sees a standalone advertisement. B missed A's ephemeral join.
+    b.publish_discovery(room).await.unwrap();
+    let discovery = next_event(&mut late).await;
+    let ad = mistlib_core::protocol::Announcement::from_tags(&discovery.tags).unwrap();
+    assert!(ad.features.contains(&"nd1.37".into()));
+    assert!(ad.features.contains(&"ndp.01abcdef2345".into()));
+    a.process_event(discovery, incoming.clone()).await.unwrap();
+    let request = next_event(&mut early).await;
+    assert!(!b.peer_protocol(&a.local_node_id).can_connect());
+    b.process_event(request.clone(), incoming.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        recv_available(&mut received).await.unwrap().signaling_type,
+        SignalingType::Request
+    );
+    assert!(b.peer_protocol(&a.local_node_id).permits("nd1.37"));
+    let response = next_event(&mut late).await;
+    a.process_event(response, incoming.clone()).await.unwrap();
+    assert_eq!(
+        recv_available(&mut received).await.unwrap().signaling_type,
+        SignalingType::Request
+    );
+    assert!(a
+        .peer_protocol(&b.local_node_id)
+        .permits("ndp.01abcdef2345"));
+    assert_eq!(
+        a.peer_link_secret(&b.local_node_id).await.unwrap(),
+        b.peer_link_secret(&a.local_node_id).await.unwrap()
+    );
+
+    // Re-delivery of the Request must not rebind or trigger a second reply.
+    b.process_event(request, incoming.clone()).await.unwrap();
+    assert!(received.try_recv().is_err());
+    assert!(late.try_recv().is_err());
+    let offer = data(
+        &a.local_node_id,
+        &b.local_node_id,
+        room,
+        SignalingType::Offer,
+    );
+    a.send_signaling(&b.local_node_id, MessageContent::Data(offer))
+        .await
+        .unwrap();
+    b.process_event(next_event(&mut early).await, incoming)
+        .await
+        .unwrap();
+    assert_eq!(
+        recv_available(&mut received).await.unwrap().signaling_type,
+        SignalingType::Offer
+    );
+}
+
+#[tokio::test]
+async fn nd_unconfirmed_or_mismatched_senders_cannot_bind_even_with_a_newer_epoch() {
+    use mistlib_core::signaling::nostr::build_message_event_with_protocol;
+    let room = "nd-rejoin";
+    let local = nd_signaler("local");
+    local.set_room_id(room).await.unwrap();
+    let peer = nd_signaler("peer");
+    let fresh = nd_signaler("peer");
+    let legacy = NostrSignaler::new(peer.local_node_id.clone(), config());
+    let wrong = NostrSignaler::new(peer.local_node_id.clone(), config())
+        .with_nd_features(Some(["nd1.37".into(), "ndp.01abcdef2346".into()]));
+    let (incoming, mut received) = mpsc::channel(10);
+    let event = |sender: &NostrSignaler, epoch, kind| {
+        build_message_event_with_protocol(
+            &sender.codec_config,
+            &sender.crypto,
+            &sender.identity,
+            &local.identity.public_key,
+            &data(&sender.local_node_id, &local.local_node_id, room, kind),
+            1,
+            Some(epoch),
+            Some((&sender.protocols, &[])),
+        )
+        .unwrap()
+    };
+    local
+        .process_event(event(&peer, 1, SignalingType::Request), incoming.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        recv_available(&mut received).await.unwrap().signaling_type,
+        SignalingType::Request
+    );
+    for message in [
+        event(&legacy, 100, SignalingType::Request),
+        event(&fresh, 100, SignalingType::Offer),
+        event(&wrong, 100, SignalingType::Request),
+    ] {
+        local
+            .process_event(message, incoming.clone())
+            .await
+            .unwrap();
+        assert!(received.try_recv().is_err());
+        assert_eq!(
+            local
+                .discovery_table
+                .lock()
+                .await
+                .pubkey_for_node(&peer.local_node_id)
+                .unwrap(),
+            peer.identity.public_key
+        );
+    }
+    assert_eq!(local.protocols.incompatible_peers(room).len(), 3);
+    local
+        .process_event(event(&fresh, 2, SignalingType::Request), incoming.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        recv_available(&mut received).await.unwrap().signaling_type,
+        SignalingType::Rejoin
+    );
+    assert_eq!(
+        recv_available(&mut received).await.unwrap().signaling_type,
+        SignalingType::Request
+    );
+    local
+        .process_event(event(&peer, 101, SignalingType::Request), incoming)
+        .await
+        .unwrap();
+    assert!(received.try_recv().is_err());
+    assert_eq!(
+        local
+            .discovery_table
+            .lock()
+            .await
+            .pubkey_for_node(&peer.local_node_id)
+            .unwrap(),
+        fresh.identity.public_key
+    );
+}
+
+#[tokio::test]
+async fn nd_profile_is_retained_across_key_rotation_and_periodic_refresh() {
+    let mut cfg = config();
+    cfg.ttl_seconds = 1;
+    let room = "nd-refresh";
+    let local = NostrSignaler::new(NodeId("local".into()), cfg)
+        .with_nd_features(Some(["nd1.37".into(), "ndp.01abcdef2345".into()]));
+    local.set_room_id(room).await.unwrap();
+    let (tx, mut relay) = mpsc::channel(8);
+    local.senders.lock().await.push(tx);
+    local.reset_session().await.unwrap();
+    let key = local.current_identity().await.public_key;
+    assert_ne!(key, local.identity.public_key);
+    for _ in 0..2 {
+        let event = next_event(&mut relay).await;
+        assert_eq!(event.pubkey, key);
+        decode_discovery_event(&local.codec_config, &local.crypto, &event, room).unwrap();
+        let ad = mistlib_core::protocol::Announcement::from_tags(&event.tags).unwrap();
+        assert!(ad.features.contains(&"nd1.37".into()));
+        assert!(ad.features.contains(&"ndp.01abcdef2345".into()));
+    }
+    local.close().await.unwrap();
+}
+
 async fn assert_direct_request_from(
     rx: &mut mpsc::Receiver<String>,
     sender: &NostrSignaler,
@@ -468,4 +712,156 @@ async fn live_go_relay_mixed_six_native_nodes_connect_to_wasm_nodes() {
     for node in nodes {
         node.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn protocol_admission_covers_discovery_requests_and_rejoins() {
+    use mistlib_core::protocol::{Announcement, Decision, IncompatibilityReason};
+    use mistlib_core::signaling::nostr::{
+        build_discovery_event_with_protocol, build_message_event_with_sequence_and_joined_at,
+    };
+    let room = "protocol";
+    let local = NostrSignaler::new(NodeId("local".into()), config());
+    let peer = NostrSignaler::new(NodeId("peer".into()), config());
+    let restarted = NostrSignaler::new(peer.local_node_id.clone(), config());
+    let future = NostrSignaler::new(NodeId("future".into()), config());
+    local.set_room_id(room).await.unwrap();
+    let (tx, mut relay) = mpsc::channel(8);
+    local.senders.lock().await.push(tx);
+    let (incoming, mut received) = mpsc::channel(8);
+    let discovery = |sender: &NostrSignaler, announcement: Option<&Announcement>| {
+        build_discovery_event_with_protocol(
+            &sender.codec_config,
+            &sender.crypto,
+            &sender.identity,
+            room,
+            Some(1),
+            &[],
+            announcement,
+        )
+        .unwrap()
+    };
+    let request = |sender: &NostrSignaler, epoch, sequence| {
+        let mut request = data(
+            &sender.local_node_id,
+            &local.local_node_id,
+            room,
+            SignalingType::Request,
+        );
+        request.data.clear();
+        build_message_event_with_sequence_and_joined_at(
+            &sender.codec_config,
+            &sender.crypto,
+            &sender.identity,
+            &local.identity.public_key,
+            &request,
+            sequence,
+            Some(epoch),
+        )
+        .unwrap()
+    };
+    let incompatible = Announcement {
+        wire_generation: 6,
+        min_wire_generation: 5,
+        library_version: "0.9.0".into(),
+        features: vec![],
+    };
+    for _ in 0..2 {
+        local
+            .process_event(discovery(&future, Some(&incompatible)), incoming.clone())
+            .await
+            .unwrap();
+    }
+    local
+        .process_event(request(&future, 1, 1), incoming.clone())
+        .await
+        .unwrap();
+    local.maintain_bootstrap(0).await;
+    assert!(!local
+        .requested_pubkeys
+        .lock()
+        .await
+        .contains(&future.identity.public_key));
+    assert!(local
+        .discovery_table
+        .lock()
+        .await
+        .active_pubkeys()
+        .is_empty());
+    assert!(received.try_recv().is_err());
+    assert!(relay.try_recv().is_err());
+    let rejected = local.protocols.incompatible_peers(room);
+    assert_eq!(rejected.len(), 1);
+    let info = mistlib_core::protocol::diagnostics(&[], rejected);
+    assert_eq!(
+        info["incompatiblePeers"][0]["signalingPubkey"],
+        future.identity.public_key
+    );
+
+    // An announcement without ru1 restricts even a later per-link advertisement.
+    let announced = Announcement {
+        features: vec![],
+        ..Announcement::local(&[])
+    };
+    local
+        .process_event(discovery(&peer, Some(&announced)), incoming.clone())
+        .await
+        .unwrap();
+    assert_direct_request_from(&mut relay, &local, &peer, &peer.local_node_id, room).await;
+    local
+        .process_event(request(&peer, 1, 1), incoming.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        recv_available(&mut received).await.unwrap().signaling_type,
+        SignalingType::Request
+    );
+    assert!(!local.peer_protocol(&peer.local_node_id).permits("ru1"));
+
+    local
+        .process_event(discovery(&peer, None), incoming.clone())
+        .await
+        .unwrap();
+    local
+        .process_event(request(&peer, 2, 2), incoming.clone())
+        .await
+        .unwrap();
+    assert!(received.try_recv().is_err());
+    assert!(local.peer_retry_token(&peer.local_node_id).await.is_none());
+    assert!(matches!(
+        local.peer_protocol(&peer.local_node_id),
+        Decision::Incompatible {
+            reason: IncompatibilityReason::Downgrade { .. }
+        }
+    ));
+
+    // Same NodeId with a genuinely new identity follows the old path,
+    // including the local Rejoin before delivery of its unchanged Request.
+    local
+        .process_event(discovery(&restarted, None), incoming.clone())
+        .await
+        .unwrap();
+    assert_direct_request_from(
+        &mut relay,
+        &local,
+        &restarted,
+        &restarted.local_node_id,
+        room,
+    )
+    .await;
+    local
+        .process_event(request(&restarted, 3, 1), incoming)
+        .await
+        .unwrap();
+    assert_eq!(
+        recv_available(&mut received).await.unwrap().signaling_type,
+        SignalingType::Rejoin
+    );
+    let legacy = recv_available(&mut received).await.unwrap();
+    assert_eq!(legacy.signaling_type, SignalingType::Request);
+    assert_eq!(legacy.data, "");
+    assert_eq!(
+        local.peer_protocol(&peer.local_node_id),
+        Decision::Legacy { generation: 4 }
+    );
 }

@@ -29,7 +29,6 @@ use async_trait::async_trait;
 use mistlib_core::config::{Config, SignalingMode};
 use mistlib_core::engine::{MistEngine, RunningContext};
 use mistlib_core::layers::L0Engine;
-use mistlib_core::overlay::dnve3::strategy::DNVE3Strategy;
 use mistlib_core::overlay::OverlayRouter;
 use mistlib_core::signaling::{
     MessageContent, RoutedSignaler, RoutedSignalingHandler, Signaler, SignalingHandler,
@@ -388,15 +387,19 @@ async fn build_session(
     engine.set_event_handler(Arc::new(WasmEngineEventHandler::new(room_id.clone())));
 
     let config = Arc::new(config);
-    let signaler = build_bootstrap_signaler(&config, &local_id, &config.signaling_url);
-
-    let mut router = OverlayRouter::new(&config, engine.node_store.clone(), local_id.clone());
-    router.add_strategy(Arc::new(DNVE3Strategy::new(
+    let router = OverlayRouter::for_room(
         &config,
         engine.node_store.clone(),
         local_id.clone(),
-        router.routing_table.clone(),
-    )));
+        &room_id,
+    )
+    .map_err(|error| JsValue::from_str(&error.to_string()))?;
+    let signaler = build_bootstrap_signaler(
+        &config,
+        &local_id,
+        &config.signaling_url,
+        router.nd().map(|nd| nd.protocol_features()),
+    );
     let router_arc = Arc::new(router);
 
     struct EngineActionHandler(Arc<MistEngine>);
@@ -495,6 +498,9 @@ async fn build_session(
         Some(relayed) => relayed.clone(),
         None => webrtc.clone(),
     };
+    if let Some(nd) = router_arc.nd() {
+        nd.bind_session(&signaler, network_transport.clone());
+    }
 
     let ctx = RunningContext {
         transport: overlay_transport.clone(),
@@ -555,6 +561,7 @@ fn build_bootstrap_signaler(
     config: &Config,
     local_id: &NodeId,
     signaling_url: &str,
+    nd_features: Option<[String; 2]>,
 ) -> Arc<WasmBootstrapSignaler> {
     match config.signaling.mode {
         SignalingMode::WebSocket => Arc::new(WasmBootstrapSignaler::WebSocket(Arc::new(
@@ -568,6 +575,7 @@ fn build_bootstrap_signaler(
                 .expect("Nostr signaling mode requires validated Nostr config");
             Arc::new(WasmBootstrapSignaler::Nostr(Arc::new(
                 WasmNostrSignaler::new(local_id.clone(), nostr_config)
+                    .with_nd_features(nd_features)
                     .with_local_relay_preference(config.signaling.mode == SignalingMode::NostrAuto),
             )))
         }

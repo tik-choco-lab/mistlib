@@ -85,6 +85,7 @@ pub struct NostrSignaler {
     governor_notify: Arc<tokio::sync::Notify>,
     senders: Arc<Mutex<Vec<mpsc::Sender<String>>>>,
     room_id: Arc<Mutex<Option<String>>>,
+    protocols: Arc<mistlib_core::protocol::PeerProtocols>,
     discovery_table: Arc<Mutex<DiscoveryTable>>,
     bootstrap: Arc<Mutex<DiscoveryBootstrap>>,
     exchanges: Arc<Mutex<DiscoveryExchanges>>,
@@ -107,6 +108,7 @@ pub struct NostrSignaler {
 
 impl NostrSignaler {
     pub fn new(local_node_id: NodeId, config: NostrSignalingConfig) -> Self {
+        let discovery_table = DiscoveryTable::default();
         let codec_config = NostrCodecConfig::from_config(&config);
         let crypto = InvitePskCrypto::new(&config.invite_salt, &config.invite_code);
         let dedupe_ttl = Duration::from_secs(config.ttl_seconds.saturating_mul(2).max(1));
@@ -131,7 +133,8 @@ impl NostrSignaler {
             governor_notify: Default::default(),
             senders: Arc::new(Mutex::new(Vec::new())),
             room_id: Arc::new(Mutex::new(None)),
-            discovery_table: Arc::new(Mutex::new(DiscoveryTable::default())),
+            protocols: discovery_table.protocols(),
+            discovery_table: Arc::new(Mutex::new(discovery_table)),
             bootstrap: Arc::new(Mutex::new(DiscoveryBootstrap::default())),
             exchanges: Arc::new(Mutex::new(DiscoveryExchanges::default())),
             outbox: Arc::new(Mutex::new(DiscoveryOutbox::default())),
@@ -150,6 +153,14 @@ impl NostrSignaler {
             subscription_ids: Arc::new(Mutex::new(None)),
             reconnect_cancel: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Configure the mandatory room profile before joining or cloning this signaler.
+    pub fn with_nd_features(mut self, features: Option<[String; 2]>) -> Self {
+        let table = DiscoveryTable::with_nd_features(features);
+        self.protocols = table.protocols();
+        self.discovery_table = Arc::new(Mutex::new(table));
+        self
     }
 
     /// Enables loopback relay preference for the initial connection.
@@ -309,6 +320,10 @@ impl NostrSignaler {
 
 #[async_trait]
 impl Signaler for NostrSignaler {
+    fn protocols(&self) -> Option<&mistlib_core::protocol::PeerProtocols> {
+        Some(&self.protocols)
+    }
+
     /// Refreshes this peer's `DiscoveryTable` binding on live traffic from
     /// *any* transport. Without it, a pair that finished its handshake and
     /// moved to the overlay stops producing relay messages, the binding
@@ -346,17 +361,24 @@ impl Signaler for NostrSignaler {
     }
 
     async fn peer_link_secret(&self, peer: &NodeId) -> Option<[u8; 32]> {
+        if !self.peer_protocol(peer).can_connect() {
+            return None;
+        }
         let pubkey = self.discovery_table.lock().await.pubkey_for_node(peer)?;
         let identity = self.current_identity().await;
         self.crypto.peer_link_secret(&identity, &pubkey).ok()
     }
 
     async fn resolve_peer_key(&self, _peer: &NodeId) {
+        self.request_discovery_keys(&[]).await;
+    }
+
+    async fn request_discovery_keys(&self, preferred: &[u64]) {
         let Some(room_id) = self.current_room_id().await else {
             return;
         };
         let epoch = self.session_epoch();
-        let unbound = self.discovery_table.lock().await.unbound_pubkeys();
+        let unbound = self.discovery_table.lock().await.resolution_keys(preferred);
         let mut sent = 0;
         for pubkey in unbound {
             if sent == KEY_RESOLVE_REQUESTS {

@@ -1,14 +1,152 @@
 """Fail closed unless all required consumers verified these exact artifacts."""
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
 import re
+import sys
 import tarfile
 import zipfile
 
 from package import sha256
+
+
+def compat_candidate(dist, commit, version):
+    hashes = {}
+    for name in ("native-linux-x86_64", "wasm"):
+        manifest = load(dist / f"candidate-{name}.json")
+        require(manifest.get("id") == name and
+                manifest.get("schema") == 1 and manifest.get("commit") == commit and
+                manifest.get("version") == version, f"stale compatibility candidate {name}")
+        inventory = manifest["files"]
+        artifact = manifest["package"] if name == "wasm" else next(iter(inventory))
+        require(Path(artifact).name == artifact and sha256(dist / artifact) == inventory[artifact],
+                f"compatibility candidate artifact hash mismatch {name}")
+        if name == "wasm":
+            hashes["package"] = inventory[artifact]
+        else:
+            with zipfile.ZipFile(dist / artifact) as archive:
+                binary = manifest["binary"]
+                require(archive.namelist().count(binary) == 1, "missing compatibility candidate library")
+                digest = hashlib.sha256(archive.read(binary)).hexdigest()
+            require(digest == manifest["binarySha256"], "compatibility candidate library hash mismatch")
+            hashes["native"] = digest
+    return hashes
+
+
+def evaluate_compat(dist, matrix_path, api_path, commit, version, compat):
+    """Require full loopback coverage and an API comparison for the shipping candidate."""
+    from api_diff import GATED, METHODS, load_allowlist, pins
+
+    require(matrix_path.is_file(), "missing compatibility matrix")
+    require(api_path.is_file(), "missing API diff")
+    hashes = compat_candidate(dist, commit, version)
+    manifest_path = compat / "baselines.json"
+    manifest = load(manifest_path)
+    expectations = load(compat / "expectations.json")
+    matrix = load(matrix_path)
+    steps = ["first", "messages", "rejoin", "restart", "signaling-recovery", "broadcast", "transfer"]
+    config = matrix["config"]
+    require(matrix.get("schema") == 1 and matrix["dev"].get("commit") == commit,
+            "compatibility matrix belongs to another commit")
+    require(matrix.get("repo") == manifest["repo"] and matrix.get("slots") == manifest["slots"],
+            "compatibility matrix baseline pins differ")
+    require(config.get("steps") == steps and config.get("trials") == 3 and
+            config.get("browser") == "chromium" and config.get("relay") == "loopback" and
+            config.get("iceServers") == [] and config.get("transferBytes") == 262144 and
+            matrix.get("browserVersions", {}).get("chromium") and
+            matrix["host"].get("platform") == "linux" and matrix["host"].get("arch") == "x64",
+            "compatibility matrix must cover the full Linux/Chromium loopback run")
+    require(matrix.get("harnessErrors") == [] and matrix.get("gateFailures") == [],
+            "compatibility matrix reports a harness error or guaranteed pair failure")
+    artifacts = matrix["dev"]["artifacts"]
+    require(set(artifacts) == {"native", "wasm"} and artifacts["native"]["sha256"] == hashes["native"] and
+            artifacts["wasm"]["sha256"] == hashes["package"],
+            "compatibility matrix used different candidate artifacts")
+
+    expected_pairs = {"native-native", "wasm-wasm", "native-wasm", "wasm-native"}
+    expected = {(slot, pair): expectations[slot][pair]["expect"]
+                for slot in manifest["slots"] for pair in expected_pairs}
+    expected.update({("dev-dev", pair): expectations["dev-dev"][pair]["expect"]
+                     for pair in expected_pairs - {"wasm-native"}})
+    pairs = {(entry["slot"], entry["pair"]): entry for entry in matrix["pairs"]}
+    require(set(pairs) == set(expected) and len(pairs) == len(matrix["pairs"]),
+            "compatibility matrix is missing pairs or has duplicates")
+    for (slot, pair), expectation in expected.items():
+        entry = pairs[slot, pair]
+        label = f"{slot}/{pair}"
+        require(expectation in {"pass", "measure"} and entry.get("expect") == expectation and
+                entry.get("harnessError") is None, f"invalid compatibility evidence {label}")
+        pin = manifest["slots"].get(slot)
+        if pin is not None and pin["tag"] is None:
+            require(expectation == "measure" and entry.get("skipped") == pin["reason"],
+                    f"guaranteed compatibility pair skipped: {label}")
+            continue
+        require(entry.get("skipped") is None, f"compatibility pair skipped: {label}")
+        native_a, native_b = (part == "native" for part in pair.split("-"))
+        baseline_hashes = hashes if pin is None else {
+            "native": pin["assets"]["native"]["linux-x86_64"]["binarySha256"],
+            "package": pin["assets"]["package"]["sha256"],
+        }
+        require(entry["artifacts"]["a"]["sha256"] == baseline_hashes["native" if native_a else "package"] and
+                entry["artifacts"]["b"]["sha256"] == hashes["native" if native_b else "package"],
+                f"compatibility pair used different artifacts: {label}")
+        trials = entry["trials"]
+        require(len(trials) == 3 and {trial["index"] for trial in trials} == {0, 1, 2},
+                f"missing compatibility trials: {label}")
+        if expectation == "pass":
+            for trial in trials:
+                require(not trial.get("error") and
+                        all(trial["steps"].get(step, {}).get("status") == "passed" for step in steps),
+                        f"guaranteed compatibility pair failed: {label}")
+                identities = {"a": (pin["commit"], pin["tag"][1:]) if pin else (commit, version),
+                              "b": (commit, version)}
+                sides = set()
+                for client in trial["clients"]:
+                    side = client["side"]
+                    require((client.get("commit"), client.get("version")) == identities.get(side) and
+                            (pin is not None and side == "a" or client.get("dirty") is False),
+                            f"wrong loaded compatibility build: {label}")
+                    sides.add(side)
+                require(sides == set(identities), f"missing loaded compatibility builds: {label}")
+
+    api = load(api_path)
+    require(api.get("schema") == 1 and api.get("commit") == commit and api.get("version") == version and
+            api.get("artifactSha256") == hashes, "API diff belongs to a different candidate")
+    baselines = pins(manifest_path)
+    require(set(api["baselines"]) == set(baselines), "API diff is missing pinned baselines")
+    allowed = load_allowlist(compat / "api-allowlist.json", version)
+    for tag, report in api["baselines"].items():
+        require(GATED <= set(report) <= set(METHODS), f"API diff is missing surfaces for {tag}")
+        for surface, result in report.items():
+            if surface not in GATED:
+                continue  # Report-only surface (Rust API): its snapshot is generated locally.
+            snapshot = compat / "api-baseline" / tag / f"{surface}.json"
+            require(result.get("method") == METHODS[surface] and result.get("snapshotSha256") == sha256(snapshot),
+                    f"API diff used a different inventory for {tag}/{surface}")
+            for change in result["changes"]:
+                key = (surface, change["item"])
+                require(not change.get("gated", change["kind"] not in ("added", "widened")) or
+                        (key in allowed and change.get("allowlist") == allowed[key]),
+                        f"unallowlisted breaking API diff: {tag}/{surface}/{change['item']}")
+    require(api.get("unallowlistedBreaking") == 0, "API diff reports unallowlisted breaking changes")
+
+
+def compat_main(argv):
+    parser = argparse.ArgumentParser(description=evaluate_compat.__doc__)
+    for name in ("dist", "matrix", "api"):
+        parser.add_argument(f"--{name}", required=True, type=Path)
+    for name in ("commit", "version"):
+        parser.add_argument(f"--{name}", required=True)
+    args = parser.parse_args(argv)
+    try:
+        evaluate_compat(args.dist, args.matrix, args.api, args.commit, args.version,
+                        Path(__file__).with_name("compat"))
+    except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as error:
+        parser.exit(1, f"compatibility gate: {error}\n")
+    print(f"Compatibility gate passed for {args.version} ({args.commit})")
 
 
 def require(condition, message):
@@ -299,4 +437,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["compat"]:
+        compat_main(sys.argv[2:])
+    else:
+        main()

@@ -1,4 +1,4 @@
-use super::super::event::random_subscription_id;
+use super::super::event::{random_subscription_id, NostrEvent};
 use super::super::limits::MAX_NOSTR_SIGNALING_PLAINTEXT_BYTES;
 use crate::error::{MistError, Result};
 use crate::signaling::SignalingData;
@@ -12,6 +12,8 @@ struct NostrMessageEnvelope {
     sequence: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     sender_joined_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovery: Option<NostrEvent>,
     data: SignalingData,
 }
 
@@ -21,12 +23,14 @@ pub(super) struct DecodedMessageEnvelope {
     pub(super) message_id: Option<String>,
     pub(super) sequence: Option<u64>,
     pub(super) sender_joined_at: Option<u64>,
+    pub(super) discovery: Option<NostrEvent>,
 }
 
 pub(super) fn encode_message_envelope_with_joined_at(
     data: &SignalingData,
     sequence: u64,
     sender_joined_at: Option<u64>,
+    discovery: Option<NostrEvent>,
 ) -> Result<Vec<u8>> {
     if sequence == 0 {
         return Err(MistError::Signaling(
@@ -38,6 +42,7 @@ pub(super) fn encode_message_envelope_with_joined_at(
         message_id: random_subscription_id(),
         sequence,
         sender_joined_at,
+        discovery,
         data: data.clone(),
     };
     let encoded = serde_json::to_vec(&envelope)?;
@@ -66,6 +71,7 @@ pub(super) fn decode_message_envelope(plaintext: &[u8]) -> Result<DecodedMessage
             message_id: None,
             sequence: None,
             sender_joined_at: None,
+            discovery: None,
         });
     }
 
@@ -90,5 +96,6 @@ pub(super) fn decode_message_envelope(plaintext: &[u8]) -> Result<DecodedMessage
         message_id: Some(envelope.message_id),
         sequence: Some(envelope.sequence),
         sender_joined_at: envelope.sender_joined_at,
+        discovery: envelope.discovery,
     })
 }

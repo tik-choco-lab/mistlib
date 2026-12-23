@@ -5,9 +5,20 @@ use super::{
 use super::{rust_node_id, SessionCtx, ENGINE};
 
 impl SessionCtx {
-    pub async fn check_and_dispatch_aoi(&self) {
-        let connected_ids = self
-            .overlay
+    fn connected_ids(&self) -> std::collections::HashSet<mistlib_core::NodeId> {
+        if self.nd().is_some() {
+            // This timer can run just before the overlay timer. Use the
+            // current transport state to avoid one last stale AOI update.
+            if let Some(links) = &self.link_selector {
+                return links
+                    .get_active_connection_states()
+                    .into_iter()
+                    .filter(|(_, state)| *state == mistlib_core::ConnectionState::Connected)
+                    .map(|(id, _)| id)
+                    .collect();
+            }
+        }
+        self.overlay
             .as_ref()
             .map(|overlay| {
                 overlay
@@ -17,7 +28,21 @@ impl SessionCtx {
                     .connected_nodes
                     .clone()
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    pub async fn check_and_dispatch_aoi(&self) {
+        let connected_ids = self.connected_ids();
+        if let Some(nd) = self.nd() {
+            for event in nd.aoi_events(&self.aoi_nodes, &connected_ids) {
+                if self.cancel.is_cancelled() {
+                    break;
+                }
+                let (code, from, payload) = event.into_application_event();
+                dispatch_event(code, &self.room_id, &from, &payload);
+            }
+            return;
+        }
 
         let (aoi_entered, aoi_left) = {
             let mut store = self.node_store.lock().unwrap();
@@ -77,12 +102,7 @@ impl SessionCtx {
     }
 
     pub async fn check_and_dispatch_neighbors(&self) {
-        let connected_ids = if let Some(overlay) = &self.overlay {
-            let rt = overlay.routing_table.lock().unwrap();
-            rt.connected_nodes.clone()
-        } else {
-            std::collections::HashSet::new()
-        };
+        let connected_ids = self.connected_ids();
 
         if self.connection_loss.update(connected_ids.len()) {
             let from = ENGINE.self_id.lock().unwrap().clone();
@@ -94,7 +114,9 @@ impl SessionCtx {
             );
         }
 
-        let nodes = {
+        let nodes = if let Some(nd) = self.nd() {
+            nd.neighbors_json(&connected_ids)
+        } else {
             let store = self.node_store.lock().unwrap();
             store.get_connected_nodes_json(&connected_ids).into_bytes()
         };

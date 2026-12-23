@@ -28,8 +28,8 @@ pub use app::{
     request_keyframe_blocking, send_message, send_message_direct, send_message_direct_wait,
     send_message_direct_wait_in_room, send_message_in_room, set_config, set_local_track_audience,
     shutdown, try_send_message, try_send_message_in_room, unpublish_local_track, update_position,
-    update_position_in_room, write_local_rtp, DELIVERY_RELIABLE, DELIVERY_RELIABLE_UNORDERED,
-    DELIVERY_UNRELIABLE, DELIVERY_UNRELIABLE_ORDERED,
+    update_position_in_room, update_position_nd_in_room, write_local_rtp, DELIVERY_RELIABLE,
+    DELIVERY_RELIABLE_UNORDERED, DELIVERY_UNRELIABLE, DELIVERY_UNRELIABLE_ORDERED,
 };
 pub use error::{MistError, Result};
 pub use events::*;

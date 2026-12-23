@@ -1,7 +1,9 @@
 use async_trait::async_trait;
 use js_sys::{Object, Promise, Reflect, Uint8Array};
 use mistlib_core::error::{MistError, Result};
-use mistlib_core::storage::BlockStore;
+use mistlib_core::storage::{format, BlockStore};
+use std::{cell::RefCell, rc::Rc};
+use tokio::sync::OnceCell;
 use wasm_bindgen::{prelude::wasm_bindgen, JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::FileSystemDirectoryHandle;
@@ -39,9 +41,52 @@ pub(crate) async fn call_async_method(
     JsFuture::from(promise).await
 }
 
-/// Opens (creating if needed) a top-level OPFS directory. Shared by the
-/// block store (`mistlib-blocks`) and the meta store (`mistlib-meta`).
+#[wasm_bindgen(module = "/src/storage/format.js")]
+extern "C" {
+    #[wasm_bindgen(catch, js_name = openFormat)]
+    async fn open_format(
+        dir: &FileSystemDirectoryHandle,
+        name: &str,
+        initial: Uint8Array,
+        limit: usize,
+    ) -> std::result::Result<JsValue, JsValue>;
+}
+
+// KV can open before room initialization. Both stores share the same checked
+// block directory and marker. Failed opens are never cached.
+thread_local! {
+    static BLOCKS: RefCell<Rc<OnceCell<FileSystemDirectoryHandle>>> = Default::default();
+}
+
+pub(super) fn reset_directory() {
+    BLOCKS.with(|blocks| *blocks.borrow_mut() = Default::default());
+}
+
 pub(crate) async fn get_dir(name: &str) -> Result<FileSystemDirectoryHandle> {
+    let blocks = BLOCKS.with(|blocks| blocks.borrow().clone());
+    let dir = blocks
+        .get_or_try_init(|| async {
+            let dir = open_dir(STORAGE_DIR).await?;
+            let marker = open_format(
+                &dir,
+                format::MARKER,
+                Uint8Array::from(format::initial_marker().as_slice()),
+                format::MAX_MARKER_BYTES,
+            )
+            .await
+            .map_err(|err| format::unreadable(format!("{err:?}")))?;
+            format::validate(&Uint8Array::new(&marker).to_vec())?;
+            Ok::<_, MistError>(dir)
+        })
+        .await?;
+    if name == STORAGE_DIR {
+        Ok(dir.clone())
+    } else {
+        open_dir(name).await
+    }
+}
+
+async fn open_dir(name: &str) -> Result<FileSystemDirectoryHandle> {
     let window = web_sys::window().ok_or_else(|| MistError::Internal("No window".into()))?;
 
     let root_js = JsFuture::from(window.navigator().storage().get_directory())
@@ -66,7 +111,11 @@ pub(crate) async fn get_dir(name: &str) -> Result<FileSystemDirectoryHandle> {
         .map_err(|_| MistError::Internal("dir is not FileSystemDirectoryHandle".into()))
 }
 
-async fn get_block_dir() -> Result<FileSystemDirectoryHandle> {
+async fn get_block_dir(cid: &str) -> Result<FileSystemDirectoryHandle> {
+    // Reserve FORMAT even for direct block-store callers.
+    if !mistlib_core::storage::is_valid_cid(cid) {
+        return Err(MistError::Internal("Invalid block CID".into()));
+    }
     get_dir(STORAGE_DIR).await
 }
 
@@ -186,17 +235,17 @@ impl BlockStore for WasmBlockStore {
     }
 
     async fn store_block(&self, cid: &str, data: &[u8]) -> Result<()> {
-        let dir = get_block_dir().await?;
+        let dir = get_block_dir(cid).await?;
         write_file(&dir, cid, data).await
     }
 
     async fn load_block(&self, cid: &str) -> Result<Option<Vec<u8>>> {
-        let dir = get_block_dir().await?;
+        let dir = get_block_dir(cid).await?;
         read_file(&dir, cid).await
     }
 
     async fn delete_block(&self, cid: &str) -> Result<()> {
-        let dir = get_block_dir().await?;
+        let dir = get_block_dir(cid).await?;
         remove_file(&dir, cid).await
     }
 }

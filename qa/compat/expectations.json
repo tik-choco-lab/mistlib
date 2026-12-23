@@ -1,0 +1,72 @@
+{
+  "schema": 1,
+  "latest-stable": {
+    "native-native": {
+      "expect": "measure",
+      "reason": "PROVISIONAL decision (2026-12-18), to be confirmed by the release owner: v0.7.3 passed every step, but after a rejoin it holds ReliableOrdered messages for about 8-9 s (fixed in 0.8.0-beta.7), close to the 10 s delivery deadline, so gating would fail on timing. The delay is recorded per trial in matrix.json (rejoinDelay). Revisit when the latest stable is 0.8.x or later.",
+      "provisional": true
+    },
+    "wasm-wasm": {
+      "expect": "measure",
+      "reason": "PROVISIONAL decision (2026-12-18), to be confirmed by the release owner: v0.7.3 passed every step, but after a rejoin it holds ReliableOrdered messages for about 8-9 s (fixed in 0.8.0-beta.7), close to the 10 s delivery deadline, so gating would fail on timing. The delay is recorded per trial in matrix.json (rejoinDelay). Revisit when the latest stable is 0.8.x or later.",
+      "provisional": true
+    },
+    "native-wasm": {
+      "expect": "measure",
+      "reason": "PROVISIONAL decision (2026-12-18), to be confirmed by the release owner: v0.7.3 passed every step, but after a rejoin it holds ReliableOrdered messages for about 8-9 s (fixed in 0.8.0-beta.7), close to the 10 s delivery deadline, so gating would fail on timing. The delay is recorded per trial in matrix.json (rejoinDelay). Revisit when the latest stable is 0.8.x or later.",
+      "provisional": true
+    },
+    "wasm-native": {
+      "expect": "measure",
+      "reason": "PROVISIONAL decision (2026-12-18), to be confirmed by the release owner: v0.7.3 passed every step, but after a rejoin it holds ReliableOrdered messages for about 8-9 s (fixed in 0.8.0-beta.7), close to the 10 s delivery deadline, so gating would fail on timing. The delay is recorded per trial in matrix.json (rejoinDelay). Revisit when the latest stable is 0.8.x or later.",
+      "provisional": true
+    }
+  },
+  "previous-release": {
+    "native-native": {
+      "expect": "pass",
+      "reason": "Passed every step against the pre-change and post-change dev builds on 2026-12-18 (docs/investigation/compat-2026-12-18). The newest published build must keep interoperating with develop."
+    },
+    "wasm-wasm": {
+      "expect": "pass",
+      "reason": "Passed every step against the pre-change and post-change dev builds on 2026-12-18 (docs/investigation/compat-2026-12-18). The newest published build must keep interoperating with develop."
+    },
+    "native-wasm": {
+      "expect": "pass",
+      "reason": "Passed every step against the pre-change and post-change dev builds on 2026-12-18 (docs/investigation/compat-2026-12-18). The newest published build must keep interoperating with develop."
+    },
+    "wasm-native": {
+      "expect": "pass",
+      "reason": "Passed every step against the pre-change and post-change dev builds on 2026-12-18 (docs/investigation/compat-2026-12-18). The newest published build must keep interoperating with develop."
+    }
+  },
+  "previous-minor": {
+    "native-native": {
+      "expect": "measure",
+      "reason": "Older than the latest stable line; recorded, not guaranteed. Same 8-9 s hold after a rejoin as v0.7.3."
+    },
+    "wasm-wasm": {
+      "expect": "measure",
+      "reason": "Older than the latest stable line; recorded, not guaranteed. Same 8-9 s hold after a rejoin as v0.7.3."
+    },
+    "native-wasm": {
+      "expect": "measure",
+      "reason": "Older than the latest stable line; recorded, not guaranteed. Same 8-9 s hold after a rejoin as v0.7.3."
+    },
+    "wasm-native": {
+      "expect": "measure",
+      "reason": "Older than the latest stable line; recorded, not guaranteed. Same 8-9 s hold after a rejoin as v0.7.3."
+    }
+  },
+  "dev-dev": {
+    "native-native": {
+      "expect": "pass"
+    },
+    "wasm-wasm": {
+      "expect": "pass"
+    },
+    "native-wasm": {
+      "expect": "pass"
+    }
+  }
+}

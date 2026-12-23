@@ -1,4 +1,4 @@
-use mistlib_core::signaling::nostr::{build_discovery_event_with_transports, event_frame_json};
+use mistlib_core::signaling::nostr::{build_discovery_event_with_protocol, event_frame_json};
 use mistlib_core::stats::STATS;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -18,6 +18,7 @@ impl NostrSignaler {
         let room_state = Arc::downgrade(&self.room_id);
         let senders = Arc::downgrade(&self.senders);
         let codec_config = self.codec_config.clone();
+        let protocols = self.protocols.clone();
         let crypto = self.crypto.clone();
         let identity = self.identity.clone();
         let rotated_identity = Arc::downgrade(&self.rotated_identity);
@@ -51,13 +52,15 @@ impl NostrSignaler {
                     Some(joined_at) => *joined_at.lock().await,
                     None => break,
                 };
-                let frame = match build_discovery_event_with_transports(
+                let transports = crate::transports::selector::announced_transports();
+                let frame = match build_discovery_event_with_protocol(
                     &codec_config,
                     &crypto,
                     &active_identity,
                     &room_id,
                     joined_at,
-                    crate::transports::selector::announced_transports(),
+                    transports,
+                    Some(&protocols.announcement(transports)),
                 )
                 .and_then(|event| event_frame_json(&event))
                 {

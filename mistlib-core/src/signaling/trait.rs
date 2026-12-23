@@ -7,6 +7,17 @@ use async_trait::async_trait;
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait Signaler: HostSendSync {
     async fn send_signaling(&self, to: &NodeId, msg: MessageContent) -> Result<()>;
+    /// Only Nostr has authenticated discovery announcements.
+    fn protocols(&self) -> Option<&crate::protocol::PeerProtocols> {
+        None
+    }
+
+    fn peer_protocol(&self, peer: &NodeId) -> crate::protocol::Decision {
+        self.protocols()
+            .and_then(|p| p.decision(peer))
+            .unwrap_or_else(crate::protocol::Decision::unannounced)
+    }
+
     /// Called only after a transport reaches Connected, never for signaling traffic.
     fn note_peer_connected(&self, _peer: &NodeId) {}
 
@@ -108,6 +119,10 @@ pub trait Signaler: HostSendSync {
     /// only identifies some members to each other, and a restarted peer has a
     /// new key, so ask members of unknown identity who they are.
     async fn resolve_peer_key(&self, _peer: &NodeId) {}
+
+    /// Request signed bindings for already known discovery identities, in
+    /// the order suggested by local ND distances. Empty means no preference.
+    async fn request_discovery_keys(&self, _preferred: &[u64]) {}
 
     async fn close(&self) -> Result<()>;
 }

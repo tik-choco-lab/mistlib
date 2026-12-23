@@ -1,0 +1,139 @@
+{
+  "assetSha256": {
+    "mistlib-native-linux-x86_64-v0.6.6.zip": "03dd93c6b2d9116e398db937a9c0e3291c72f376972ba5e1ab5137a0ee19e203",
+    "tik-choco-mistlib-0.6.6.tgz": "b2ce8baae47a8544d79637aa5510222bb04571d0884eb38e4da0b92f4f979dc4"
+  },
+  "commit": "d88c4d9838b9f8f96cadde7071e109e68b0c7602",
+  "items": {
+    "default": [
+      "function (?{module_or_path:InitInput|Promise<InitInput>}|InitInput|Promise<InitInput>):Promise<InitOutput>"
+    ],
+    "get_all_nodes": [
+      "function ():string"
+    ],
+    "get_all_nodes_in_room": [
+      "function (string):string"
+    ],
+    "get_build_info": [
+      "function ():string"
+    ],
+    "get_config": [
+      "function ():string"
+    ],
+    "get_local_track": [
+      "function (string):MediaStreamTrack|undefined"
+    ],
+    "get_neighbors": [
+      "function ():string"
+    ],
+    "get_neighbors_in_room": [
+      "function (string):string"
+    ],
+    "get_stats": [
+      "function ():string"
+    ],
+    "get_version": [
+      "function ():string"
+    ],
+    "init": [
+      "function (string,string):void"
+    ],
+    "initSync": [
+      "function ({module:SyncInitInput}|SyncInitInput):InitOutput"
+    ],
+    "init_with_config": [
+      "function (string,string):boolean"
+    ],
+    "is_room_joined": [
+      "function (string):boolean"
+    ],
+    "join_room": [
+      "function (string):void"
+    ],
+    "join_room_async": [
+      "function (string):Promise<any>"
+    ],
+    "leave_room": [
+      "function ():void"
+    ],
+    "leave_room_id": [
+      "function (string):void"
+    ],
+    "leave_room_id_async": [
+      "function (string):Promise<any>"
+    ],
+    "publish_local_track": [
+      "function (string):void"
+    ],
+    "register_event_callback": [
+      "function (Function):void"
+    ],
+    "register_local_track": [
+      "function (string,MediaStreamTrack):void"
+    ],
+    "register_media_event_callback": [
+      "function (Function):void"
+    ],
+    "remove_local_track": [
+      "function (string):void"
+    ],
+    "send_message": [
+      "function (string,Uint8Array,number):void"
+    ],
+    "send_message_in_room": [
+      "function (string,string,Uint8Array,number):void"
+    ],
+    "set_config": [
+      "function (string):boolean"
+    ],
+    "set_local_track_audience": [
+      "function (string,string[]|null|undefined):void"
+    ],
+    "set_local_track_enabled": [
+      "function (string,boolean):void"
+    ],
+    "storage_add": [
+      "function (string,Uint8Array):Promise<string>"
+    ],
+    "storage_add_at": [
+      "function (string,Uint8Array,number,number,number):Promise<string>"
+    ],
+    "storage_add_pinned": [
+      "function (string,Uint8Array):Promise<string>"
+    ],
+    "storage_get": [
+      "function (string):Promise<Uint8Array>"
+    ],
+    "storage_is_pinned": [
+      "function (string):Promise<boolean>"
+    ],
+    "storage_kv_delete": [
+      "function (string):Promise<void>"
+    ],
+    "storage_kv_get": [
+      "function (string):Promise<Uint8Array|undefined>"
+    ],
+    "storage_kv_set": [
+      "function (string,Uint8Array):Promise<void>"
+    ],
+    "storage_pin": [
+      "function (string):Promise<void>"
+    ],
+    "storage_unpin": [
+      "function (string):Promise<void>"
+    ],
+    "unpublish_local_track": [
+      "function (string):void"
+    ],
+    "update_position": [
+      "function (number,number,number):void"
+    ],
+    "update_position_in_room": [
+      "function (string,number,number,number):void"
+    ]
+  },
+  "method": "Exported TypeScript functions, classes and methods",
+  "schema": 1,
+  "surface": "wasm",
+  "tag": "v0.6.6"
+}

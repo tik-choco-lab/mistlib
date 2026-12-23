@@ -1,9 +1,10 @@
 use super::WasmNostrSignaler;
 use mistlib_core::error::MistError;
+use mistlib_core::protocol::DiscoveryAdmission;
 use mistlib_core::signaling::nostr::{
     accept_message_order as accept_nostr_message_order,
     accept_sender_for_payload as accept_nostr_sender_for_payload, decode_discovery_event,
-    decode_message_event, is_broadcast_sentinel_message, is_room_mailbox_message,
+    decode_message_event_with_discovery, is_broadcast_sentinel_message, is_room_mailbox_message,
     record_discovery_and_should_request, NostrEvent, DEFAULT_MAX_DISCOVERY_RESPONDERS_PER_PEER,
 };
 use mistlib_core::signaling::{MessageContent, SignalingData, SignalingType};
@@ -44,6 +45,28 @@ impl WasmNostrSignaler {
                     "[DiscoveryRetired] action=drop reason=replay pubkey={}",
                     decoded.signaling_pubkey
                 );
+                return Ok(());
+            }
+            let admission = self.protocols.observe_discovery(
+                &decoded.signaling_pubkey,
+                &[],
+                &event.tags,
+                web_time::Instant::now(),
+            );
+            if admission != DiscoveryAdmission::Admit {
+                self.governor
+                    .lock()
+                    .unwrap()
+                    .retire(&decoded.signaling_pubkey);
+                self.exchanges
+                    .lock()
+                    .unwrap()
+                    .retire(&decoded.signaling_pubkey, web_time::Instant::now());
+                if admission == DiscoveryAdmission::RefuseAndAnnounce {
+                    if let Err(err) = self.publish_discovery_announcement(&room_id, true) {
+                        tracing::debug!("Nostr profile mismatch announcement unavailable: {err}");
+                    }
+                }
                 return Ok(());
             }
             // A peer that disconnected and rejoined advertises a newer joined_at.
@@ -145,7 +168,7 @@ impl WasmNostrSignaler {
         else {
             return Ok(());
         };
-        let decoded = match decode_message_event(
+        let (decoded, discovery) = match decode_message_event_with_discovery(
             &self.codec_config,
             &self.crypto,
             &self.current_identity(),
@@ -182,7 +205,18 @@ impl WasmNostrSignaler {
             }
             Err(err) => return Err(err),
         };
-        if !self.mark_seen_if_current(&event.id, &room_id) {
+        if !self.mark_seen_if_current(&event.id, &room_id)
+            || discovery
+                .as_ref()
+                .is_some_and(|d| !self.mark_seen_if_current(&d.id, &room_id))
+        {
+            return Ok(());
+        }
+        if discovery.is_none()
+            && !self
+                .protocols
+                .allows_message_without_discovery(&decoded.sender_pubkey)
+        {
             return Ok(());
         }
         let mut incoming = decoded.data;
@@ -228,6 +262,9 @@ impl WasmNostrSignaler {
             let sender_rank = self
                 .codec_config
                 .topology_rank(&room_id, &decoded.sender_pubkey);
+            if !table.admit_message_protocol(&decoded.sender_pubkey, &[], discovery.as_ref()) {
+                return Ok(());
+            }
             let outcome = table.bind_node_with_stamp(
                 incoming.sender_id.clone(),
                 decoded.sender_pubkey.clone(),

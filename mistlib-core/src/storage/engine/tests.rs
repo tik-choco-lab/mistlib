@@ -1460,6 +1460,46 @@ fn fetched_corrupt_block_is_rejected_before_cache_or_accounting() {
     assert_eq!(engine.manager.lock().unwrap().current_usage(), 0);
 }
 
+#[test]
+fn damaged_local_blocks_are_never_returned_and_are_repaired_from_peers() {
+    let data = vec![7u8; CHUNK_SIZE + 10];
+    let source = StorageEngine::new(
+        MemBlockStore::new(),
+        CountingResolver::new(HashMap::new()),
+        u64::MAX,
+        None,
+        SpatialPolicy::default(),
+    );
+    let root = block_on(source.add("f", &data)).unwrap();
+    let intact = source.store.blocks.lock().unwrap().clone();
+
+    for damaged in intact.keys() {
+        for (peers, readable) in [(HashMap::new(), false), (intact.clone(), true)] {
+            let store = MemBlockStore::new();
+            *store.blocks.lock().unwrap() = intact.clone();
+            store
+                .blocks
+                .lock()
+                .unwrap()
+                .insert(damaged.clone(), Vec::new());
+            let engine = StorageEngine::new(
+                store,
+                CountingResolver::new(peers),
+                u64::MAX,
+                None,
+                SpatialPolicy::default(),
+            );
+            let result = block_on(engine.get(&root));
+            if readable {
+                assert_eq!(result.unwrap(), data);
+                assert_eq!(*engine.store.blocks.lock().unwrap(), intact);
+            } else {
+                assert!(matches!(result, Err(MistError::Network(_))));
+            }
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn get_concurrency_uses_config_and_clamps_to_one_through_64() {
     // Tiny valid blocks let us exercise the upper clamp without allocating 64 MiB.

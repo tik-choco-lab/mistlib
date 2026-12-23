@@ -211,10 +211,32 @@ def main():
 
     pointer, size = C.c_void_p, C.c_size_t
     callback_type = C.CFUNCTYPE(None, C.c_uint32, pointer, size, pointer, size, pointer, size)
+    version = "unknown version"
+    shims = set()
+    rooms = set()
+
+    def ffi(name, fallback=None):
+        fn = getattr(lib, name, None)
+        if fn is not None:
+            return fn
+        if fallback and (fn := getattr(lib, fallback, None)) is not None:
+            shim = f"{name} -> {fallback}"
+            with lock:
+                first_use = shim not in shims
+                shims.add(shim)
+            if first_use:
+                emit({"shim": shim})
+            return fn
+        raise ValueError(f"unsupported by {version}: {name}")
+
+    def in_room(name, room, *args):
+        if getattr(lib, name, None) is None and rooms == {room}:
+            return ffi(name, name.removesuffix("_in_room"))(*args)
+        return ffi(name)(room, len(room), *args)
 
     def send_control(room, target, data):
         room, target = room.encode(), target.encode()
-        lib.send_message_in_room(room, len(room), target, len(target), data, len(data), 0)
+        in_room("send_message_in_room", room, target, len(target), data, len(data), 0)
 
     control = ControlProbe(send_control)
 
@@ -234,39 +256,49 @@ def main():
         "join_room": ([C.c_char_p, size], None),
         "leave_room_id": ([C.c_char_p, size], None),
         "leave_all_rooms": ([], None),
+        "leave_room": ([], None),
         "update_position_in_room": ([C.c_char_p, size, C.c_float, C.c_float, C.c_float], None),
+        "update_position_nd_in_room": ([C.c_char_p, size, C.POINTER(C.c_float), size], C.c_bool),
+        "update_position": ([C.c_float, C.c_float, C.c_float], None),
         "send_message_in_room": ([C.c_char_p, size, C.c_char_p, size, C.c_char_p, size, C.c_uint32], None),
+        "send_message": ([C.c_char_p, size, C.c_char_p, size, C.c_uint32], None),
         "get_build_info": ([pointer, size], C.c_uint32),
         "get_version": ([pointer, size], C.c_uint32),
         "get_stats": ([pointer, size], C.c_uint32),
+        "get_config": ([pointer, size], C.c_uint32),
+        "set_config": ([C.c_char_p, size], None),
         "storage_add": ([C.c_char_p, size, C.c_char_p, size, pointer, size], C.c_uint32),
         "storage_get": ([C.c_char_p, size, pointer, size], C.c_uint32),
     }
     for name, (args, result) in signatures.items():
-        fn = getattr(lib, name)
-        fn.argtypes, fn.restype = args, result
-    lib.register_event_callback_v2(callback)  # Keep callback alive for the process lifetime.
+        fn = getattr(lib, name, None)
+        if fn is not None:
+            fn.argtypes, fn.restype = args, result
+
+    def read_json(name):
+        buffer = C.create_string_buffer(1024 * 1024)
+        length = ffi(name)(buffer, len(buffer))
+        if not 0 < length <= len(buffer):
+            raise ValueError(f"{name} returned invalid length {length}")
+        return json.loads(buffer.raw[:length])
+
+    telemetry = TelemetrySampler(lambda: read_json("get_stats"))
+    version_buffer = C.create_string_buffer(1024)
+    version_length = ffi("get_version")(version_buffer, len(version_buffer))
+    if not 0 < version_length <= len(version_buffer):
+        raise ValueError("get_version returned invalid length")
+    version = version_buffer.raw[:version_length].decode()
+    info = read_json("get_build_info")
+    if version != info["version"]:
+        raise ValueError("native version exports disagree")
+    ffi("register_event_callback_v2")(callback)  # Keep callback alive for the process lifetime.
     log_callback = None
     if os.environ.get("RUST_LOG", "off") != "off":
         # Opt-in diagnostics (QA_RUST_LOG): library logs go to stderr, which the harness saves.
         log_type = C.CFUNCTYPE(None, C.c_uint32, C.c_void_p, C.c_size_t)
         log_callback = log_type(lambda level, ptr, length: sys.stderr.write(
             f"{time.monotonic():.3f} LOG{level} {C.string_at(ptr, length).decode(errors='replace')}\n"))
-        lib.register_log_callback(log_callback)
-
-    def read_json(name):
-        buffer = C.create_string_buffer(1024 * 1024)
-        length = getattr(lib, name)(buffer, len(buffer))
-        if not 0 < length <= len(buffer):
-            raise ValueError(f"{name} returned invalid length {length}")
-        return json.loads(buffer.raw[:length])
-
-    telemetry = TelemetrySampler(lambda: read_json("get_stats"))
-    info = read_json("get_build_info")
-    version_buffer = C.create_string_buffer(1024)
-    version_length = lib.get_version(version_buffer, len(version_buffer))
-    if not 0 < version_length <= len(version_buffer) or version_buffer.raw[:version_length].decode() != info["version"]:
-        raise ValueError("native version exports disagree")
+        ffi("register_log_callback")(log_callback)
     emit({"ready": info})
     get_lock = threading.Lock()
 
@@ -288,19 +320,37 @@ def main():
             if op == "init":
                 node = command["node"].encode()
                 config = json.dumps(command["config"]).encode()
-                if not lib.init_with_config(node, len(node), config, len(config)):
+                if not ffi("init_with_config")(node, len(node), config, len(config)):
                     raise ValueError("init_with_config rejected configuration")
-            elif op in ("join", "leave"):
-                getattr(lib, "join_room" if op == "join" else "leave_room_id")(room, len(room))
+            elif op == "join":
+                ffi("join_room")(room, len(room))
+                rooms.add(room)
+            elif op == "leave":
+                ffi("leave_room_id")(room, len(room))
+                rooms.discard(room)
             elif op == "leave-all":
-                lib.leave_all_rooms()
+                ffi("leave_all_rooms", "leave_room")()
+                rooms.clear()
             elif op == "position":
-                lib.update_position_in_room(room, len(room), *command["position"])
+                in_room("update_position_in_room", room, *command["position"])
+            elif op == "position-all":
+                ffi("update_position")(*command["position"])
+            elif op == "position-nd":
+                # JSON transports non-finite test inputs as strings.
+                point = command["position"]
+                coords = (C.c_float * len(point))(*map(float, point))
+                value = ffi("update_position_nd_in_room")(room, len(room), coords, len(coords))
             elif op == "send":
-                target, data = command["target"].encode(), bytes(command["data"])
-                lib.send_message_in_room(room, len(room), target, len(target), data, len(data), 0)
+                send_control(command["room"], command["target"], bytes(command["data"]))
+            elif op == "send-auto":
+                target, payload = command["target"].encode(), bytes(command["data"])
+                ffi("send_message")(target, len(target), payload, len(payload), 0)
             elif op == "stats":
                 value = read_json("get_stats")
+            elif op == "configure":
+                config = json.dumps(command["config"]).encode()
+                ffi("set_config")(config, len(config))
+                value = read_json("get_config")
             elif op == "telemetry-start":
                 telemetry.start()
             elif op == "telemetry-stop":
@@ -309,7 +359,7 @@ def main():
                 data = (generated_bytes(command["seed"], command["size"])
                         if op == "store-generated" else bytes(command["data"]))
                 buffer = C.create_string_buffer(1024)
-                length = lib.storage_add(b"qa.bin", 6, data, len(data), buffer, len(buffer))
+                length = ffi("storage_add")(b"qa.bin", 6, data, len(data), buffer, len(buffer))
                 if not 0 < length <= len(buffer):
                     raise ValueError("storage_add failed")
                 value = buffer.raw[:length].decode()
@@ -320,6 +370,7 @@ def main():
             elif op == "control-stop":
                 value = control.stop()
             elif op in ("get", "get-digest", "get-bench"):
+                ffi("storage_get")
                 if not get_lock.acquire(blocking=False):
                     raise ValueError("a storage_get is already running")
                 threading.Thread(target=fetch, args=(command,), daemon=True).start()
@@ -335,4 +386,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, OSError) as error:
+        print(json.dumps({"startupError": str(error)}), flush=True)
+        sys.exit(1)

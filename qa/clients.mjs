@@ -31,7 +31,7 @@ export async function until(read, predicate, timeout, description) {
   throw new Error(`deadline exceeded: ${description}`);
 }
 
-export async function nativeClient(binary, directory, name) {
+export async function nativeClient(binary, directory, name, { logEvents = true } = {}) {
   const cwd = await mkdtemp(join(tmpdir(), 'mistlib-native-qa-'));
   const child = spawn(process.env.QA_PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
     [fileURLToPath(new URL('./native.py', import.meta.url)), binary],
@@ -39,8 +39,8 @@ export async function nativeClient(binary, directory, name) {
     // process's own directory; a shared block store would make cross-peer gets local.
     { cwd, env: { ...process.env, RUST_LOG: process.env.QA_RUST_LOG || 'off', TMPDIR: cwd, TMP: cwd, TEMP: cwd },
       stdio: ['pipe', 'pipe', 'pipe'] });
-  const events = [], output = [], pending = new Map();
-  let serial = 0, buildInfo, dead;
+  const events = [], output = [], pending = new Map(), shims = new Set();
+  let serial = 0, buildInfo, startupError, dead;
   child.stderr.on('data', bytes => output.push(bytes.toString()));
   child.on('error', error => { dead = error; });
   child.on('exit', (code, signal) => {
@@ -49,10 +49,14 @@ export async function nativeClient(binary, directory, name) {
     pending.clear();
   });
   createInterface({ input: child.stdout }).on('line', line => {
-    output.push(line + '\n');
+    // Large population runs validate each callback inline. Avoid retaining a
+    // second full copy of every coordinate array in their diagnostic logs.
+    if (logEvents || !line.startsWith('{"event":')) output.push(line + '\n');
     let value;
     try { value = JSON.parse(line); } catch { return; }
     if (value.ready) buildInfo = value.ready;
+    if (value.startupError) startupError = new Error(value.startupError);
+    if (value.shim) shims.add(value.shim);
     if (value.event) events.push(value.event);
     const request = pending.get(value.id);
     if (request) {
@@ -63,8 +67,13 @@ export async function nativeClient(binary, directory, name) {
   });
   const client = {
     name,
+    pid: child.pid,
     async info() {
-      return until(() => { if (dead) throw dead; return buildInfo; }, Boolean, 15000, `${name} startup`);
+      await until(() => {
+        if (!buildInfo && (startupError || dead)) throw startupError || dead;
+        return buildInfo;
+      }, Boolean, 15000, `${name} startup`);
+      return { ...buildInfo, shims: [...shims].sort() };
     },
     async command(command, timeout = 30000) {
       if (dead) throw dead;
@@ -177,17 +186,34 @@ export async function browserClient(browserType, url, directory, name, { trace =
       };
       const module = await import('/node_modules/@tik-choco/mistlib/mistlib_wasm.js');
       await module.default();
-      if (module.Delivery.Reliable !== 0 || module.MistEvent.Raw !== 0 ||
-          module.get_version() !== JSON.parse(module.get_build_info()).version) {
+      if (typeof module.get_version !== 'function') throw new Error('unsupported by unknown version: get_version');
+      const version = module.get_version();
+      const shims = new Set(), rooms = new Set();
+      const ffi = (name, fallback) => {
+        if (typeof module[name] === 'function') return module[name];
+        if (fallback && typeof module[fallback] === 'function') {
+          shims.add(`${name} -> ${fallback}`);
+          return module[fallback];
+        }
+        throw new Error(`unsupported by ${version}: ${name}`);
+      };
+      const inRoom = (name, room, ...args) => {
+        if (typeof module[name] !== 'function' && rooms.size === 1 && rooms.has(room)) {
+          return ffi(name, name.replace(/_in_room$/, ''))(...args);
+        }
+        return ffi(name)(room, ...args);
+      };
+      const info = JSON.parse(ffi('get_build_info')());
+      if (module.Delivery.Reliable !== 0 || module.MistEvent.Raw !== 0 || version !== info.version) {
         throw new Error('documented JS exports/version are inconsistent');
       }
-      window.qa = { module, events: [] };
+      window.qa = { module, events: [], info, shims, rooms, ffi, inRoom };
       // Opt-in benchmark probes: callbacks and timers stay live during async get.
       const control = window.qa.control = {
         config: null, pending: new Map(), samples: [], timeouts: 0, censored: 0, serial: 0,
         send(text) {
           const c = this.config;
-          module.send_message_in_room(c.room, c.target, new TextEncoder().encode(text), 0);
+          inRoom('send_message_in_room', c.room, c.target, new TextEncoder().encode(text), 0);
         },
         receive(room, sender, data) {
           const c = this.config;
@@ -236,7 +262,7 @@ export async function browserClient(browserType, url, directory, name, { trace =
         async sample() {
           const t = Date.now();
           try {
-            const stats = JSON.parse(module.get_stats());
+            const stats = JSON.parse(ffi('get_stats')());
             const rtc = [];
             this.series.push({ t, ...stats, rtc, ...(diagnostics ? { channels: [...channels].map(([c, counters]) =>
               ({ label: c.label, id: c.id, ordered: c.ordered, maxRetransmits: c.maxRetransmits,
@@ -283,7 +309,7 @@ export async function browserClient(browserType, url, directory, name, { trace =
           return this.series;
         },
       };
-      module.register_event_callback((kind, sender, data, room) => {
+      ffi('register_event_callback')((kind, sender, data, room) => {
         if (kind === module.MistEvent.Raw && control.receive(room, sender, data)) return;
         window.qa.events.push({ kind: ({ [module.MistEvent.Raw]: 'raw', [module.MistEvent.PeerConnected]: 'connected',
           [module.MistEvent.PeerDisconnected]: 'disconnected', [module.MistEvent.AoiNodes]: 'aoi' })[kind] || String(kind),
@@ -292,21 +318,30 @@ export async function browserClient(browserType, url, directory, name, { trace =
     }, process.env.QA_RTC_DIAGNOSTICS === '1' || Boolean(process.env.QA_CHROME_SCTP_LOG));
     return {
       name, page, browserVersion: browser.version(),
-      async info() { return bounded(page.evaluate(() => JSON.parse(window.qa.module.get_build_info())), 5000, `${name} build identity`); },
+      async info() {
+        return bounded(page.evaluate(() => ({ ...window.qa.info, shims: [...window.qa.shims].sort() })),
+          5000, `${name} build identity`);
+      },
       async events() {
         assert.deepEqual(errors, [], `${name} browser errors`);
         return bounded(page.evaluate(() => window.qa.events), 5000, `${name} event inspection`);
       },
-      async drain() {
+      async drain({ serialized = false } = {}) {
         assert.deepEqual(errors, [], `${name} browser errors`);
-        const events = await bounded(page.evaluate(() => window.qa.events.splice(0)), 5000, `${name} event drain`);
+        // For large snapshots send one string across the automation boundary
+        // instead of a protocol object per byte. Keep the full original data.
+        const batch = await bounded(page.evaluate(encode => {
+          const events = window.qa.events.splice(0);
+          return encode ? JSON.stringify(events) : events;
+        }, serialized), 5000, `${name} event drain`);
+        const events = serialized ? JSON.parse(batch) : batch;
         history.push(...events);
         return events;
       },
       async command(command, timeout = 30000) {
         assert.deepEqual(errors, [], `${name} browser errors`);
         return bounded(page.evaluate(async c => {
-          const m = window.qa.module;
+          const { ffi, inRoom, rooms } = window.qa;
           const digest = async data => ({
             sha256: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', data)),
               byte => byte.toString(16).padStart(2, '0')).join(''),
@@ -314,19 +349,32 @@ export async function browserClient(browserType, url, directory, name, { trace =
           });
           switch (c.op) {
             case 'init':
-              if (c.wasmLogLevel && !m.set_log_level(c.wasmLogLevel)) throw new Error('WASM log level rejected (set before first init)');
-              if (!m.init_with_config(c.node, JSON.stringify(c.config))) throw new Error('init rejected');
+              if (c.wasmLogLevel && !ffi('set_log_level')(c.wasmLogLevel)) throw new Error('WASM log level rejected (set before first init)');
+              if (!ffi('init_with_config')(c.node, JSON.stringify(c.config))) throw new Error('init rejected');
               break;
-            case 'join': await m.join_room_async(c.room); break;
-            case 'leave': await m.leave_room_async(c.room); break;
-            case 'leave-all': m.leave_all_rooms(); break;
-            case 'position': m.update_position_in_room(c.room, ...c.position); break;
-            case 'send': m.send_message_in_room(c.room, c.target, new Uint8Array(c.data), 0); break;
-            case 'stats': return JSON.parse(m.get_stats());
+            case 'join': await ffi('join_room_async')(c.room); rooms.add(c.room); break;
+            case 'configure':
+              if (ffi('set_config')(JSON.stringify(c.config)) === !!c.expectRejected) {
+                throw new Error(c.expectRejected ? 'configuration accepted' : 'configuration rejected');
+              }
+              return JSON.parse(ffi('get_config')());
+            case 'leave':
+              await ffi('leave_room_async', 'leave_room_id_async')(c.room);
+              rooms.delete(c.room);
+              break;
+            case 'leave-all': ffi('leave_all_rooms', 'leave_room')(); rooms.clear(); break;
+            case 'position': inRoom('update_position_in_room', c.room, ...c.position); break;
+            case 'position-all': ffi('update_position')(...c.position); break;
+            case 'nodes': return JSON.parse(c.room ? ffi('get_all_nodes_in_room')(c.room) : ffi('get_all_nodes')());
+            case 'neighbors': return JSON.parse(c.room ? ffi('get_neighbors_in_room')(c.room) : ffi('get_neighbors')());
+            case 'position-nd': ffi('update_position_nd_in_room')(c.room, new Float32Array(c.position)); break;
+            case 'send': inRoom('send_message_in_room', c.room, c.target, new Uint8Array(c.data), 0); break;
+            case 'send-auto': ffi('send_message')(c.target, new Uint8Array(c.data), 0); break;
+            case 'stats': return JSON.parse(ffi('get_stats')());
             case 'telemetry-start': await window.qa.telemetry.start(); break;
             case 'telemetry-stop': return window.qa.telemetry.stop();
-            case 'store': return m.storage_add('qa.bin', new Uint8Array(c.data));
-            case 'get': return Array.from(await m.storage_get(c.cid));
+            case 'store': return ffi('storage_add')('qa.bin', new Uint8Array(c.data));
+            case 'get': return Array.from(await ffi('storage_get')(c.cid));
             case 'store-generated': {
               const data = new Uint8Array(c.size);
               // xorshift32: the high byte avoids a short repeating block pattern.
@@ -335,17 +383,17 @@ export async function browserClient(browserType, url, directory, name, { trace =
                 state ^= state << 13; state ^= state >>> 17; state ^= state << 5;
                 data[i] = state >>> 24;
               }
-              const cid = await m.storage_add('qa.bin', data);
+              const cid = await ffi('storage_add')('qa.bin', data);
               return { cid, ...await digest(data) };
             }
-            case 'get-digest': return digest(await m.storage_get(c.cid));
+            case 'get-digest': return digest(await ffi('storage_get')(c.cid));
             case 'control-config': window.qa.control.config = c; break;
             case 'control-stop': return window.qa.control.stop();
             case 'get-bench': {
               const started = performance.now();
               window.qa.control.start();
               try {
-                const data = await m.storage_get(c.cid), fetched = performance.now();
+                const data = await ffi('storage_get')(c.cid), fetched = performance.now();
                 const result = await digest(data);
                 if (result.size !== c.expected.size || result.sha256 !== c.expected.sha256) {
                   throw new Error(`size/SHA-256 mismatch: ${JSON.stringify(result)}`);

@@ -2,7 +2,6 @@ use super::{EngineEvent, MistEngine};
 use crate::overlay::dnve3::Vector3;
 use crate::overlay::OverlayEnvelope;
 use crate::signaling::MessageContent;
-use crate::transport::NetworkEvent;
 use crate::types::NodeId;
 
 const MSG_TYPE_SYNC_POS: u32 = 100;
@@ -11,7 +10,7 @@ const MSG_TYPE_SYNC_POS: u32 = 100;
 const MSG_TYPE_SYNC_POS_BIN: u32 = 200;
 
 impl MistEngine {
-    pub(super) async fn process_network_event(&self, event: NetworkEvent) {
+    pub(super) async fn process_network_event(&self, (event, arrival): super::QueuedNetworkEvent) {
         let from = event.from.clone();
         tracing::debug!(
             "MistEngine: Received network event from {}, len={}",
@@ -29,8 +28,20 @@ impl MistEngine {
             return;
         };
 
+        let running = self.running_context();
+        let overlay = running.as_ref().and_then(|ctx| ctx.overlay.clone());
+        // No XYZ registration or application payload copy for an ND frame,
+        // even when its claimed sender is invalid or this room is legacy.
+        if envelope.is_nd_control() {
+            if let Some(ov) = overlay {
+                for action in ov.handle_received_envelope(envelope, from, arrival).actions {
+                    self.dispatch_received_action(action).await;
+                }
+            }
+            return;
+        }
         let envelope_from = envelope.from.clone();
-        if let Some(ov) = self.running_context().and_then(|ctx| ctx.overlay.clone()) {
+        if let Some(ov) = &overlay {
             ov.learn_route(&envelope_from, &from);
         }
         self.touch_node(&from);
@@ -51,7 +62,6 @@ impl MistEngine {
         let content = envelope.content.clone();
         let seq = envelope.seq;
 
-        let overlay = self.running_context().and_then(|ctx| ctx.overlay.clone());
         let result = overlay
             .as_ref()
             .map(|ov| ov.handle_envelope(envelope, from.clone()));
@@ -72,7 +82,10 @@ impl MistEngine {
             // the no-overlay path deliver immediately (no reordering applied).
             match overlay {
                 Some(ov) => {
-                    for ordered in ov.reorder_inbound(&envelope_from, seq, content) {
+                    let identity = |node: &NodeId| running.as_ref()?.peer_identity(node);
+                    for ordered in
+                        ov.reorder_inbound_with_identity(&envelope_from, seq, content, &identity)
+                    {
                         self.handle_message_content(envelope_from.clone(), ordered);
                     }
                 }
@@ -101,6 +114,11 @@ impl MistEngine {
                     msg.message_type
                 );
                 if msg.is_internal_control() {
+                    return;
+                }
+                if matches!(msg.message_type, MSG_TYPE_SYNC_POS | MSG_TYPE_SYNC_POS_BIN)
+                    && self.nd().is_some()
+                {
                     return;
                 }
                 if msg.message_type == MSG_TYPE_SYNC_POS {
@@ -140,7 +158,7 @@ impl MistEngine {
 
     /// Registers a node at the origin if it is not yet known and is not the server.
     fn ensure_node_registered(&self, node_id: &NodeId) {
-        if node_id.is_server() {
+        if node_id.is_server() || self.nd().is_some() {
             return;
         }
         let mut store = self.node_store.lock().expect("node_store lock poisoned");

@@ -1,6 +1,6 @@
 use super::disconnect::{make_connected_pair, wait_for_state};
 use crate::transports::webrtc::sweeper::{
-    decide_grace_expiry, reservation_reap_allowed, GraceExpiryDecision,
+    bootstrap_peer_count, decide_grace_expiry, reservation_reap_allowed, GraceExpiryDecision,
     CONNECTING_RESERVATION_REAP_GATE_MS,
 };
 use crate::transports::webrtc::{DisconnectGrace, GraceOrigin};
@@ -11,6 +11,21 @@ use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 
 const GRACE_MS: u64 = 50;
+
+#[test]
+fn discovery_counts_established_nodes_once_across_transports() {
+    let rtc = NodeId("rtc".into());
+    let both = NodeId("both".into());
+    let pending = NodeId("pending".into());
+    let quic = NodeId("quic".into());
+    let states = std::collections::HashMap::from([
+        (rtc, ConnectionState::Connected),
+        (both.clone(), ConnectionState::Connected),
+        (pending.clone(), ConnectionState::Connecting),
+    ]);
+    assert_eq!(bootstrap_peer_count(&states, &[]), 2);
+    assert_eq!(bootstrap_peer_count(&states, &[both, pending, quic]), 4);
+}
 
 fn grace(origin: GraceOrigin, elapsed: Duration) -> DisconnectGrace {
     DisconnectGrace {

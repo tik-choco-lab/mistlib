@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use mistlib_core::action::OverlayAction;
+use mistlib_core::signaling::Signaler;
 use mistlib_core::transport::Transport;
 
 use super::{SessionCtx, ENGINE};
@@ -59,6 +60,14 @@ impl super::MistEngine {
                     "handled synchronously above and returned before reaching this spawn"
                 ),
                 OverlayAction::Connect { to } => {
+                    if ctx.nd().is_some() {
+                        if let Some(signaler) = &ctx.bootstrap_signaler {
+                            if !signaler.peer_protocol(&to).can_connect() {
+                                signaler.resolve_peer_key(&to).await;
+                                return;
+                            }
+                        }
+                    }
                     if let Some(wt) = &ctx.link_selector {
                         if let Err(err) = wt.connect(&to).await {
                             tracing::warn!("Failed to connect overlay action to {}: {err:?}", to.0);

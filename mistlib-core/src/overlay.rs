@@ -1,5 +1,6 @@
 pub mod dnve3;
 pub mod message;
+pub mod nd;
 pub mod node_store;
 pub mod router;
 pub mod routing_table;

@@ -11,11 +11,16 @@ struct RecordingSignaler {
     sent: Mutex<Vec<NodeId>>,
     resets: AtomicUsize,
     alive: Mutex<Vec<NodeId>>,
+    protocols: Option<Arc<crate::protocol::PeerProtocols>>,
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl Signaler for RecordingSignaler {
+    fn protocols(&self) -> Option<&crate::protocol::PeerProtocols> {
+        self.protocols.as_deref()
+    }
+
     async fn send_signaling(&self, to: &NodeId, _msg: MessageContent) -> crate::error::Result<()> {
         self.sent.lock().unwrap().push(to.clone());
         Ok(())
@@ -108,6 +113,53 @@ fn make_relay(
         action_handler: handler,
     });
     (Arc::new(RoutedSignaler::new(bootstrap, overlay)), router)
+}
+
+#[test]
+fn nd_overlay_route_cannot_replace_discovery_and_the_authenticated_node_binding() {
+    use crate::signaling::nostr::DiscoveryTable;
+    use futures::executor::block_on;
+    let mut table =
+        DiscoveryTable::with_nd_features(Some(["nd1.37".into(), "ndp.01abcdef2345".into()]));
+    let protocols = table.protocols();
+    let bootstrap = Arc::new(RecordingSignaler {
+        protocols: Some(protocols.clone()),
+        ..Default::default()
+    });
+    let actions = Arc::new(RecordingActionHandler::default());
+    let (relay, router) = make_relay(actions.clone(), bootstrap.clone());
+    let inner = Arc::new(RecordingSignalingHandler::default());
+    let handler =
+        RoutedSignalingHandler::new(relay.clone(), inner.clone(), SignalingRoute::Overlay);
+    let peer = NodeId("peer".into());
+    router
+        .routing_table
+        .lock()
+        .unwrap()
+        .on_connected(peer.clone());
+    assert!(relay.has_overlay_route(&peer));
+    // Anonymous broadcast discovery must remain available in ND rooms.
+    block_on(relay.send_signaling(&NodeId::broadcast(), signaling_msg("local", ""))).unwrap();
+    assert_eq!(*bootstrap.sent.lock().unwrap(), [NodeId::broadcast()]);
+    let local = protocols.announcement(&[]);
+    for announced in [false, true] {
+        if announced {
+            assert!(protocols.observe("key", &local, &[local.tag()]));
+        }
+        assert!(block_on(relay.send_signaling(&peer, signaling_msg("local", "peer"))).is_err());
+        block_on(handler.handle_message(signaling_msg("peer", "local"))).unwrap();
+        assert!(inner.handled.lock().unwrap().is_empty());
+        assert!(actions.actions.lock().unwrap().is_empty());
+        assert!(relay.route_for(&peer).is_none());
+    }
+    table.bind_node(peer.clone(), "key".into(), u64::MAX);
+    block_on(handler.handle_message(signaling_msg("peer", "local"))).unwrap();
+    assert_eq!(inner.handled.lock().unwrap().len(), 1);
+    assert_eq!(relay.route_for(&peer), Some(SignalingRoute::Overlay));
+    block_on(relay.send_signaling(&peer, signaling_msg("local", "peer"))).unwrap();
+    assert!(!actions.actions.lock().unwrap().is_empty());
+    assert!(!protocols.observe("key", &local, &[]));
+    assert!(block_on(relay.send_signaling(&peer, signaling_msg("local", "peer"))).is_err());
 }
 
 #[test]

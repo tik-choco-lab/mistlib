@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
+use mistlib_core::engine::QueuedNetworkEvent;
 use mistlib_core::signaling::MessageContent;
 use mistlib_core::storage::protocol::{classify_storage_frame, StorageFrame};
-use mistlib_core::transport::NetworkEvent;
 use mistlib_core::types::NodeId;
 use tokio::sync::mpsc;
 
@@ -18,20 +18,25 @@ impl super::MistEngine {
     /// per event: `ctx` *is* the running session for the lifetime of this loop.
     pub(crate) async fn process_network_events(
         &self,
-        mut rx: mpsc::UnboundedReceiver<NetworkEvent>,
+        mut rx: mpsc::UnboundedReceiver<QueuedNetworkEvent>,
         ctx: Arc<SessionCtx>,
     ) {
         loop {
             tokio::select! {
                 _ = ctx.cancel.cancelled() => break,
                 event = rx.recv() => {
-                    let Some(event) = event else { break };
+                    let Some((event, arrival)) = event else { break };
                     let Some(ov) = ctx.overlay.as_ref() else { continue };
 
                     let from_origin = event.from.clone();
                     match mistlib_core::overlay::wire::deserialize::<mistlib_core::overlay::OverlayEnvelope>(
                         &event.data,
                     ) {
+                        Ok(envelope) if envelope.is_nd_control() => {
+                            for action in ov.handle_received_envelope(envelope, from_origin, arrival).actions {
+                                self.handle_action_for(ctx.clone(), action);
+                            }
+                        }
                         Ok(envelope) => {
                             self.handle_overlay_envelope(envelope, from_origin, &ctx, ov).await;
                         }
@@ -94,7 +99,10 @@ impl super::MistEngine {
             // of switch is the point of the reorder buffer. `seq == 0`
             // (broadcast/control/legacy) bypasses buffering and delivers
             // immediately, same as the no-overlay path below.
-            for ordered in ov.reorder_inbound(&envelope_from, seq, content) {
+            let identity = |node: &NodeId| ctx.peer_identity(node);
+            let _delivery = ctx.lock_inbound_delivery();
+            for ordered in ov.reorder_inbound_with_identity(&envelope_from, seq, content, &identity)
+            {
                 self.dispatch_local_message(ordered, envelope_from.clone(), ctx);
             }
         }
@@ -110,6 +118,7 @@ impl super::MistEngine {
         let Some(ov) = ctx.overlay.as_ref() else {
             return;
         };
+        let _delivery = ctx.lock_inbound_delivery();
         for (from, contents) in ov.flush_expired_inbound() {
             for content in contents {
                 self.dispatch_local_message(content, from.clone(), ctx);
@@ -130,7 +139,9 @@ impl super::MistEngine {
                 }
             }
             MessageContent::Overlay(overlay_msg) => {
-                if overlay_msg.is_internal_control() {
+                if overlay_msg.is_internal_control()
+                    || (matches!(overlay_msg.message_type, 100 | 200) && ctx.nd().is_some())
+                {
                     return;
                 }
                 super::dispatch_event(
@@ -222,7 +233,7 @@ mod tests {
     use mistlib_core::overlay::node_store::NodeStore;
     use mistlib_core::overlay::{OverlayEnvelope, OverlayRouter};
     use mistlib_core::signaling::{SignalingData, SignalingHandler, SignalingType};
-    use mistlib_core::transport::{NetworkEventHandler, Transport};
+    use mistlib_core::transport::{NetworkEvent, NetworkEventHandler, Transport};
     use mistlib_core::types::{ConnectionState, DeliveryMethod};
     use std::collections::HashSet;
     use std::sync::{Condvar, Mutex as StdMutex};
@@ -346,6 +357,7 @@ mod tests {
             node_store: Arc::new(StdMutex::new(NodeStore::new())),
             aoi_nodes: Arc::new(StdMutex::new(HashSet::new())),
             connection_loss: Default::default(),
+            inbound_delivery: Default::default(),
             cancel: CancellationToken::new(),
         });
         (ctx, handler)
@@ -399,10 +411,13 @@ mod tests {
                         mistlib_core::overlay::wire::deserialize::<OverlayEnvelope>(&frame)
                             .is_err()
                     );
-                    tx.send(NetworkEvent {
-                        from: from.clone(),
-                        data: frame.into(),
-                    })
+                    tx.send((
+                        NetworkEvent {
+                            from: from.clone(),
+                            data: frame.into(),
+                        },
+                        None,
+                    ))
                     .unwrap();
                 }
                 drop(tx);
@@ -519,5 +534,94 @@ mod tests {
             .block_on(engine.handle_overlay_envelope(env, from_origin, &ctx, &ov));
 
         assert_eq!(handler.wait_for(1), vec!["bcast"]);
+    }
+
+    /// Frames arriving while the periodic flush is still dispatching an expired gap must not
+    /// overtake it. In the engine the two run on different tasks of a multi-threaded runtime
+    /// (`spawn_background_loops` / `process_network_events`).
+    ///
+    /// Frames 1 and 2 are missing. Frame 3 is a signaling frame only because that gives the
+    /// test a place to hold the flush: its dispatch needs the dispatcher's lock. The rest are
+    /// application messages. Waits out the real `REORDER_GAP_TIMEOUT`.
+    #[test]
+    fn frames_arriving_during_expired_flush_keep_order_and_are_delivered_once() {
+        const PEER: &str = "expired-flush-test-peer";
+
+        // dispatch_event uses the process-wide engine, see above.
+        let guard = crate::events::tests::TEST_LOCK.lock().unwrap();
+        let (event_tx, events) = std::sync::mpsc::channel();
+        *super::super::ENGINE.rust_event_callback.lock().unwrap() =
+            Some(Arc::new(move |_, from, data| {
+                if from == PEER {
+                    let _ = event_tx.send(String::from_utf8(data).unwrap());
+                }
+            }));
+
+        let engine = super::super::MistEngine::new();
+        let ov = router();
+        let (ctx, _) = fake_ctx_with_handler(ov.clone());
+        let peer = NodeId(PEER.to_string());
+        let receive = |seq: u64, msg_id: u64, content: MessageContent| {
+            let frame = OverlayEnvelope {
+                from: peer.clone(),
+                content,
+                ..envelope(seq, msg_id, "")
+            };
+            engine
+                .runtime
+                .block_on(engine.handle_overlay_envelope(frame, peer.clone(), &ctx, &ov));
+        };
+        let raw = |text: &'static str| MessageContent::Raw(Bytes::from_static(text.as_bytes()));
+
+        receive(3, 3, envelope(3, 3, "signaling").content);
+        receive(4, 4, raw("m4"));
+
+        let dispatcher = ctx.p2p_signaling_dispatcher.as_ref().unwrap();
+        let hold_flush = dispatcher.state.lock().unwrap();
+        // Dispatching frame 3 registers its sender just before it needs the held lock,
+        // and by then the whole gap has left the reorder buffer.
+        let signaling_sender = NodeId("peer-a".to_string());
+        let flush_started = || {
+            let store = ctx.node_store.lock().unwrap();
+            store.nodes.contains_key(&signaling_sender)
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !flush_started() && Instant::now() < deadline {
+                    engine.flush_expired_reorder(&ctx);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            while !flush_started() {
+                assert!(Instant::now() < deadline, "the gap was never flushed");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            let (arrived_tx, arrived) = std::sync::mpsc::channel();
+            let (receive, raw) = (&receive, &raw);
+            scope.spawn(move || {
+                receive(5, 5, raw("m5"));
+                receive(5, 5, raw("m5")); // same envelope again
+                receive(4, 4, raw("m4")); // same envelope as one being flushed
+                receive(4, 6, raw("m4")); // same position under a new message ID
+                receive(2, 2, raw("m2")); // skipped by the flush, so too late
+                receive(1, 7, raw("restarted")); // the sender starts a new stream
+                let _ = arrived_tx.send(());
+            });
+            // Give the arrivals every chance to overtake the flush before it continues.
+            let _ = arrived.recv_timeout(Duration::from_secs(1));
+            drop(hold_flush);
+        });
+
+        // FIFO barrier: everything dispatched above is ahead of it.
+        engine.dispatch_local_message(raw("end"), peer.clone(), &ctx);
+        let mut seen = Vec::new();
+        while seen.last().is_none_or(|event| event != "end") {
+            seen.push(events.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        *super::super::ENGINE.rust_event_callback.lock().unwrap() = None;
+        drop(guard);
+        assert_eq!(seen, ["m4", "m5", "restarted", "end"]);
     }
 }

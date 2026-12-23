@@ -19,6 +19,9 @@ impl SelfPositionSource for WasmSelfPositions {
         crate::app::all_session_engines()
             .iter()
             .filter_map(|engine| {
+                if engine.nd().is_some() {
+                    return None;
+                }
                 // Locked and read within this synchronous closure -- never
                 // held across an `.await` point.
                 let store = engine.node_store.lock().unwrap();

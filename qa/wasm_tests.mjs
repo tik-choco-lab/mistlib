@@ -23,7 +23,8 @@ assert(installed.stdout.trim().endsWith(version), 'runner must match Cargo.lock'
 const browser = await chromium.launch({ headless: true });
 const results = [];
 try {
-  for (const [filter, minimum] of [['transport::webrtc', 7], ['app::tests', 12], ['signaling::nostr::tests', 22], ['storage::tests', 9]]) {
+  for (const [filter, minimum] of [['transport::webrtc', 7], ['transport::peer_relay::tests', 3],
+    ['app::tests', 12], ['signaling::nostr::tests', 22], ['storage::tests', 9]]) {
     const child = spawn(runner, [artifacts[0].executable, filter, '--skip', 'nostr_live_'], {
       env: { ...process.env, NO_HEADLESS: '1', WASM_BINDGEN_TEST_ADDRESS: '127.0.0.1:0' },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -52,7 +53,8 @@ try {
       group.executed = Number(summary[2]); group.passed = true;
     } finally {
       await context.close(); child.kill('SIGKILL');
-      await writeFile(`qa/results/wasm-${filter.split('::')[0]}.log`, log);
+      const name = filter.startsWith('transport::peer_relay') ? 'peer-relay' : filter.split('::')[0];
+      await writeFile(`qa/results/wasm-${name}.log`, log);
     }
   }
 } finally {

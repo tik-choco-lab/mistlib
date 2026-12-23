@@ -2,9 +2,9 @@ use async_trait::async_trait;
 use mistlib_core::config::NostrSignalingConfig;
 use mistlib_core::signaling::nostr::measurement::{signaling_label, NostrMeasurements};
 use mistlib_core::signaling::nostr::{
-    build_discovery_event_with_joined_at, build_message_event_with_sequence_and_joined_at,
-    event_frame_json, next_outgoing_sequence as next_nostr_sequence, random_subscription_id,
-    DedupeCache, DiscoveryTable, InvitePskCrypto, NostrCodecConfig, TemporarySignalingIdentity,
+    build_discovery_announcement, build_message_event_with_protocol, event_frame_json,
+    next_outgoing_sequence as next_nostr_sequence, random_subscription_id, DedupeCache,
+    DiscoveryTable, InvitePskCrypto, NostrCodecConfig, TemporarySignalingIdentity,
 };
 use mistlib_core::signaling::nostr::{
     DiscoveryBootstrap, DiscoveryExchanges, DiscoveryOutbox, DiscoveryPriority,
@@ -74,6 +74,7 @@ pub struct WasmNostrSignaler {
     reconnect_state: Arc<Mutex<connection_state::ReconnectState>>,
     reconnect_cancel: tokio::sync::watch::Sender<u64>,
     room_id: Arc<Mutex<Option<String>>>,
+    protocols: Arc<mistlib_core::protocol::PeerProtocols>,
     discovery_table: Arc<Mutex<DiscoveryTable>>,
     bootstrap: Arc<Mutex<DiscoveryBootstrap>>,
     exchanges: Arc<Mutex<DiscoveryExchanges>>,
@@ -101,6 +102,7 @@ pub struct WasmNostrSignaler {
 
 impl WasmNostrSignaler {
     pub fn new(local_node_id: NodeId, config: NostrSignalingConfig) -> Self {
+        let discovery_table = DiscoveryTable::default();
         let codec_config = NostrCodecConfig::from_config(&config);
         let crypto = InvitePskCrypto::new(&config.invite_salt, &config.invite_code);
         let dedupe_ttl = Duration::from_secs(config.ttl_seconds.saturating_mul(2).max(1));
@@ -124,7 +126,8 @@ impl WasmNostrSignaler {
             reconnect_state: Default::default(),
             reconnect_cancel: tokio::sync::watch::channel(0).0,
             room_id: Arc::new(Mutex::new(None)),
-            discovery_table: Arc::new(Mutex::new(DiscoveryTable::default())),
+            protocols: discovery_table.protocols(),
+            discovery_table: Arc::new(Mutex::new(discovery_table)),
             bootstrap: Arc::new(Mutex::new(DiscoveryBootstrap::default())),
             exchanges: Arc::new(Mutex::new(DiscoveryExchanges::default())),
             outbox: Arc::new(Mutex::new(DiscoveryOutbox::default())),
@@ -143,6 +146,14 @@ impl WasmNostrSignaler {
             discovery_subscription_id: random_subscription_id(),
             message_subscription_id: random_subscription_id(),
         }
+    }
+
+    /// Configure the mandatory room profile before joining or cloning this signaler.
+    pub fn with_nd_features(mut self, features: Option<[String; 2]>) -> Self {
+        let table = DiscoveryTable::with_nd_features(features);
+        self.protocols = table.protocols();
+        self.discovery_table = Arc::new(Mutex::new(table));
+        self
     }
 
     /// Enables loopback relay preference for the initial connection.
@@ -349,13 +360,24 @@ impl WasmNostrSignaler {
     }
 
     fn publish_discovery(&self, room_id: &str) -> mistlib_core::error::Result<()> {
+        self.publish_discovery_announcement(room_id, false)
+    }
+
+    fn publish_discovery_announcement(
+        &self,
+        room_id: &str,
+        profile_reply: bool,
+    ) -> mistlib_core::error::Result<()> {
         let identity = self.current_identity();
-        let event = build_discovery_event_with_joined_at(
+        let event = build_discovery_announcement(
             &self.codec_config,
             &self.crypto,
             &identity,
             room_id,
             self.local_joined_at(),
+            &[],
+            Some(&self.protocols.announcement(&[])),
+            profile_reply,
         )?;
         self.measurements.lock().unwrap().register(
             &event,
@@ -401,6 +423,7 @@ impl WasmNostrSignaler {
             .lock()
             .unwrap()
             .is_superseded(receiver_pubkey)
+            || !self.protocols.allows_identity(receiver_pubkey)
         {
             if data.signaling_type == SignalingType::Request && priority.is_none() {
                 tracing::info!(
@@ -419,7 +442,7 @@ impl WasmNostrSignaler {
         }
         let sequence = self.next_outgoing_sequence(receiver_pubkey);
         let identity = self.current_identity();
-        let event = build_message_event_with_sequence_and_joined_at(
+        let event = build_message_event_with_protocol(
             &self.codec_config,
             &self.crypto,
             &identity,
@@ -427,6 +450,7 @@ impl WasmNostrSignaler {
             data,
             sequence,
             self.local_joined_at(),
+            Some((&self.protocols, &[])),
         )?;
         let label = match priority {
             Some(DiscoveryPriority::Reply) => "request_reply",
@@ -621,6 +645,10 @@ impl WasmNostrSignaler {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl Signaler for WasmNostrSignaler {
+    fn protocols(&self) -> Option<&mistlib_core::protocol::PeerProtocols> {
+        Some(&self.protocols)
+    }
+
     /// Refreshes this peer's `DiscoveryTable` binding on live traffic from
     /// *any* transport. Without it, a pair that finished its handshake and
     /// moved to the overlay stops producing relay messages, the binding
@@ -665,6 +693,9 @@ impl Signaler for WasmNostrSignaler {
     }
 
     async fn peer_link_secret(&self, peer: &NodeId) -> Option<[u8; 32]> {
+        if !self.peer_protocol(peer).can_connect() {
+            return None;
+        }
         let pubkey = self
             .discovery_table
             .lock()
@@ -676,6 +707,10 @@ impl Signaler for WasmNostrSignaler {
     }
 
     async fn resolve_peer_key(&self, _peer: &NodeId) {
+        self.request_discovery_keys(&[]).await;
+    }
+
+    async fn request_discovery_keys(&self, preferred: &[u64]) {
         let Some(room_id) = self.room_id() else {
             return;
         };
@@ -683,7 +718,7 @@ impl Signaler for WasmNostrSignaler {
             .discovery_table
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .unbound_pubkeys();
+            .resolution_keys(preferred);
         // Shares the per-identity and per-session budgets of discovery.
         let reserved: Vec<_> = {
             let mut exchanges = self.exchanges.lock().unwrap_or_else(|e| e.into_inner());

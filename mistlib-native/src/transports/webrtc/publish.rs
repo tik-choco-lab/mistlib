@@ -189,7 +189,7 @@ impl WebRtcTransport {
     }
 
     fn end_ice_quic_tracks(&self, track: &str, remove: impl Fn(&NodeId) -> bool) {
-        if let Some(quic) = self.ice_quic_media.get().and_then(std::sync::Weak::upgrade) {
+        if let Some(quic) = self.ice_quic_peers.get().and_then(std::sync::Weak::upgrade) {
             quic.end_tracks(track, remove);
         }
     }

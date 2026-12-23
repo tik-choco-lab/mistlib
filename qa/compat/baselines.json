@@ -1,0 +1,76 @@
+{
+  "schema": 1,
+  "repo": "tik-choco-lab/mistlib",
+  "slotsRules": "Pin the newest stable release as latest-stable, the newest published release including prereleases as previous-release, and the last release in the minor line immediately before latest-stable as previous-minor. Record an empty slot as {\"tag\": null, \"reason\": \"...\"}. The runner skips the slot and records its reason.",
+  "slots": {
+    "latest-stable": {
+      "tag": "v0.7.3",
+      "commit": "3e90090f5448f93afaeda4036ac257dd6c44abc2",
+      "reason": "Newest published stable release.",
+      "assets": {
+        "native": {
+          "linux-x86_64": {
+            "name": "mistlib-native-linux-x86_64-v0.7.3.zip",
+            "sha256": "ddb490a61e1cb2a6726843367a76e0ae99848db59589f4d8e3b4385ec8a2cbd4",
+            "binarySha256": "0702108d41b9bd7f5183253fc86327a6e3d3e89e5b3c6ae52217198c1239ab36"
+          }
+        },
+        "package": {
+          "name": "tik-choco-mistlib-0.7.3.tgz",
+          "sha256": "bce8bdd4dcfb443aa1cc127bd1accaa4bfa12e3459851802b49fafc7a0136ec5"
+        },
+        "wasm": {
+          "name": "mistlib-wasm-v0.7.3.zip",
+          "sha256": "68eb91e7250ec03138ce33de862a9770726ec33fa1af928e2b00a98215157bcd"
+        }
+      },
+      "sourceTree": "705076e23ef2056524df0a2c477f229d8fb48757"
+    },
+    "previous-release": {
+      "tag": "v0.8.0-beta.7",
+      "commit": "8ec9705a54f309ed1b288baccd35bb502f7029bd",
+      "reason": "Newest published release, a prerelease.",
+      "assets": {
+        "native": {
+          "linux-x86_64": {
+            "name": "mistlib-native-linux-x86_64-v0.8.0-beta.7.zip",
+            "sha256": "19b7ab713d9f3798279791744cbd5b0db0cf4c1a5d3cbee12fe3bb9616092b4a",
+            "binarySha256": "c3689e1361c1c8694ef7e2be82ccb001875e47bb3ef52e7969bdb66a2c9d849a"
+          }
+        },
+        "package": {
+          "name": "tik-choco-mistlib-0.8.0-beta.7.tgz",
+          "sha256": "d6b7310eeb64992c62ad7aeee2131204e658fe8c809e3ff88e2d23220d10812f"
+        },
+        "wasm": {
+          "name": "mistlib-wasm-v0.8.0-beta.7.zip",
+          "sha256": "df054aaa1e1b68e237b0dd25786df7aa9e8046009d434622336828b274b0d96b"
+        }
+      },
+      "sourceTree": "c3edd43808f3bd1e8dc82c55e5e89ef95addec95"
+    },
+    "previous-minor": {
+      "tag": "v0.6.6",
+      "commit": "d88c4d9838b9f8f96cadde7071e109e68b0c7602",
+      "reason": "Last release of the 0.6 minor line, before the latest stable 0.7 line.",
+      "assets": {
+        "native": {
+          "linux-x86_64": {
+            "name": "mistlib-native-linux-x86_64-v0.6.6.zip",
+            "sha256": "03dd93c6b2d9116e398db937a9c0e3291c72f376972ba5e1ab5137a0ee19e203",
+            "binarySha256": "c3c7e8b338b32ef07f382b8d99d2484b1939417d359da0ce7a0c4498fa32c131"
+          }
+        },
+        "package": {
+          "name": "tik-choco-mistlib-0.6.6.tgz",
+          "sha256": "b2ce8baae47a8544d79637aa5510222bb04571d0884eb38e4da0b92f4f979dc4"
+        },
+        "wasm": {
+          "name": "mistlib-wasm-v0.6.6.zip",
+          "sha256": "3199ca01d11132209910c8ef3b0b1b040e8d6296446af3f5766e843b82bda8b9"
+        }
+      },
+      "sourceTree": "9ce26e79240c52003db55545676252a1916790e1"
+    }
+  }
+}

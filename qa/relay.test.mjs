@@ -37,3 +37,33 @@ test('relay fixture routes rooms, injects a real drop/duplicate, and closes live
     assert.equal(relay.counts.disconnected, 2);
   } finally { a.terminate(); b.terminate(); await relay.close(); }
 });
+
+test('holding one pair delays or drops only that pair\'s events', async () => {
+  const relay = await startRelay();
+  const a = new WebSocket(`${relay.url}/a`), b = new WebSocket(`${relay.url}/b`), c = new WebSocket(`${relay.url}/c`);
+  const seen = { b: [], c: [] };
+  try {
+    await Promise.all([a, b, c].map(socket => once(socket, 'open')));
+    for (const [name, socket] of [['b', b], ['c', c]]) {
+      socket.on('message', bytes => { const value = JSON.parse(bytes.toString()); if (value[0] === 'EVENT') seen[name].push(value[2].id); });
+      const ready = once(socket, 'message'); // EOSE
+      socket.send(JSON.stringify(['REQ', 'all', { kinds: [25050] }]));
+      await ready;
+    }
+    const publish = async id => {
+      a.send(JSON.stringify(['EVENT', { id, kind: 25050, pubkey: 'key-a', tags: [] }]));
+      await until(() => seen.c, ids => ids.includes(id), 1000, `c gets ${id}`);
+    };
+    relay.hold('a', 'b');
+    await publish('1'); await publish('2');
+    assert.deepEqual(seen.b, []);
+    relay.release('a', 'b');
+    await until(() => seen.b, ids => ids.length === 2, 1000, 'held events released');
+    relay.hold('a', 'b');
+    await publish('3');
+    relay.release('a', 'b', { discard: true });
+    await publish('4');
+    await until(() => seen.b, ids => ids.includes('4'), 1000, 'b gets events again');
+    assert.deepEqual(seen.b, ['1', '2', '4']);
+  } finally { a.terminate(); b.terminate(); c.terminate(); await relay.close(); }
+});

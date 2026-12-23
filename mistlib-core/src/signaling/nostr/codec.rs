@@ -227,6 +227,40 @@ pub fn build_discovery_event_with_transports<C: NostrCrypto>(
     joined_at: Option<u64>,
     transports: &[&str],
 ) -> Result<NostrEvent> {
+    build_discovery_event_with_protocol(
+        config, crypto, identity, room_id, joined_at, transports, None,
+    )
+}
+
+/// Add the optional protocol tag before computing the event id and signature.
+/// The original builders remain available for unannounced discovery.
+pub fn build_discovery_event_with_protocol<C: NostrCrypto>(
+    config: &NostrCodecConfig,
+    crypto: &C,
+    identity: &TemporarySignalingIdentity,
+    room_id: &str,
+    joined_at: Option<u64>,
+    transports: &[&str],
+    protocol: Option<&crate::protocol::Announcement>,
+) -> Result<NostrEvent> {
+    build_discovery_announcement(
+        config, crypto, identity, room_id, joined_at, transports, protocol, false,
+    )
+}
+
+/// A profile reply is an ordinary discovery with one extra signed marker.
+/// Do not include a recipient key on the public room broadcast.
+#[allow(clippy::too_many_arguments)]
+pub fn build_discovery_announcement<C: NostrCrypto>(
+    config: &NostrCodecConfig,
+    crypto: &C,
+    identity: &TemporarySignalingIdentity,
+    room_id: &str,
+    joined_at: Option<u64>,
+    transports: &[&str],
+    protocol: Option<&crate::protocol::Announcement>,
+    profile_reply: bool,
+) -> Result<NostrEvent> {
     let expires_at = config.expires_at();
     let room_scope = config.current_room_scope(room_id);
     let nonce = random_subscription_id();
@@ -246,6 +280,18 @@ pub fn build_discovery_event_with_transports<C: NostrCrypto>(
         field.push(TAG_TRANSPORTS.to_string());
         field.extend(transports);
         tags.push(field);
+    }
+    if let Some(protocol) = protocol {
+        let tag = protocol.tag();
+        if crate::protocol::Announcement::from_tags(std::slice::from_ref(&tag)).is_none() {
+            return Err(MistError::Signaling(
+                "invalid local protocol announcement".into(),
+            ));
+        }
+        tags.push(tag);
+    }
+    if profile_reply {
+        tags.push(tag(crate::protocol::TAG_PROFILE_REPLY, "1"));
     }
     let mut event = NostrEvent::unsigned(
         identity.public_key.clone(),
@@ -323,7 +369,51 @@ pub fn build_message_event_with_sequence_and_joined_at<C: NostrCrypto>(
     sequence: u64,
     sender_joined_at: Option<u64>,
 ) -> Result<NostrEvent> {
-    let plaintext = encode_message_envelope_with_joined_at(data, sequence, sender_joined_at)?;
+    build_message_event_with_protocol(
+        config,
+        crypto,
+        identity,
+        receiver_pubkey,
+        data,
+        sequence,
+        sender_joined_at,
+        None,
+    )
+}
+
+/// Ephemeral discovery is not replayed to a late joiner. An ND Request
+/// therefore carries a fresh, independently signed discovery in its encrypted
+/// envelope. The ordinary size limits cover the entire envelope.
+#[allow(clippy::too_many_arguments)]
+pub fn build_message_event_with_protocol<C: NostrCrypto>(
+    config: &NostrCodecConfig,
+    crypto: &C,
+    identity: &TemporarySignalingIdentity,
+    receiver_pubkey: &str,
+    data: &SignalingData,
+    sequence: u64,
+    sender_joined_at: Option<u64>,
+    protocol: Option<(&crate::protocol::PeerProtocols, &[&str])>,
+) -> Result<NostrEvent> {
+    let discovery = match protocol {
+        Some((protocols, transports))
+            if protocols.requires_nd()
+                && data.signaling_type == crate::signaling::SignalingType::Request =>
+        {
+            Some(build_discovery_event_with_protocol(
+                config,
+                crypto,
+                identity,
+                &data.room_id,
+                sender_joined_at,
+                transports,
+                Some(&protocols.announcement(transports)),
+            )?)
+        }
+        _ => None,
+    };
+    let plaintext =
+        encode_message_envelope_with_joined_at(data, sequence, sender_joined_at, discovery)?;
     let content = crypto.encrypt(identity, receiver_pubkey, &plaintext)?;
     let expires_at = config.expires_at();
     let message_scope = config.current_room_scope(&data.room_id);
@@ -361,6 +451,21 @@ pub fn decode_message_event<C: NostrCrypto>(
     event: &NostrEvent,
     room_id: &str,
 ) -> Result<DecodedMessage> {
+    decode_message_event_with_discovery(config, crypto, identity, local_node_id, event, room_id)
+        .map(|(message, _)| message)
+}
+
+/// Validate both signatures and room proofs before exposing an attached
+/// discovery. The caller must still enforce deduplication and message order
+/// before admitting the announcement.
+pub fn decode_message_event_with_discovery<C: NostrCrypto>(
+    config: &NostrCodecConfig,
+    crypto: &C,
+    identity: &TemporarySignalingIdentity,
+    local_node_id: &NodeId,
+    event: &NostrEvent,
+    room_id: &str,
+) -> Result<(DecodedMessage, Option<NostrEvent>)> {
     validate_event_shape(event)?;
     crypto.verify_event(event)?;
     validate_event_basics(config, config.message_kind, event)?;
@@ -412,18 +517,32 @@ pub fn decode_message_event<C: NostrCrypto>(
             "decrypted Nostr message receiver mismatch".to_string(),
         ));
     }
+    if let Some(discovery) = &decoded.discovery {
+        if decoded.data.signaling_type != crate::signaling::SignalingType::Request
+            || discovery.pubkey != event.pubkey
+            || decode_discovery_event(config, crypto, discovery, room_id)?.joined_at
+                != decoded.sender_joined_at
+        {
+            return Err(MistError::Signaling(
+                "Nostr request discovery does not match sender or session".to_string(),
+            ));
+        }
+    }
     let expires_at = event
         .tag_value(TAG_EXPIRATION)
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or_else(|| now_unix_seconds().saturating_add(config.ttl_seconds));
-    Ok(DecodedMessage {
-        sender_pubkey: event.pubkey.clone(),
-        data: decoded.data,
-        expires_at,
-        message_id: decoded.message_id,
-        sequence: decoded.sequence,
-        sender_joined_at: decoded.sender_joined_at,
-    })
+    Ok((
+        DecodedMessage {
+            sender_pubkey: event.pubkey.clone(),
+            data: decoded.data,
+            expires_at,
+            message_id: decoded.message_id,
+            sequence: decoded.sequence,
+            sender_joined_at: decoded.sender_joined_at,
+        },
+        decoded.discovery,
+    ))
 }
 
 fn tag(name: &str, value: &str) -> Vec<String> {

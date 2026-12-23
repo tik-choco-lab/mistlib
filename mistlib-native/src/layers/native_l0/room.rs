@@ -1,33 +1,56 @@
 use crate::engine::{SessionCtx, ENGINE};
 use crate::events::{dispatch_event, EVENT_ROOM_JOINED, EVENT_ROOM_JOIN_FAILED, EVENT_ROOM_LEFT};
+use mistlib_core::signaling::reconnect::ReconnectBackoff;
 use mistlib_core::signaling::Signaler;
 use mistlib_core::types::NodeId;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 use super::init::build_session_context;
 
 // Reservation happens before returning to the host, including while startup
-// awaits signaling. The bool records an intervening leave. A subsequent join
+// awaits signaling. `cancelled` records an intervening leave. A subsequent join
 // clears it and piggybacks on the same build, as on wasm.
+//
+// A startup that fails (typically: no relay is up yet) reports JOIN_FAILED once
+// and keeps the reservation, so the room is retried in the background until it
+// is joined or left. `awaited` is set while the host is still owed an outcome.
+struct PendingJoin {
+    cancelled: bool,
+    awaited: bool,
+    /// Set while waiting for the next background retry; ends that wait.
+    wake: Option<CancellationToken>,
+}
+
 #[derive(Default)]
-struct PendingJoins(HashMap<String, bool>);
+struct PendingJoins(HashMap<String, PendingJoin>);
 
 impl PendingJoins {
     fn reserve(&mut self, room_id: &str) -> bool {
-        if let Some(cancelled) = self.0.get_mut(room_id) {
-            *cancelled = false;
+        if let Some(join) = self.0.get_mut(room_id) {
+            join.cancelled = false;
+            join.awaited = true;
+            join.wake();
             false
         } else {
-            self.0.insert(room_id.to_string(), false);
+            self.0.insert(
+                room_id.to_string(),
+                PendingJoin {
+                    cancelled: false,
+                    awaited: true,
+                    wake: None,
+                },
+            );
             true
         }
     }
 
     fn cancel(&mut self, room_id: &str) -> bool {
-        if let Some(cancelled) = self.0.get_mut(room_id) {
-            *cancelled = true;
+        if let Some(join) = self.0.get_mut(room_id) {
+            join.cancel();
             true
         } else {
             false
@@ -35,8 +58,31 @@ impl PendingJoins {
     }
 }
 
+impl PendingJoin {
+    fn cancel(&mut self) {
+        self.cancelled = true;
+        self.wake();
+    }
+
+    fn wake(&mut self) {
+        if let Some(wake) = self.wake.take() {
+            wake.cancel();
+        }
+    }
+}
+
 // Lock order: JOINS -> ENGINE.sessions. Never held across an await or teardown.
 static JOINS: LazyLock<Mutex<PendingJoins>> = LazyLock::new(|| Mutex::new(PendingJoins::default()));
+
+/// A session may already be registered while signaling is still starting.
+/// Resolve under the same locks as leave to avoid accepting a cancelled join.
+pub(crate) fn joined_session(room_id: &str) -> Option<Arc<SessionCtx>> {
+    let joins = JOINS.lock().unwrap();
+    if joins.0.contains_key(room_id) {
+        return None;
+    }
+    ENGINE.get_session_sync(room_id)
+}
 
 fn room_event(code: u32, room_id: &str, payload: &[u8]) {
     dispatch_event(code, room_id, &NodeId(String::new()), payload);
@@ -70,15 +116,89 @@ pub(super) fn join_room(room_id: String) {
 }
 
 async fn run_join(room_id: String) {
+    let mut backoff = ReconnectBackoff::new();
     loop {
+        let background = !JOINS.lock().unwrap().0[&room_id].awaited;
         let local_id = ENGINE.self_id.lock().unwrap().clone();
-        let ctx = build_session_context(room_id.clone(), local_id.clone()).await;
+        let ctx = match build_session_context(room_id.clone(), local_id.clone()).await {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                // Invalid geometry or local identity cannot be repaired by
+                // retrying the relay. Nothing was inserted into the registry.
+                let mut joins = JOINS.lock().unwrap();
+                if *ENGINE.self_id.lock().unwrap() != local_id && !joins.0[&room_id].cancelled {
+                    continue;
+                }
+                if let Some(join) = joins.0.remove(&room_id) {
+                    if join.awaited {
+                        let reason = if join.cancelled {
+                            CANCELLED.to_owned()
+                        } else {
+                            error.to_string()
+                        };
+                        room_event(EVENT_ROOM_JOIN_FAILED, &room_id, reason.as_bytes());
+                    }
+                }
+                return;
+            }
+        };
         ENGINE.insert_session(room_id.clone(), ctx.clone()).await;
-        let result = ENGINE.start_session(&ctx).await;
-        if complete_join(ctx, &local_id, result).await == JoinOutcome::Done {
-            return;
+        let result = ENGINE.start_session(&ctx, background).await;
+        match complete_join(ctx, &local_id, background, result).await {
+            JoinOutcome::Done => return,
+            JoinOutcome::Rebuild => {}
+            JoinOutcome::Retry => match wait_to_retry(&room_id, backoff.next_delay()).await {
+                RetryWait::Left => return,
+                RetryWait::Requested => backoff = ReconnectBackoff::new(),
+                RetryWait::Elapsed => {}
+            },
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RetryWait {
+    Elapsed,
+    /// The host joined the room again: try now and report the outcome.
+    Requested,
+    /// The room was left: its reservation is gone.
+    Left,
+}
+
+async fn wait_to_retry(room_id: &str, delay: Duration) -> RetryWait {
+    let wake = CancellationToken::new();
+    if let Some(wait) = retry_state(room_id, Some(wake.clone())) {
+        return wait;
+    }
+    tracing::info!("join_room: startup failed; retrying in {delay:?}");
+    tokio::select! {
+        _ = wake.cancelled() => {}
+        _ = tokio::time::sleep(delay) => {}
+    }
+    retry_state(room_id, None).unwrap_or(RetryWait::Elapsed)
+}
+
+/// Applies a leave or join that arrived since the last failure. Without one,
+/// installs `wake` and returns `None`.
+fn retry_state(room_id: &str, wake: Option<CancellationToken>) -> Option<RetryWait> {
+    let mut joins = JOINS.lock().unwrap();
+    let join = joins.0.get_mut(room_id).expect("the retry owns the room");
+    if join.cancelled {
+        // A leave after a reported failure has nothing more to report, unless
+        // the room was joined again in between.
+        let awaited = join.awaited;
+        joins.0.remove(room_id);
+        if awaited {
+            room_event(EVENT_ROOM_JOIN_FAILED, room_id, CANCELLED.as_bytes());
+        }
+        return Some(RetryWait::Left);
+    }
+    if join.awaited {
+        join.wake = None;
+        return Some(RetryWait::Requested);
+    }
+    join.wake = wake;
+    None
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -86,21 +206,38 @@ enum JoinOutcome {
     Done,
     /// The node id changed while the session was being built, and the room
     /// was joined again since. The stale session was removed and the
-    /// reservation kept, so the caller rebuilds under the current id.
+    /// reservation kept, so the caller rebuilds under the current id. Also
+    /// used when the host joined again during a failed background retry.
     Rebuild,
+    /// Startup failed and the failure was reported; the reservation is kept so
+    /// the caller retries in the background.
+    Retry,
+}
+
+const CANCELLED: &str = "join cancelled by leave";
+
+/// Whether a later attempt with the same configuration may succeed.
+fn is_retryable(err: &crate::error::MistError) -> bool {
+    use crate::error::MistError;
+    !matches!(
+        err,
+        MistError::Config(_) | MistError::Core(mistlib_core::error::MistError::Config(_))
+    )
 }
 
 async fn complete_join(
     ctx: Arc<SessionCtx>,
     built_for: &NodeId,
+    background: bool,
     result: crate::error::Result<
-        tokio::sync::mpsc::UnboundedReceiver<mistlib_core::transport::NetworkEvent>,
+        tokio::sync::mpsc::UnboundedReceiver<mistlib_core::engine::QueuedNetworkEvent>,
     >,
 ) -> JoinOutcome {
     let room_id = ctx.room_id.clone();
+    // `None` rebuilds; otherwise the reason and whether a retry may help.
     let failure = {
         let mut joins = JOINS.lock().unwrap();
-        let cancelled = joins.0[&room_id];
+        let cancelled = joins.0[&room_id].cancelled;
         let stale = *ENGINE.self_id.lock().unwrap() != *built_for;
         match result {
             _ if stale && !cancelled => None,
@@ -113,21 +250,32 @@ async fn complete_join(
                 });
                 return JoinOutcome::Done;
             }
-            Ok(_) => Some("join cancelled by leave".to_string()),
-            Err(err) => Some(err.to_string()),
+            Ok(_) => Some((CANCELLED.to_string(), false)),
+            Err(err) => Some((err.to_string(), is_retryable(&err))),
         }
     };
-    // A failed/cancelled/stale startup never became usable: clean it up. A
-    // failure reports JOIN_FAILED, with no ROOM_LEFT (the same rule as wasm's
-    // build path).
+    // A failed/cancelled/stale startup never became usable: clean it up. An
+    // awaited failure reports JOIN_FAILED, with no ROOM_LEFT (the same rule as
+    // wasm's build path).
     ENGINE.remove_session(&room_id).await;
     teardown(&ctx).await;
-    let Some(failure) = failure else {
+    let Some((reason, retryable)) = failure else {
         return JoinOutcome::Rebuild;
     };
     let mut joins = JOINS.lock().unwrap();
+    let join = joins.0.get_mut(&room_id).expect("the join owns the room");
+    if join.awaited && !join.cancelled && (background || reason == CANCELLED) {
+        // Joined again after this attempt had been reported or cancelled: the
+        // host is owed the outcome of a new attempt, not of this one.
+        return JoinOutcome::Rebuild;
+    }
+    if std::mem::take(&mut join.awaited) {
+        room_event(EVENT_ROOM_JOIN_FAILED, &room_id, reason.as_bytes());
+    }
+    if retryable && !join.cancelled {
+        return JoinOutcome::Retry;
+    }
     joins.0.remove(&room_id);
-    room_event(EVENT_ROOM_JOIN_FAILED, &room_id, failure.as_bytes());
     JoinOutcome::Done
 }
 
@@ -146,8 +294,8 @@ async fn reannounce(ctx: &SessionCtx) {
 pub(super) fn leave_room() {
     let active = {
         let mut joins = JOINS.lock().unwrap();
-        for cancelled in joins.0.values_mut() {
-            *cancelled = true;
+        for join in joins.0.values_mut() {
+            join.cancel();
         }
         let mut sessions = ENGINE.sessions.write().unwrap();
         let (pending, active) = std::mem::take(&mut *sessions)
@@ -194,6 +342,11 @@ async fn teardown(ctx: &SessionCtx) {
     // signaling loop -- and only this session's; every other active room's
     // cancel token is untouched.
     ctx.cancel.cancel();
+
+    // This session's router (and its reorder buffer) is discarded with it. Keep
+    // the cursors of unbroken legacy streams for the room's next session, before
+    // the signaler close can drop the identity table they are validated against.
+    ctx.record_stream_continuations();
 
     if let Some(wt) = ctx.link_selector.as_ref() {
         wt.close_all_peer_connections().await;
@@ -250,10 +403,10 @@ mod tests {
         assert!(pending.reserve("a"));
         assert!(pending.reserve("b"));
         assert!(pending.cancel("a"));
-        assert!(pending.0["a"]);
-        assert!(!pending.0["b"]);
+        assert!(pending.0["a"].cancelled);
+        assert!(!pending.0["b"].cancelled);
         assert!(!pending.reserve("a"));
-        assert!(!pending.0["a"]);
+        assert!(!pending.0["a"].cancelled);
         assert!(!pending.cancel("missing"));
     }
     #[test]
@@ -291,7 +444,8 @@ mod tests {
             complete_join(
                 ctx,
                 &me,
-                Err(crate::error::MistError::Network("startup failed".into())),
+                false,
+                Err(crate::error::MistError::Config("startup failed".into())),
             )
             .await;
             let failure = receive_room_event();
@@ -304,7 +458,7 @@ mod tests {
             let ctx = prepare().await;
             leave_room_id(room.to_string());
             let (_, network_rx) = tokio::sync::mpsc::unbounded_channel();
-            complete_join(ctx, &me, Ok(network_rx)).await;
+            complete_join(ctx, &me, false, Ok(network_rx)).await;
             assert_eq!(
                 receive_room_event(),
                 (EVENT_ROOM_JOIN_FAILED, b"join cancelled by leave".to_vec())
@@ -313,7 +467,7 @@ mod tests {
 
             let ctx = prepare().await;
             let (_, network_rx) = tokio::sync::mpsc::unbounded_channel();
-            complete_join(ctx, &me, Ok(network_rx)).await;
+            complete_join(ctx, &me, false, Ok(network_rx)).await;
             assert_eq!(receive_room_event(), (EVENT_ROOM_JOINED, vec![]));
             // Re-announcing an active room reports readiness again.
             let was_initialized = ENGINE.initialized.swap(true, Ordering::Relaxed);
@@ -394,7 +548,7 @@ mod tests {
             assert!(ENGINE.insert_session(room.to_string(), ctx.clone()).await);
             let (_, network_rx) = tokio::sync::mpsc::unbounded_channel();
             assert_eq!(
-                complete_join(ctx, &old_id, Ok(network_rx)).await,
+                complete_join(ctx, &old_id, false, Ok(network_rx)).await,
                 JoinOutcome::Rebuild
             );
             assert!(!ENGINE.has_session(room).await);
@@ -407,7 +561,7 @@ mod tests {
             assert!(ENGINE.insert_session(room.to_string(), ctx.clone()).await);
             let (_, network_rx) = tokio::sync::mpsc::unbounded_channel();
             assert_eq!(
-                complete_join(ctx, &old_id, Ok(network_rx)).await,
+                complete_join(ctx, &old_id, false, Ok(network_rx)).await,
                 JoinOutcome::Done
             );
             assert!(!ENGINE.has_session(room).await);
@@ -466,6 +620,208 @@ mod tests {
             *ENGINE.self_id.lock().unwrap() = original_id;
             ENGINE.initialized.store(was_initialized, Ordering::Relaxed);
             *ENGINE.rust_event_callback.lock().unwrap() = None;
+        });
+    }
+
+    fn receive(rx: &std::sync::mpsc::Receiver<(u32, Vec<u8>)>, limit: Duration) -> u32 {
+        rx.recv_timeout(limit).expect("room event").0
+    }
+
+    /// A loopback relay that accepts WebSocket connections and reads them.
+    async fn serve_relay(port: u16) -> tokio::task::JoinHandle<()> {
+        use futures_util::StreamExt;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    while let Some(Ok(_)) = ws.next().await {}
+                });
+            }
+        })
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn relay_config(port: u16) -> mistlib_core::config::Config {
+        let mut config = ENGINE.config.lock().unwrap().clone();
+        config.signaling.mode = mistlib_core::config::SignalingMode::Nostr;
+        config.signaling.nostr = Some(mistlib_core::config::NostrSignalingConfig {
+            relays: vec![format!("ws://127.0.0.1:{port}")],
+            relay_list_url: None,
+            discovery_kind: 25049,
+            message_kind: 25050,
+            ttl_seconds: 60,
+            max_clock_skew_seconds: 300,
+            invite_salt: "late-relay-test".into(),
+            invite_code: "dev-invite-001".into(),
+        });
+        config
+    }
+
+    /// Runs `test` with the engine configured for one loopback relay port and
+    /// restores the engine afterwards.
+    fn with_relay_port<F, Fut>(room: &'static str, test: F)
+    where
+        F: FnOnce(u16, std::sync::mpsc::Receiver<(u32, Vec<u8>)>) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        use crate::engine::tests::session_registry::REGISTRY_TEST_LOCK;
+        use crate::events::tests::TEST_LOCK;
+        let _callbacks = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ENGINE.runtime.block_on(async {
+            let _registry = REGISTRY_TEST_LOCK.lock().await;
+            let rx = room_event_receiver(room);
+            events_before_barrier(&rx, room);
+            let port = free_port();
+            let config = relay_config(port);
+            let original = std::mem::replace(&mut *ENGINE.config.lock().unwrap(), config);
+            let was_initialized = ENGINE.initialized.swap(true, Ordering::Relaxed);
+            test(port, rx).await;
+            ENGINE.initialized.store(was_initialized, Ordering::Relaxed);
+            *ENGINE.config.lock().unwrap() = original;
+            *ENGINE.rust_event_callback.lock().unwrap() = None;
+        });
+    }
+
+    /// The measured failure: a node that starts before its only relay. The
+    /// failure is reported once, then the room is joined without host action.
+    #[test]
+    fn join_recovers_when_the_relay_starts_after_the_initial_attempts() {
+        let room = "late-relay-room";
+        with_relay_port(room, |port, rx| async move {
+            join_room(room.to_string());
+            assert_eq!(
+                receive(&rx, Duration::from_secs(20)),
+                EVENT_ROOM_JOIN_FAILED
+            );
+            assert!(!ENGINE.has_session(room).await);
+            // Further background failures are not reported.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert_eq!(events_before_barrier(&rx, room), vec![]);
+
+            let relay = serve_relay(port).await;
+            assert_eq!(receive(&rx, Duration::from_secs(20)), EVENT_ROOM_JOINED);
+            assert!(ENGINE.has_session(room).await);
+            assert!(!JOINS.lock().unwrap().0.contains_key(room));
+
+            leave_room_id(room.to_string());
+            assert_eq!(receive(&rx, Duration::from_secs(5)), EVENT_ROOM_LEFT);
+            relay.abort();
+        });
+    }
+
+    #[test]
+    fn leave_after_a_reported_failure_stops_the_background_retry() {
+        let room = "late-relay-leave-room";
+        with_relay_port(room, |port, rx| async move {
+            join_room(room.to_string());
+            assert_eq!(
+                receive(&rx, Duration::from_secs(20)),
+                EVENT_ROOM_JOIN_FAILED
+            );
+            leave_room_id(room.to_string());
+            tokio::time::timeout(Duration::from_secs(12), async {
+                while JOINS.lock().unwrap().0.contains_key(room) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("leave must end the retry");
+            let relay = serve_relay(port).await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert!(!ENGINE.has_session(room).await);
+            // The failure was the outcome of that join; leave adds no event.
+            assert_eq!(events_before_barrier(&rx, room), vec![]);
+            relay.abort();
+        });
+    }
+
+    #[test]
+    fn joining_again_during_the_background_retry_reports_a_new_outcome() {
+        let room = "late-relay-rejoin-room";
+        with_relay_port(room, |port, rx| async move {
+            join_room(room.to_string());
+            for _ in 0..2 {
+                assert_eq!(
+                    receive(&rx, Duration::from_secs(20)),
+                    EVENT_ROOM_JOIN_FAILED
+                );
+                // Hosts written for the old contract leave and join again.
+                leave_room_id(room.to_string());
+                join_room(room.to_string());
+            }
+            let relay = serve_relay(port).await;
+            // At most one more failure, if the relay missed the burst.
+            while receive(&rx, Duration::from_secs(20)) != EVENT_ROOM_JOINED {}
+            leave_room_id(room.to_string());
+            assert_eq!(receive(&rx, Duration::from_secs(5)), EVENT_ROOM_LEFT);
+            relay.abort();
+        });
+    }
+
+    #[test]
+    fn configuration_errors_are_not_retried() {
+        use crate::error::MistError;
+        let core = |err| MistError::Core(err);
+        assert!(!is_retryable(&MistError::Config("bad".into())));
+        assert!(!is_retryable(&core(
+            mistlib_core::error::MistError::Config("bad".into())
+        )));
+        assert!(is_retryable(&MistError::Network("refused".into())));
+        assert!(is_retryable(&core(
+            mistlib_core::error::MistError::Signaling("relay dropped".into())
+        )));
+    }
+
+    /// A node may retry for days, so a failed attempt must free its session.
+    #[test]
+    fn failed_startup_does_not_leak_its_session() {
+        let room = "late-relay-leak-room";
+        with_relay_port(room, |port, _rx| async move {
+            for mode in [
+                mistlib_core::config::SignalingMode::Nostr,
+                mistlib_core::config::SignalingMode::WebSocket,
+            ] {
+                {
+                    let mut config = ENGINE.config.lock().unwrap();
+                    config.signaling.mode = mode;
+                    config.signaling_url = format!("ws://127.0.0.1:{port}");
+                }
+                let me = ENGINE.self_id.lock().unwrap().clone();
+                let ctx = build_session_context(room.to_string(), me).await.unwrap();
+                assert!(ENGINE.start_session(&ctx, true).await.is_err());
+                teardown(&ctx).await;
+                let selector = Arc::downgrade(ctx.link_selector.as_ref().unwrap());
+                let signaler = Arc::downgrade(ctx.bootstrap_signaler.as_ref().unwrap());
+                let overlay = Arc::downgrade(ctx.overlay.as_ref().unwrap());
+                drop(ctx);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while selector.strong_count() + signaler.strong_count() + overlay.strong_count()
+                        > 0
+                    {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "leaked: selector={} signaler={} overlay={}",
+                        selector.strong_count(),
+                        signaler.strong_count(),
+                        overlay.strong_count()
+                    )
+                });
+            }
         });
     }
 }

@@ -9,6 +9,7 @@ use crate::types::{ConnectionState, NodeId};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+mod continuation;
 mod dedupe;
 mod envelope;
 mod reorder;
@@ -40,12 +41,19 @@ pub struct OverlayRouter {
     pub local_node_id: NodeId,
     pub hop_count: u32,
     pub transfer: crate::config::StorageTransferConfig,
+    nd: Option<Arc<crate::overlay::nd::NdStrategy>>,
     seen_envelopes: Mutex<OverlaySeenCache>,
     /// Per-destination monotonic sequence counters (sender side).
     seq_counters: Mutex<HashMap<NodeId, SeqCounter>>,
     /// Per-source reorder buffer (receiver side).
     reorder_buffer: Mutex<ReorderBuffer>,
+    /// Room this router serves; scopes cross-session stream continuations
+    /// (`continuation.rs`). `None` disables them.
+    room_id: Option<String>,
 }
+
+/// Looks up a peer's `(signaling pubkey, is_legacy)`; see `PeerProtocols::identity`.
+pub type IdentityLookup<'a> = &'a dyn Fn(&NodeId) -> Option<(String, bool)>;
 
 impl OverlayRouter {
     pub fn new(config: &Config, node_store: Arc<Mutex<NodeStore>>, local_node_id: NodeId) -> Self {
@@ -58,13 +66,102 @@ impl OverlayRouter {
             local_node_id,
             hop_count: config.limits.hop_count,
             transfer: config.storage.transfer.clone(),
+            nd: None,
             seen_envelopes: Mutex::new(OverlaySeenCache::new(
                 OVERLAY_SEEN_TTL,
                 OVERLAY_SEEN_MAX_ENTRIES,
             )),
             seq_counters: Mutex::new(HashMap::new()),
             reorder_buffer: Mutex::new(ReorderBuffer::default()),
+            room_id: None,
         }
+    }
+
+    /// Names the room this router serves, enabling stream continuations across
+    /// room sessions. Call before the router is shared.
+    pub fn set_room_id(&mut self, room_id: String) {
+        self.room_id = Some(room_id);
+    }
+
+    /// Contiguous inbound cursors `(source, next_expected)`; sources with
+    /// buffered-but-undelivered frames are excluded.
+    pub fn export_inbound_cursors(&self) -> Vec<(NodeId, u64)> {
+        self.reorder_buffer
+            .lock()
+            .expect("reorder_buffer lock poisoned")
+            .contiguous_cursors()
+    }
+
+    /// Call when this room session is torn down (before its signaling identity
+    /// table is cleared): records a continuation for every contiguous source that
+    /// is a legacy peer with a known signaling identity. Peers that announce
+    /// `mistproto` restart their stream themselves and are never recorded.
+    pub fn record_continuations(&self, identity: IdentityLookup<'_>) {
+        let Some(room) = self.room_id.as_deref() else {
+            return;
+        };
+        for (source, next_expected) in self.export_inbound_cursors() {
+            match identity(&source) {
+                Some((pubkey, true)) => {
+                    tracing::debug!(
+                        "[Reorder] recorded legacy stream cursor from {} at seq {}",
+                        source,
+                        next_expected
+                    );
+                    continuation::record_global(
+                        room,
+                        &self.local_node_id,
+                        &source,
+                        pubkey,
+                        next_expected,
+                    );
+                }
+                Some((_, false)) => {}
+                None => tracing::debug!(
+                    "[Reorder] no cursor recorded for {}: no signaling binding",
+                    source
+                ),
+            }
+        }
+    }
+
+    /// Constructs the session topology used by both native and WASM. Only an
+    /// explicit room entry selects ND, including for a three-axis ND room.
+    pub fn for_room(
+        config: &Config,
+        node_store: Arc<Mutex<NodeStore>>,
+        local_node_id: NodeId,
+        room_id: &str,
+    ) -> crate::Result<Self> {
+        let mut router = Self::new(config, node_store.clone(), local_node_id.clone());
+        // Both hosts enter here. Always scope the legacy cursor to this room,
+        // including when its first new stream invalidates an old XYZ cursor.
+        router.set_room_id(room_id.to_owned());
+        if let Some(room) = config.nd_rooms.get(room_id) {
+            config.validate_nd_rooms()?;
+            let nd = Arc::new(crate::overlay::nd::NdStrategy::new(
+                config,
+                room_id,
+                room,
+                local_node_id,
+            )?);
+            router.add_strategy(nd.clone());
+            router.nd = Some(nd);
+        } else {
+            router.add_strategy(Arc::new(
+                crate::overlay::dnve3::strategy::DNVE3Strategy::new(
+                    config,
+                    node_store,
+                    local_node_id,
+                    router.routing_table.clone(),
+                ),
+            ));
+        }
+        Ok(router)
+    }
+
+    pub fn nd(&self) -> Option<&Arc<crate::overlay::nd::NdStrategy>> {
+        self.nd.as_ref()
     }
 
     /// Hold the sequence lock through building and committing a frame, then
@@ -110,11 +207,70 @@ impl OverlayRouter {
         seq: u64,
         content: MessageContent,
     ) -> Vec<MessageContent> {
+        self.reorder_inbound_impl(from, seq, content, None)
+    }
+
+    /// Like [`Self::reorder_inbound`], but on the first sequenced frame of a
+    /// source with no state it may continue an unbroken legacy stream recorded by
+    /// the previous session of this room (see `continuation.rs` for the safety
+    /// argument). Any condition not met falls back to `reorder_inbound`'s
+    /// behaviour exactly.
+    pub fn reorder_inbound_with_identity(
+        &self,
+        from: &NodeId,
+        seq: u64,
+        content: MessageContent,
+        identity: IdentityLookup<'_>,
+    ) -> Vec<MessageContent> {
+        self.reorder_inbound_impl(from, seq, content, Some(identity))
+    }
+
+    fn reorder_inbound_impl(
+        &self,
+        from: &NodeId,
+        seq: u64,
+        content: MessageContent,
+        identity: Option<IdentityLookup<'_>>,
+    ) -> Vec<MessageContent> {
         let (restarted, delivered) = {
             let mut buffer = self
                 .reorder_buffer
                 .lock()
                 .expect("reorder_buffer lock poisoned");
+            if seq > 0 && !buffer.has_source(from) {
+                if let (Some(room), Some(identity)) = (self.room_id.as_deref(), identity) {
+                    // Consumed by this first sequenced frame whether or not it applies.
+                    if let Some(record) = continuation::take_global(room, &self.local_node_id, from)
+                    {
+                        let mismatch = match identity(from) {
+                            _ if seq != record.next_expected => Some("first seq differs"),
+                            None => Some("no signaling binding yet"),
+                            Some((_, false)) => Some("peer is no longer legacy"),
+                            Some((pubkey, true)) if pubkey != record.signaling_pubkey => {
+                                Some("signaling identity changed")
+                            }
+                            Some(_) => None,
+                        };
+                        match mismatch {
+                            None if buffer.seed_cursor(from, record.next_expected) => {
+                                tracing::info!(
+                                    "[Reorder] continuing unbroken legacy stream from {} at seq {}",
+                                    from,
+                                    seq
+                                );
+                            }
+                            None => {}
+                            Some(reason) => tracing::debug!(
+                                "[Reorder] not continuing stream from {} (seq {}, recorded {}): {}",
+                                from,
+                                seq,
+                                record.next_expected,
+                                reason
+                            ),
+                        }
+                    }
+                }
+            }
             (
                 buffer.is_sender_restart(from, seq),
                 buffer.accept(from, seq, content),
@@ -273,6 +429,10 @@ impl OverlayRouter {
     ///
     /// Must not be called while holding the routing-table lock.
     pub fn end_outgoing_stream(&self, id: &NodeId) {
+        // The same node can rejoin between ticks without an empty snapshot.
+        if let Some(nd) = self.nd() {
+            nd.forget_peer(id);
+        }
         self.reset_outgoing_streams([id.clone()]);
     }
 }
@@ -1068,5 +1228,217 @@ mod tests {
             [char_chunk(9), char_chunk(9)].concat(),
             "the same 8 bytes are written into the stream twice"
         );
+    }
+}
+
+#[cfg(test)]
+mod continuation_tests {
+    //! Socket-free tests of the legacy stream continuation across room sessions
+    //! (`continuation.rs`). The store is process-wide, so every test uses its own
+    //! room id.
+    use super::*;
+    use crate::protocol::{Announcement, PeerProtocols};
+    use bytes::Bytes;
+
+    fn session(room: &str) -> OverlayRouter {
+        OverlayRouter::for_room(
+            &Config::new_default(),
+            Arc::new(Mutex::new(NodeStore::new())),
+            NodeId("local".to_string()),
+            room,
+        )
+        .unwrap()
+    }
+
+    fn peer() -> NodeId {
+        NodeId("legacy-a".to_string())
+    }
+
+    fn raw() -> MessageContent {
+        MessageContent::Raw(Bytes::from_static(b"x"))
+    }
+
+    fn protocols(pubkey: &str) -> PeerProtocols {
+        let protocols = PeerProtocols::default();
+        protocols.bind(&peer(), pubkey);
+        protocols
+    }
+
+    fn feed(router: &OverlayRouter, p: &PeerProtocols, seq: u64) -> usize {
+        router
+            .reorder_inbound_with_identity(&peer(), seq, raw(), &|n| p.identity(n))
+            .len()
+    }
+
+    /// A finished session that delivered seq 1..=32 from the legacy peer.
+    fn finished_session(room: &str, p: &PeerProtocols) {
+        let old = session(room);
+        for seq in 1..=32 {
+            assert_eq!(feed(&old, p, seq), 1);
+        }
+        old.record_continuations(&|n| p.identity(n));
+    }
+
+    #[test]
+    fn changing_to_nd_does_not_resume_an_old_xyz_stream() {
+        let room = "cont-xyz-to-nd";
+        let old = protocols("pk");
+        finished_session(room, &old);
+
+        // Both hosts use this constructor. Reuse all IDs and change only the room profile.
+        let mut config = Config::default();
+        config.nd_rooms.insert(
+            room.to_owned(),
+            crate::config::NdRoomConfig {
+                dimensions: 3,
+                aoi_range: 5.0,
+                unit: "m".into(),
+            },
+        );
+        let router =
+            OverlayRouter::for_room(&config, Default::default(), NodeId("local".into()), room)
+                .unwrap();
+        let nd = PeerProtocols::new(Some(router.nd().unwrap().protocol_features()));
+        nd.bind(&peer(), "pk");
+        // A missing announcement in ND never authorizes legacy continuation.
+        assert_eq!(nd.identity(&peer()), None);
+        assert_eq!(feed(&router, &nd, 33), 0);
+        let local = nd.announcement(&[]);
+        assert!(nd.observe("pk", &local, &[local.tag()]));
+        assert_eq!(nd.identity(&peer()), Some(("pk".into(), false)));
+        assert_eq!(feed(&router, &nd, 1), 1);
+        router.record_continuations(&|node| nd.identity(node));
+
+        // The first sequenced frame consumed the old record without applying it.
+        assert_eq!(feed(&session(room), &old, 33), 0);
+    }
+
+    #[test]
+    fn applied_when_first_seq_is_the_recorded_cursor() {
+        let p = protocols("pk");
+        finished_session("cont-applied", &p);
+        let new = session("cont-applied");
+        assert_eq!(feed(&new, &p, 33), 1, "delivered immediately");
+        assert_eq!(feed(&new, &p, 34), 1);
+        assert_eq!(feed(&new, &p, 35), 1);
+    }
+
+    #[test]
+    fn not_applied_when_the_sender_sent_while_we_were_away() {
+        let p = protocols("pk");
+        finished_session("cont-skipped", &p);
+        let new = session("cont-skipped");
+        assert_eq!(
+            feed(&new, &p, 34),
+            0,
+            "held until the gap fills or times out"
+        );
+        assert!(new.flush_expired_inbound().is_empty(), "no early flush");
+    }
+
+    #[test]
+    fn not_applied_when_the_signaling_identity_changed() {
+        let old = protocols("pk-old");
+        finished_session("cont-pubkey", &old);
+        let new = session("cont-pubkey");
+        assert_eq!(feed(&new, &protocols("pk-new"), 33), 0);
+    }
+
+    #[test]
+    fn not_recorded_for_peers_announcing_mistproto() {
+        let p = protocols("pk");
+        let local = Announcement::local(&[]);
+        assert!(p.observe("pk", &local, &[local.tag()]));
+        assert_eq!(p.identity(&peer()), Some(("pk".to_string(), false)));
+        finished_session("cont-mistproto", &p);
+        // Nothing was recorded, so even a legacy-looking lookup cannot continue.
+        let new = session("cont-mistproto");
+        assert_eq!(feed(&new, &protocols("pk"), 33), 0);
+    }
+
+    #[test]
+    fn not_applied_when_the_peer_is_no_longer_legacy() {
+        let legacy = protocols("pk");
+        finished_session("cont-upgraded", &legacy);
+        let upgraded = protocols("pk");
+        let local = Announcement::local(&[]);
+        assert!(upgraded.observe("pk", &local, &[local.tag()]));
+        let new = session("cont-upgraded");
+        assert_eq!(feed(&new, &upgraded, 33), 0);
+    }
+
+    #[test]
+    fn first_seq_one_is_a_fresh_baseline_and_consumes_the_record() {
+        let p = protocols("pk");
+        finished_session("cont-seq1", &p);
+        let new = session("cont-seq1");
+        assert_eq!(feed(&new, &p, 1), 1);
+        assert_eq!(feed(&new, &p, 2), 1);
+        // The record is gone: a later session without a new recording starts fresh.
+        let later = session("cont-seq1");
+        assert_eq!(feed(&later, &p, 33), 0);
+    }
+
+    #[test]
+    fn late_pre_disconnect_frames_are_dropped() {
+        let p = protocols("pk");
+        finished_session("cont-late", &p);
+        let new = session("cont-late");
+        assert_eq!(feed(&new, &p, 33), 1);
+        assert_eq!(feed(&new, &p, 20), 0, "already delivered before the leave");
+        assert_eq!(feed(&new, &p, 34), 1);
+    }
+
+    #[test]
+    fn duplicate_cursor_frame_is_delivered_once() {
+        let p = protocols("pk");
+        finished_session("cont-dup", &p);
+        let new = session("cont-dup");
+        assert_eq!(feed(&new, &p, 33), 1);
+        assert_eq!(feed(&new, &p, 33), 0);
+    }
+
+    #[test]
+    fn not_recorded_while_frames_are_buffered() {
+        let p = protocols("pk");
+        let old = session("cont-buffered");
+        for seq in 1..=5 {
+            assert_eq!(feed(&old, &p, seq), 1);
+        }
+        assert_eq!(feed(&old, &p, 7), 0, "gap at 6: seq 7 is buffered");
+        assert!(old.export_inbound_cursors().is_empty());
+        old.record_continuations(&|n| p.identity(n));
+        let new = session("cont-buffered");
+        assert_eq!(feed(&new, &p, 6), 0);
+    }
+
+    #[test]
+    fn consumed_by_a_non_matching_first_frame() {
+        let p = protocols("pk");
+        finished_session("cont-consumed", &p);
+        let second = session("cont-consumed");
+        assert_eq!(feed(&second, &p, 99), 0, "not the cursor: held");
+        let third = session("cont-consumed");
+        assert_eq!(feed(&third, &p, 33), 0, "record was consumed by the 99");
+    }
+
+    #[test]
+    fn plain_reorder_inbound_never_continues() {
+        let p = protocols("pk");
+        finished_session("cont-plain", &p);
+        let new = session("cont-plain");
+        assert!(new.reorder_inbound(&peer(), 33, raw()).is_empty());
+    }
+
+    #[test]
+    fn unknown_identity_records_nothing() {
+        let p = protocols("pk");
+        let old = session("cont-unknown");
+        for seq in 1..=3 {
+            feed(&old, &p, seq);
+        }
+        old.record_continuations(&|_| None);
+        let new = session("cont-unknown");
+        assert_eq!(feed(&new, &p, 4), 0);
     }
 }

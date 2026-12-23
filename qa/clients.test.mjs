@@ -78,6 +78,7 @@ test('browser generates and hashes five distinct blocks locally, matching native
     },
     async storage_get(cid) { return payloads.get(cid); },
   } } };
+  window.qa.ffi = name => window.qa.module[name];
   let client;
   try {
     client = await browserClient(browserType, 'unit', directory, 'unit');

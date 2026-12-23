@@ -141,7 +141,13 @@ impl super::MistEngine {
                 };
 
                 for action in actions {
-                    ENGINE.handle_action_for(ctx.clone(), action);
+                    if ctx.nd().is_some() {
+                        if let Err(err) = ENGINE.try_dispatch_send_for(ctx.clone(), action) {
+                            tracing::debug!("ND tick send skipped: {err}");
+                        }
+                    } else {
+                        ENGINE.handle_action_for(ctx.clone(), action);
+                    }
                 }
 
                 ENGINE.flush_expired_reorder(&ctx);

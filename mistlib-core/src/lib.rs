@@ -5,6 +5,7 @@ pub mod error;
 pub mod events;
 pub mod layers;
 pub mod overlay;
+pub mod protocol;
 pub mod runtime;
 pub mod signaling;
 #[cfg(all(feature = "sim", not(target_arch = "wasm32")))]

@@ -297,6 +297,31 @@ async fn initial_handshake_failure_does_not_start_supervisor() {
     server.abort();
 }
 
+/// Background joins repeat on their own backoff, so one round must not spend
+/// the initial burst on a relay that is down.
+#[tokio::test]
+async fn connect_once_tries_each_relay_once() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mut cfg = config();
+    cfg.relays = vec![format!("ws://{}", listener.local_addr().unwrap())];
+    let (tx, mut rx) = mpsc::channel(8);
+    let server = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream);
+            tx.send(()).await.unwrap();
+        }
+    });
+    let signaler = NostrSignaler::new(NodeId("connect-once-test".into()), cfg);
+    assert!(signaler.connect_once(mpsc::channel(8).0).await.is_err());
+    rx.recv().await.unwrap();
+    assert!(timeout(Duration::from_millis(1300), rx.recv())
+        .await
+        .is_err());
+    signaler.close().await.unwrap();
+    server.abort();
+}
+
 /// The measured failure: TCP connects but the WebSocket upgrade never
 /// completes on the first connection. A fresh connection must rescue the join.
 #[tokio::test]

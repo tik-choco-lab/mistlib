@@ -5,6 +5,42 @@ use wasm_bindgen_test::*;
 wasm_bindgen_test_configure!(run_in_browser);
 
 #[wasm_bindgen_test(async)]
+async fn send_on_closing_unreliable_channel_preserves_connected_state() {
+    let transport = WasmWebRtcTransport::new(Arc::new(Recorder::default()), NodeId("local".into()));
+    transport.set_ice_servers(vec![]);
+    let remote = NodeId("remote".into());
+    let method = DeliveryMethod::Unreliable;
+    let peer = transport.create_pc(remote.clone()).unwrap();
+    let channel = peer.pc.create_data_channel("unreliable");
+    // Close a real browser channel, without registering onclose: the test
+    // isolates send() before the actual transport's teardown callback runs.
+    channel.close();
+    assert!(matches!(
+        channel.ready_state(),
+        web_sys::RtcDataChannelState::Closing | web_sys::RtcDataChannelState::Closed
+    ));
+    peer.channels.write().unwrap().insert(method, channel);
+    transport
+        .peers
+        .write()
+        .unwrap()
+        .insert(remote.clone(), peer);
+    transport
+        .connection_states
+        .write()
+        .unwrap()
+        .insert(remote.clone(), ConnectionState::Connected);
+
+    let result = transport
+        .send(&remote, Bytes::from_static(b"frame"), method)
+        .await;
+    let state = transport.get_connection_state(&remote);
+    transport.close_all_peer_connections();
+    assert!(result.is_err());
+    assert_eq!(state, ConnectionState::Connected);
+}
+
+#[wasm_bindgen_test(async)]
 async fn cleanup_notifies_established_peers_once_and_never_announces_a_failed_join() {
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -100,6 +136,132 @@ async fn cleanup_notifies_established_peers_once_and_never_announces_a_failed_jo
             want,
             "watchdog={watchdog}, state={state:?}"
         );
+    }
+}
+
+#[wasm_bindgen_test(async)]
+async fn data_channel_close_emits_leave_only_for_current_announced_peer_once() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    for (announced, replaced) in [(false, false), (true, false), (true, true)] {
+        let notifications = Rc::new(RefCell::new(Vec::new()));
+        let received = notifications.clone();
+        let callback = Closure::<dyn FnMut(u32, String, js_sys::Uint8Array, String)>::new(
+            move |kind, node, _, room| received.borrow_mut().push((kind, node, room)),
+        );
+        let previous = crate::app::EVENT_CALLBACK.with(|slot| {
+            slot.replace(Some(
+                callback
+                    .as_ref()
+                    .unchecked_ref::<js_sys::Function>()
+                    .clone(),
+            ))
+        });
+        let transport =
+            WasmWebRtcTransport::new(Arc::new(Recorder::default()), NodeId("local".into()));
+        let room = "dc-close-room".to_string();
+        transport.set_room_id(room.clone());
+        transport.set_ice_servers(vec![]);
+        let remote = NodeId("remote".into());
+        let old_peer = transport.create_pc(remote.clone()).unwrap();
+        old_peer
+            .connection_announced
+            .store(announced, Ordering::SeqCst);
+        transport
+            .peers
+            .write()
+            .unwrap()
+            .insert(remote.clone(), old_peer.clone());
+        let old_state = if announced {
+            ConnectionState::Reconnecting
+        } else {
+            ConnectionState::Connecting
+        };
+        transport
+            .connection_states
+            .write()
+            .unwrap()
+            .insert(remote.clone(), old_state);
+        let method = DeliveryMethod::ReliableOrdered;
+        let dc = old_peer.pc.create_data_channel("reliable");
+        old_peer
+            .channels
+            .write()
+            .unwrap()
+            .insert(method, dc.clone());
+        Peer::setup_dc_handlers(
+            dc.clone(),
+            method,
+            old_peer.clone(),
+            transport.event_handler.clone(),
+            remote.clone(),
+            room.clone(),
+            transport.connection_states.clone(),
+            transport.disconnected_since.clone(),
+            transport.peers.clone(),
+            transport.peer_senders.clone(),
+            transport.pending_candidates.clone(),
+            transport.max_message_bytes.load(Ordering::Relaxed),
+        );
+        let onclose = dc.onclose().unwrap();
+
+        let replacement = if replaced {
+            let next = transport.create_pc(remote.clone()).unwrap();
+            transport
+                .peers
+                .write()
+                .unwrap()
+                .insert(remote.clone(), next.clone());
+            transport
+                .connection_states
+                .write()
+                .unwrap()
+                .insert(remote.clone(), ConnectionState::Connected);
+            next.connection_announced.store(true, Ordering::SeqCst);
+            Some(next)
+        } else {
+            None
+        };
+
+        let event = web_sys::Event::new("close").unwrap();
+        // Call the actual registered browser callback twice, retaining a
+        // reference even if the first invocation retires the channel.
+        onclose.call1(dc.as_ref(), event.as_ref()).unwrap();
+        onclose.call1(dc.as_ref(), event.as_ref()).unwrap();
+        gloo_timers::future::TimeoutFuture::new(0).await;
+
+        let still_current = transport.peers.read().unwrap().get(&remote).cloned();
+        let state = transport.get_connection_state(&remote);
+        let old_announcement = old_peer.connection_announced.load(Ordering::SeqCst);
+        let replacement_announcement = replacement
+            .as_ref()
+            .is_some_and(|peer| peer.connection_announced.load(Ordering::SeqCst));
+        old_peer.close_all(&remote);
+        transport.close_all_peer_connections();
+        crate::app::EVENT_CALLBACK.with(|slot| {
+            slot.replace(previous);
+        });
+
+        let want = if announced && !replaced {
+            vec![(crate::app::EVENT_PEER_DISCONNECTED, remote.0.clone(), room)]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            *notifications.borrow(),
+            want,
+            "announced={announced}, replaced={replaced}"
+        );
+        if let Some(replacement) = replacement {
+            assert!(still_current.is_some_and(|peer| Arc::ptr_eq(&peer, &replacement)));
+            assert_eq!(state, ConnectionState::Connected);
+            assert!(old_announcement && replacement_announcement);
+        } else {
+            assert!(still_current.is_none());
+            assert_eq!(state, ConnectionState::Disconnected);
+            assert!(!old_announcement);
+        }
     }
 }
 

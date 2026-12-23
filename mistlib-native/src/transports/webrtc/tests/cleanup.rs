@@ -229,6 +229,21 @@ async fn cleanup_resets_signaling_session_only_when_transport_stays_isolated() {
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
 
     assert_eq!(signaler.0.load(Ordering::SeqCst), 1);
+
+    // A failed WebRTC fallback must not rotate the room's Nostr identity
+    // when another peer is still active through ICE+QUIC. Check at timer
+    // fire, so a connection established during the backoff also counts.
+    let quic = Arc::new(AtomicUsize::new(0));
+    t.set_external_active(quic.clone());
+    let handles = t.peer_handles();
+    handles.schedule_isolation_recovery();
+    quic.store(1, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert_eq!(signaler.0.load(Ordering::SeqCst), 1, "active ICE+QUIC peer");
+    quic.store(0, Ordering::SeqCst);
+    handles.schedule_isolation_recovery();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert_eq!(signaler.0.load(Ordering::SeqCst), 2, "all links lost");
 }
 
 #[tokio::test]

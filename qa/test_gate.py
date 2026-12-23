@@ -13,7 +13,8 @@ import tempfile
 import unittest
 import zipfile
 
-from gate import evaluate, load
+from api_diff import METHODS
+from gate import evaluate, evaluate_compat, load
 from package import sha256
 from verify import verify
 
@@ -118,6 +119,100 @@ class GateTest(unittest.TestCase):
         path = self.root / "quality.json"
         self.write(path, receipt)
         self.assertEqual(verify(path, self.dist, COMMIT, VERSION), receipt)
+
+    def compat_evidence(self):
+        compat = self.root / "compat"
+        tag = "v1.0.0"
+        pin = {"tag": tag, "commit": "b" * 40, "assets": {
+            "native": {"linux-x86_64": {"binarySha256": "1" * 64}},
+            "package": {"sha256": "2" * 64},
+        }}
+        manifest = {"schema": 1, "repo": "fixture/mistlib", "slots": {"latest-stable": pin}}
+        snapshots = compat / "api-baseline" / tag
+        snapshots.mkdir(parents=True)
+        self.write(compat / "baselines.json", manifest)
+        expectation = {"native-native": {"expect": "pass"}, "wasm-wasm": {"expect": "pass"},
+                       "native-wasm": {"expect": "pass"}}
+        self.write(compat / "expectations.json", {"schema": 1, "dev-dev": expectation,
+                   "latest-stable": {**expectation, "wasm-native": {"expect": "measure"}}})
+        native = self.manifests["native-linux-x86_64"]["binarySha256"]
+        wasm = self.manifests["wasm"]
+        package = wasm["files"][wasm["package"]]
+        hashes = {"native": native, "package": package}
+        steps = ["first", "messages", "rejoin", "restart", "signaling-recovery", "broadcast", "transfer"]
+        matrix = {"schema": 1, "repo": manifest["repo"], "slots": manifest["slots"],
+                  "config": {"steps": steps, "trials": 3, "browser": "chromium", "relay": "loopback",
+                             "iceServers": [], "transferBytes": 262144},
+                  "host": {"platform": "linux", "arch": "x64"}, "browserVersions": {"chromium": "fixture"},
+                  "dev": {"commit": COMMIT, "artifacts": {"native": {"sha256": native}, "wasm": {"sha256": package}}},
+                  "harnessErrors": [], "gateFailures": [], "pairs": []}
+        for slot in ("latest-stable", "dev-dev"):
+            for pair, rule in load(compat / "expectations.json")[slot].items():
+                a, b = pair.replace("wasm", "package").split("-")
+                prior = slot == "latest-stable"
+                first_digest = {"native": "1" * 64, "package": "2" * 64}[a] if prior else hashes[a]
+                clients = [{"side": "a", "commit": pin["commit"] if prior else COMMIT,
+                            "version": tag[1:] if prior else VERSION, "dirty": False},
+                           {"side": "b", "commit": COMMIT, "version": VERSION, "dirty": False}]
+                matrix["pairs"].append({"slot": slot, "pair": pair, "expect": rule["expect"], "skipped": None,
+                                        "harnessError": None,
+                                        "artifacts": {"a": {"sha256": first_digest}, "b": {"sha256": hashes[b]}},
+                                        "trials": [{"index": index, "clients": deepcopy(clients),
+                                                    "steps": {step: {"status": "passed"} for step in steps}}
+                                                   for index in range(3)]})
+        api = {"schema": 1, "version": VERSION, "commit": COMMIT, "artifactSha256": hashes,
+               "unallowlistedBreaking": 0, "baselines": {tag: {}}}
+        for surface, method in METHODS.items():
+            snapshot = snapshots / f"{surface}.json"
+            self.write(snapshot, {"items": {"old": "fixture"}})
+            api["baselines"][tag][surface] = {"method": method, "snapshotSha256": sha256(snapshot), "changes": []}
+        return compat, matrix, api
+
+    def test_compatibility_evidence_binds_matrix_and_api_to_candidate(self):
+        compat, matrix, api = self.compat_evidence()
+        matrix_path, api_path = self.root / "matrix.json", self.root / "api-diff.json"
+        self.write(api_path, api)
+
+        def verify_compat():
+            evaluate_compat(self.dist, matrix_path, api_path, COMMIT, VERSION, compat)
+
+        with self.assertRaisesRegex(ValueError, "missing compatibility matrix"):
+            verify_compat()
+        self.write(matrix_path, matrix)
+        verify_compat()
+
+        def set_step(report, status):
+            report["pairs"][0]["trials"][0]["steps"]["first"]["status"] = status
+
+        for message, mutate in {
+            "belongs to another commit": lambda report: report["dev"].update(commit="c" * 40),
+            "guaranteed compatibility pair failed": lambda report: set_step(report, "failed"),
+            "missing pairs": lambda report: report["pairs"].pop(),
+            "used different candidate artifacts": lambda report: report["dev"]["artifacts"]["native"].update(sha256="0" * 64),
+            "full Linux/Chromium loopback run": lambda report: report["config"].update(trials=1),
+        }.items():
+            with self.subTest(message=message):
+                invalid = deepcopy(matrix)
+                mutate(invalid)
+                self.write(matrix_path, invalid)
+                with self.assertRaisesRegex(ValueError, message):
+                    verify_compat()
+
+        # A measured failure is permitted. A forged zero in the API summary does not waive a break.
+        matrix["pairs"][3]["trials"][0]["steps"]["first"]["status"] = "failed"
+        self.write(matrix_path, matrix)
+        verify_compat()
+        change = {"kind": "removed", "item": "old", "breaking": True}
+        api["baselines"]["v1.0.0"]["c_abi"]["changes"].append(change)
+        self.write(api_path, api)
+        with self.assertRaisesRegex(ValueError, "unallowlisted breaking API diff"):
+            verify_compat()
+        approval = {"surface": "c_abi", "item": "old", "reason": "Announced removal",
+                    "deprecatedIn": "1.1.0", "removableAfter": VERSION}
+        self.write(compat / "api-allowlist.json", [approval])
+        change["allowlist"] = approval
+        self.write(api_path, api)
+        verify_compat()
 
     def test_negative_controls_block_promotion(self):
         identity = "browser-chromium"

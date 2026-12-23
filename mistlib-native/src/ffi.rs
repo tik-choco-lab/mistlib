@@ -175,6 +175,37 @@ pub unsafe extern "C" fn update_position_in_room(
     crate::app::update_position_in_room(room_id, x, y, z);
 }
 
+/// Update one joined ND room. Returns false without replacing the previous
+/// position for a missing/legacy room or an invalid coordinate array.
+///
+/// # Safety
+/// Non-null pointers must be readable for `room_len` UTF-8 bytes and
+/// `count` aligned f32 elements respectively for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn update_position_nd_in_room(
+    room_ptr: *const u8,
+    room_len: usize,
+    coordinates: *const f32,
+    count: usize,
+) -> bool {
+    if room_ptr.is_null()
+        || room_len == 0
+        || room_len > isize::MAX as usize
+        || coordinates.is_null()
+        || !coordinates.is_aligned()
+        || count == 0
+        || count > mistlib_core::overlay::nd::max_dimensions(u32::MAX) as usize
+    {
+        return false;
+    }
+    let Ok(room) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(room_ptr, room_len) })
+    else {
+        return false;
+    };
+    let coordinates = unsafe { std::slice::from_raw_parts(coordinates, count) };
+    crate::app::update_position_nd_in_room(room, coordinates)
+}
+
 #[no_mangle]
 /// # Safety
 /// `node_ptr` must be valid for `node_len` bytes.
@@ -464,6 +495,28 @@ pub unsafe extern "C" fn get_config(buffer: *mut u8, buffer_len: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nd_export_rejects_invalid_buffers_before_session_lookup() {
+        let update: unsafe extern "C" fn(*const u8, usize, *const f32, usize) -> bool =
+            update_position_nd_in_room;
+        let name = b"nd-ffi";
+        let axes = [0.0_f32; 4];
+        let args = (name.as_ptr(), name.len(), axes.as_ptr(), axes.len());
+        let (id, len, ptr, count) = args;
+        // SAFETY: all non-null valid buffers are live here. Invalid lengths
+        // and alignment must be rejected before creating either Rust slice.
+        unsafe {
+            assert!(!update(std::ptr::null(), len, ptr, count));
+            assert!(!update(id, 0, ptr, count));
+            assert!(!update(id, usize::MAX, ptr, count));
+            assert!(!update([0xff].as_ptr(), 1, ptr, count));
+            assert!(!update(id, len, std::ptr::null(), count));
+            assert!(!update(id, len, ptr, 0));
+            assert!(!update(id, len, ptr, usize::MAX));
+            assert!(!update(id, len, ptr.byte_add(1), 1));
+        }
+    }
 
     #[test]
     fn leave_exports_preserve_native_abi_and_scope() {

@@ -1,6 +1,7 @@
 pub mod backend;
 pub mod cid;
 pub mod engine;
+pub mod format;
 pub mod meta;
 pub mod p2p;
 pub mod pin;

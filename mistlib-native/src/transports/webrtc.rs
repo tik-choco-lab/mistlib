@@ -1012,7 +1012,7 @@ pub struct WebRtcTransport {
     /// see `mistlib-wasm/src/transport/webrtc.rs`.
     pub(crate) published_tracks: Arc<StdRwLock<HashMap<String, Arc<TrackLocalStaticRTP>>>>,
     pub(crate) registered_tracks: StdRwLock<HashMap<String, RegisteredTrack>>,
-    pub(crate) ice_quic_media: std::sync::OnceLock<std::sync::Weak<super::ice_quic::IceQuicPeers>>,
+    pub(crate) ice_quic_peers: std::sync::OnceLock<std::sync::Weak<super::ice_quic::IceQuicPeers>>,
     pub(crate) media_changes: tokio::sync::Mutex<()>,
     /// Per-peer RTP senders created for published tracks, so
     /// `attach_published_tracks_to_peer` can skip a track already attached
@@ -1229,7 +1229,7 @@ impl WebRtcTransport {
             sweeper_cancel: Mutex::new(None),
             published_tracks: Arc::new(StdRwLock::new(HashMap::new())),
             registered_tracks: StdRwLock::new(HashMap::new()),
-            ice_quic_media: Default::default(),
+            ice_quic_peers: Default::default(),
             media_changes: tokio::sync::Mutex::new(()),
             published_senders: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         }
@@ -1312,6 +1312,7 @@ impl WebRtcTransport {
     pub(crate) fn peer_handles(&self) -> PeerSharedHandles {
         PeerSharedHandles {
             connection_states: self.connection_states.clone(),
+            external_active: self.external_active.read().unwrap().clone(),
             peers: self.peers.clone(),
             send_queues: self.send_queues.clone(),
             pending_candidates: self.pending_candidates.clone(),
@@ -1973,6 +1974,9 @@ impl WebRtcTransport {
         node: &NodeId,
         response: bool,
     ) -> mistlib_core::error::Result<()> {
+        if !self.signaler.peer_protocol(node).can_connect() {
+            return Ok(());
+        }
         {
             let peers = self.peers.read().await;
             if peers.contains_key(node) {

@@ -1,5 +1,6 @@
 mod enums;
 mod flat;
+mod nd;
 mod signaling;
 
 #[cfg(test)]
@@ -8,6 +9,7 @@ mod tests;
 use crate::error::MistError;
 pub use enums::{ConnectionMode, DensityEncoding, NodeListExchangeMode, SpatialPartitionType};
 use flat::FlatConfig;
+pub use nd::NdRoomConfig;
 use serde::{Deserialize, Serialize};
 pub use signaling::{
     NostrSignalingConfig, SignalingConfig, SignalingMode, DEFAULT_NOSTR_RELAY_LIST_URL,
@@ -28,6 +30,13 @@ pub struct Config {
     pub storage: StorageConfig,
     #[serde(default)]
     pub peer_relay: PeerRelayConfig,
+    /// Explicit opt-in per room. Unlisted rooms keep the DNVE3 wire and geometry.
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty",
+        deserialize_with = "nd::rooms"
+    )]
+    pub nd_rooms: std::collections::BTreeMap<String, NdRoomConfig>,
 }
 
 /// SPEC-26 peer relay: E2E-encrypted forwarding through a native room member.
@@ -403,6 +412,7 @@ impl Config {
             },
             storage: StorageConfig::default(),
             peer_relay: PeerRelayConfig::default(),
+            nd_rooms: Default::default(),
         }
     }
 
@@ -416,6 +426,7 @@ impl Config {
                     ));
                 }
                 new_config.peer_relay.validate()?;
+                new_config.validate_nd_rooms()?;
                 *self = new_config;
                 return Ok(());
             }
@@ -426,6 +437,7 @@ impl Config {
             Ok(flat) => {
                 let mut next = self.clone();
                 flat.apply_to(&mut next)?;
+                next.validate_nd_rooms()?;
                 if !next.validate_signaling() {
                     return Err(MistError::Config(
                         "invalid signaling configuration".to_string(),

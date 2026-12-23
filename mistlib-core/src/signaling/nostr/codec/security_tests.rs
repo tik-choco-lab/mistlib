@@ -21,6 +21,121 @@ fn config() -> (NostrCodecConfig, InvitePskCrypto) {
 }
 
 #[test]
+fn nd_only_attaches_discovery_to_requests_and_counts_it_towards_the_plaintext_limit() {
+    let (codec, crypto) = config();
+    let alice = TemporarySignalingIdentity::generate();
+    let bob = TemporarySignalingIdentity::generate();
+    let nd = DiscoveryTable::with_nd_features(Some(["nd1.37".into(), "ndp.01abcdef2345".into()]))
+        .protocols();
+    let legacy = DiscoveryTable::default().protocols();
+    let mut data = SignalingData {
+        sender_id: NodeId("alice".into()),
+        receiver_id: NodeId("bob".into()),
+        room_id: "room".into(),
+        data: String::new(),
+        signaling_type: SignalingType::Request,
+    };
+    let send = |protocols: &crate::protocol::PeerProtocols, msg: &SignalingData| {
+        build_message_event_with_protocol(
+            &codec,
+            &crypto,
+            &alice,
+            &bob.public_key,
+            msg,
+            1,
+            Some(7),
+            Some((protocols, &["webrtc", "iq1"])),
+        )
+    };
+    for (protocols, kind, attached) in [
+        (legacy.as_ref(), SignalingType::Request, false),
+        (nd.as_ref(), SignalingType::Offer, false),
+        (nd.as_ref(), SignalingType::Request, true),
+    ] {
+        data.signaling_type = kind;
+        let event = send(protocols, &data).unwrap();
+        assert!(!serde_json::to_string(&event).unwrap().contains("ndp."));
+        let plain = crypto
+            .decrypt(&bob, &alice.public_key, &event.content)
+            .unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(envelope.get("Discovery").is_some(), attached);
+        let (msg, discovery) = decode_message_event_with_discovery(
+            &codec,
+            &crypto,
+            &bob,
+            &data.receiver_id,
+            &event,
+            "room",
+        )
+        .unwrap();
+        assert_eq!(msg.sender_joined_at, Some(7));
+        assert_eq!(discovery.is_some(), attached);
+        if let Some(ad) = discovery {
+            assert_eq!(
+                crate::protocol::Announcement::from_tags(&ad.tags),
+                Some(nd.announcement(&["iq1"]))
+            );
+        }
+    }
+    data.data = "x".repeat(MAX_NOSTR_SIGNALING_PLAINTEXT_BYTES - 512);
+    assert!(send(&legacy, &data).is_ok());
+    assert!(send(&nd, &data)
+        .unwrap_err()
+        .to_string()
+        .contains("too large"));
+}
+
+#[test]
+fn nd_request_rejects_discovery_from_another_identity_room_epoch_or_message_type() {
+    let (codec, crypto) = config();
+    let alice = TemporarySignalingIdentity::generate();
+    let bob = TemporarySignalingIdentity::generate();
+    let mut data = SignalingData {
+        sender_id: NodeId("alice".into()),
+        receiver_id: NodeId("bob".into()),
+        room_id: "room".into(),
+        data: String::new(),
+        signaling_type: SignalingType::Request,
+    };
+    let nd = DiscoveryTable::with_nd_features(Some(["nd1.37".into(), "ndp.01abcdef2345".into()]))
+        .protocols();
+    let discovery = |sender, room, epoch| {
+        build_discovery_event_with_protocol(
+            &codec,
+            &crypto,
+            sender,
+            room,
+            Some(epoch),
+            &[],
+            Some(&nd.announcement(&[])),
+        )
+        .unwrap()
+    };
+    let ad = discovery(&alice, "room", 7);
+    let mut tampered = ad.clone();
+    tampered.tags[0][1].push('0');
+    let mut event = build_message_event(&codec, &crypto, &alice, &bob.public_key, &data).unwrap();
+    for (kind, attachment) in [
+        (SignalingType::Request, discovery(&bob, "room", 7)),
+        (SignalingType::Request, discovery(&alice, "other", 7)),
+        (SignalingType::Request, discovery(&alice, "room", 8)),
+        (SignalingType::Request, tampered),
+        (SignalingType::Offer, ad),
+    ] {
+        data.signaling_type = kind;
+        let plain =
+            encode_message_envelope_with_joined_at(&data, 1, Some(7), Some(attachment)).unwrap();
+        event.content = crypto.encrypt(&alice, &bob.public_key, &plain).unwrap();
+        event.refresh_id();
+        event.sig = crypto.sign_event(&alice, &event).unwrap();
+        assert!(
+            decode_message_event(&codec, &crypto, &bob, &data.receiver_id, &event, "room").is_err()
+        );
+    }
+}
+
+#[test]
 fn message_event_round_trips_for_normalized_xonly_keys() {
     let (codec, crypto) = config();
     for receiver_byte in 2u8..16 {

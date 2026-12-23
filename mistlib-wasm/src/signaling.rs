@@ -28,6 +28,13 @@ impl WasmBootstrapSignaler {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl Signaler for WasmBootstrapSignaler {
+    fn protocols(&self) -> Option<&mistlib_core::protocol::PeerProtocols> {
+        match self {
+            Self::WebSocket(_) => None,
+            Self::Nostr(signaler) => signaler.protocols(),
+        }
+    }
+
     async fn send_signaling(
         &self,
         to: &mistlib_core::types::NodeId,
@@ -101,6 +108,12 @@ impl Signaler for WasmBootstrapSignaler {
         match self {
             Self::WebSocket(signaler) => signaler.resolve_peer_key(peer).await,
             Self::Nostr(signaler) => signaler.resolve_peer_key(peer).await,
+        }
+    }
+
+    async fn request_discovery_keys(&self, preferred: &[u64]) {
+        if let Self::Nostr(signaler) = self {
+            signaler.request_discovery_keys(preferred).await;
         }
     }
 

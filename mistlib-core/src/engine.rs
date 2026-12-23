@@ -9,11 +9,13 @@ use tokio::sync::oneshot;
 
 mod action;
 mod events;
+mod inbox;
 mod lifecycle;
 mod network;
 mod tick;
 mod types;
 
+pub use inbox::{network_inbox, QueuedNetworkEvent};
 pub use types::{EngineEvent, EngineEventHandler, EngineState, RunningContext};
 
 use events::DummyEngineEventHandler;
@@ -59,6 +61,12 @@ impl MistEngine {
             .event_handler
             .lock()
             .expect("event_handler lock poisoned") = handler;
+    }
+
+    /// The active session's geometry. Look up the running router rather
+    /// than mutable configuration, which may describe a future join.
+    pub fn nd(&self) -> Option<Arc<crate::overlay::nd::NdStrategy>> {
+        self.running_context()?.overlay.as_ref()?.nd().cloned()
     }
 
     /// Returns the current `RunningContext` if the engine is running, otherwise `None`.

@@ -95,10 +95,10 @@ pub async fn run_scenario(config: ScenarioConfig) -> Result<()> {
         transports.push(transport);
     }
 
-    for src in 0..config.nodes {
+    for (src, transport) in transports.iter().enumerate() {
         for dst in 0..config.nodes {
             if src != dst {
-                transports[src].connect(&node_id(dst)).await?;
+                transport.connect(&node_id(dst)).await?;
             }
         }
     }

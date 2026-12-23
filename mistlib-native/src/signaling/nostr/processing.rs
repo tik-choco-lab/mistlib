@@ -1,9 +1,10 @@
 use super::NostrSignaler;
 use mistlib_core::error::MistError;
+use mistlib_core::protocol::DiscoveryAdmission;
 use mistlib_core::signaling::nostr::{
     accept_message_order as accept_nostr_message_order,
     accept_sender_for_payload as accept_nostr_sender_for_payload, decode_discovery_event,
-    decode_message_event, is_broadcast_sentinel_message, is_room_mailbox_message,
+    decode_message_event_with_discovery, is_broadcast_sentinel_message, is_room_mailbox_message,
     record_discovery_and_should_request, MessageOrderAcceptance,
 };
 use mistlib_core::signaling::{MessageContent, SignalingData, SignalingType};
@@ -167,16 +168,50 @@ impl NostrSignaler {
             // keyed by `NodeId`, not by the very pubkey that rotates -- in
             // the message-processing branch below via
             // `DiscoveryTable::bind_node_with_epoch`'s `BindOutcome::Rebound`.
-            if self
-                .discovery_table
-                .lock()
-                .await
-                .is_superseded(&decoded.signaling_pubkey)
-            {
-                tracing::debug!(
-                    "[DiscoveryRetired] action=drop reason=replay pubkey={}",
-                    decoded.signaling_pubkey
-                );
+            let admission = {
+                let table = self.discovery_table.lock().await;
+                if !self.session_is_current(session_epoch) {
+                    return Ok(());
+                }
+                if table.is_superseded(&decoded.signaling_pubkey) {
+                    tracing::debug!(
+                        "[DiscoveryRetired] action=drop reason=replay pubkey={}",
+                        decoded.signaling_pubkey
+                    );
+                    return Ok(());
+                }
+                self.protocols.observe_discovery(
+                    &decoded.signaling_pubkey,
+                    crate::transports::selector::announced_transports(),
+                    &event.tags,
+                    web_time::Instant::now(),
+                )
+            };
+            if admission != DiscoveryAdmission::Admit {
+                self.governor
+                    .lock()
+                    .unwrap()
+                    .retire(&decoded.signaling_pubkey);
+                self.exchanges
+                    .lock()
+                    .await
+                    .retire(&decoded.signaling_pubkey, web_time::Instant::now());
+                if admission == DiscoveryAdmission::RefuseAndAnnounce
+                    && self.session_is_current(session_epoch)
+                {
+                    // This diagnostic broadcast is best effort. A stalled relay
+                    // must not prevent further inbound signaling.
+                    if !matches!(
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(1),
+                            self.publish_discovery_announcement(&room_id, true),
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
+                        tracing::debug!("Nostr profile mismatch announcement unavailable");
+                    }
+                }
                 return Ok(());
             }
             self.bootstrap.lock().await.observe(
@@ -188,6 +223,9 @@ impl NostrSignaler {
             let should_request = {
                 let mut table = self.discovery_table.lock().await;
                 if !self.session_is_current(session_epoch) {
+                    return Ok(());
+                }
+                if !self.protocols.allows_identity(&decoded.signaling_pubkey) {
                     return Ok(());
                 }
                 record_discovery_and_should_request(
@@ -233,7 +271,7 @@ impl NostrSignaler {
             let Some(room_id) = self.current_room_id().await else {
                 return Ok(());
             };
-            let decoded = match decode_message_event(
+            let (decoded, discovery) = match decode_message_event_with_discovery(
                 &self.codec_config,
                 &self.crypto,
                 &identity,
@@ -285,9 +323,20 @@ impl NostrSignaler {
             }
             {
                 let mut dedupe = self.dedupe.lock().await;
-                if !dedupe.check_and_insert(&event.id) {
+                if !dedupe.check_and_insert(&event.id)
+                    || discovery
+                        .as_ref()
+                        .is_some_and(|d| !dedupe.check_and_insert(&d.id))
+                {
                     return Ok(());
                 }
+            }
+            if discovery.is_none()
+                && !self
+                    .protocols
+                    .allows_message_without_discovery(&decoded.sender_pubkey)
+            {
+                return Ok(());
             }
             let mut incoming = decoded.data;
             // `Rejoin` is locally synthesized (see `SignalingType::Rejoin`'s
@@ -338,6 +387,13 @@ impl NostrSignaler {
                     .topology_rank(&room_id, &decoded.sender_pubkey);
                 let mut table = self.discovery_table.lock().await;
                 if !self.session_is_current(session_epoch) {
+                    return Ok(());
+                }
+                if !table.admit_message_protocol(
+                    &decoded.sender_pubkey,
+                    crate::transports::selector::announced_transports(),
+                    discovery.as_ref(),
+                ) {
                     return Ok(());
                 }
                 // Epoch-aware bind: `decoded.sender_joined_at` (this sender's

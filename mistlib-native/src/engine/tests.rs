@@ -109,6 +109,7 @@ pub(crate) mod session_registry {
             node_store: Arc::new(StdMutex::new(NodeStore::new())),
             aoi_nodes: Arc::new(StdMutex::new(HashSet::new())),
             connection_loss: Default::default(),
+            inbound_delivery: Default::default(),
             cancel: CancellationToken::new(),
         })
     }
@@ -255,6 +256,7 @@ pub(crate) mod session_registry {
             node_store: Arc::new(StdMutex::new(NodeStore::new())),
             aoi_nodes: Arc::new(StdMutex::new(HashSet::new())),
             connection_loss: Default::default(),
+            inbound_delivery: Default::default(),
             cancel: CancellationToken::new(),
         })
     }

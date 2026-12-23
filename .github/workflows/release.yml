@@ -82,8 +82,15 @@ jobs:
     needs: prepare
     uses: ./.github/workflows/quality.yml
 
-  npm:
+  compatibility:
     needs: [prepare, quality]
+    if: needs.prepare.outputs.publish == 'true'
+    uses: ./.github/workflows/compat.yml
+    with:
+      candidate: true
+
+  npm:
+    needs: [prepare, quality, compatibility]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -111,7 +118,7 @@ jobs:
         run: python qa/npm_publish.py --dist dist --receipt quality.json --commit "$GITHUB_SHA" --version '${{ needs.prepare.outputs.version }}'
 
   publish:
-    needs: [prepare, quality, npm]
+    needs: [prepare, quality, compatibility, npm]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -141,3 +148,28 @@ jobs:
             dist/*.zip
             dist/*.tgz
             quality.json
+
+  # What a new user or AI agent sees: the Release, npm, the CDN, and the documents at the
+  # tag, read from public URLs only. The CDN and registry can lag a few minutes behind.
+  released:
+    needs: [prepare, publish]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Check the published release from the outside
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            python qa/released.py --version "$VERSION" && exit 0
+            echo "attempt $attempt failed; retrying in 60 s"
+            sleep 60
+          done
+          exit 1
