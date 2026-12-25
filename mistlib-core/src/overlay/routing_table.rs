@@ -5,10 +5,17 @@ use std::sync::{Arc, RwLock};
 /// SPEC-26: peers whose traffic must stay end-to-end sealed (peer relay).
 pub type SealedPeers = Arc<RwLock<HashSet<NodeId>>>;
 
+/// Learned routes kept per next hop. Sources are claimed by the sender, so one
+/// neighbour must not be able to grow the table without limit or displace the
+/// routes learned through others.
+pub const MAX_ROUTES_PER_HOP: usize = 1024;
+
 #[derive(Default)]
 pub struct RoutingTable {
     pub connected_nodes: HashSet<NodeId>,
     routes: HashMap<NodeId, NodeId>,
+    /// Number of entries in `routes` per next hop.
+    routes_per_hop: HashMap<NodeId, usize>,
     sealed: SealedPeers,
 }
 
@@ -38,19 +45,47 @@ impl RoutingTable {
 
     pub fn on_disconnected(&mut self, id: &NodeId) {
         self.connected_nodes.remove(id);
-        self.routes
-            .retain(|target, next_hop| target != id && next_hop != id);
+        self.remove_route(id);
+        self.clear_routes_via(id);
+    }
+
+    fn clear_routes_via(&mut self, hop: &NodeId) {
+        if self.routes_per_hop.remove(hop).is_some() {
+            self.routes.retain(|_, next_hop| next_hop != hop);
+        }
     }
 
     pub fn add_route(&mut self, target: NodeId, next_hop: NodeId) {
         if target == next_hop || self.connected_nodes.contains(&target) || self.is_sealed(&target) {
             return;
         }
+        if self.routes.get(&target) == Some(&next_hop) {
+            return;
+        }
+        self.remove_route(&target);
+        // Live routes come back with the next frame, so starting over costs
+        // less than tracking recency for every received frame.
+        if self
+            .routes_per_hop
+            .get(&next_hop)
+            .is_some_and(|count| *count >= MAX_ROUTES_PER_HOP)
+        {
+            self.clear_routes_via(&next_hop);
+        }
+        *self.routes_per_hop.entry(next_hop.clone()).or_default() += 1;
         self.routes.insert(target, next_hop);
     }
 
     pub fn remove_route(&mut self, target: &NodeId) {
-        self.routes.remove(target);
+        let Some(hop) = self.routes.remove(target) else {
+            return;
+        };
+        if let Some(count) = self.routes_per_hop.get_mut(&hop) {
+            *count -= 1;
+            if *count == 0 {
+                self.routes_per_hop.remove(&hop);
+            }
+        }
     }
 
     pub fn get_next_hop(&self, node: &NodeId) -> Option<NodeId> {
@@ -69,7 +104,7 @@ impl RoutingTable {
 
 #[cfg(test)]
 mod tests {
-    use super::RoutingTable;
+    use super::{RoutingTable, MAX_ROUTES_PER_HOP};
     use crate::types::NodeId;
 
     #[test]
@@ -82,6 +117,27 @@ mod tests {
             table.get_next_hop(&NodeId("peer-a".into())),
             Some(NodeId("peer-a".into()))
         );
+    }
+
+    #[test]
+    fn routes_are_bounded_per_hop_without_displacing_other_hops() {
+        let id = |s: String| NodeId(s);
+        let (honest, attacker) = (id("honest".into()), id("attacker".into()));
+        let mut table = RoutingTable::new();
+        table.on_connected(honest.clone());
+        table.on_connected(attacker.clone());
+        table.add_route(id("peer".into()), honest.clone());
+        for i in 0..MAX_ROUTES_PER_HOP * 3 + 1 {
+            table.add_route(id(format!("fake-{i}")), attacker.clone());
+            assert!(table.routes.len() <= MAX_ROUTES_PER_HOP + 1);
+        }
+        assert_eq!(table.get_next_hop(&id("peer".into())), Some(honest.clone()));
+
+        // Moving a route and dropping hops keeps the counts consistent.
+        table.add_route(id("peer".into()), attacker.clone());
+        assert!(!table.routes_per_hop.contains_key(&honest));
+        table.on_disconnected(&attacker);
+        assert!(table.routes.is_empty() && table.routes_per_hop.is_empty());
     }
 
     #[test]

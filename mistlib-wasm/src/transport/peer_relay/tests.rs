@@ -1,10 +1,11 @@
 use super::*;
 use crate::signaling::WasmNostrSignaler;
+use crate::transport::webrtc::WasmWebRtcTransport;
 use mistlib_core::action::OverlayAction;
 use mistlib_core::config::{ConnectionMode, NdRoomConfig};
 use mistlib_core::overlay::dnve3::{DNVE3ConnectionBalancer, Vector3};
 use mistlib_core::overlay::{wire, NodeStore, OverlayEnvelope, OverlayRouter};
-use mistlib_core::signaling::MessageContent;
+use mistlib_core::signaling::SignalingData;
 use std::sync::Mutex;
 use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -26,7 +27,10 @@ fn transports(cfg: &Config) -> (Arc<WasmWebRtcTransport>, Arc<RelayedTransport>)
         (id("gone"), Disconnected),
     ]);
     let relay = Arc::new(RelayedTransport::new(
-        direct.clone(),
+        Arc::new(DirectLinks {
+            webrtc: direct.clone(),
+            local: None,
+        }),
         signaler,
         cfg,
         id("local"),
@@ -149,4 +153,66 @@ fn nd_uses_the_next_candidate_while_the_first_three_are_connecting() {
             .collect();
         assert_eq!(targets, [id("d")]);
     }
+}
+
+#[wasm_bindgen_test]
+async fn a_peer_asking_for_a_connection_is_wanted_from_the_relays() {
+    let (_, relay) = transports(&Config::default());
+    for (from, room_id, kind, wanted) in [
+        ("z", "room", SignalingType::Request, true),
+        ("y", "", SignalingType::Offer, true),
+        ("x", "other", SignalingType::Request, false),
+        ("w", "room", SignalingType::Candidate, false),
+        ("d", "room", SignalingType::Request, true),
+    ] {
+        let _ = relay
+            .handle_message(MessageContent::Data(SignalingData {
+                sender_id: id(from),
+                receiver_id: id("local"),
+                room_id: room_id.into(),
+                data: "{}".into(),
+                signaling_type: kind,
+            }))
+            .await;
+        assert_eq!(relay.relay().wants(&id(from)), wanted, "{from}");
+    }
+}
+
+#[wasm_bindgen_test]
+fn routes_name_the_path_apart_from_reachability() {
+    use mistlib_core::transport::peer_route::{peer_routes, PeerPath, RelayedRoute};
+    let (direct, relay) = transports(&Config::default());
+    let circuit = |name: &str| RelayedRoute {
+        id: id(name),
+        via: Some(id("seed")),
+        direct_state: ConnectionState::Disconnected,
+    };
+    let routes = || -> HashMap<_, _> {
+        let circuits = vec![circuit("retry"), circuit("hidden")];
+        peer_routes("room", circuits, relay.links().direct_links())
+            .into_iter()
+            .map(|r| (r.id.0, (r.state, r.path, r.via, r.direct_state)))
+            .collect()
+    };
+    use ConnectionState::*;
+    let relayed = |direct| {
+        (
+            Connected,
+            Some(PeerPath::PeerRelay),
+            Some(id("seed")),
+            direct,
+        )
+    };
+    let webrtc = (Connected, Some(PeerPath::WebRtc), None, Connected);
+    let before = routes();
+    assert_eq!(before["seed"], webrtc);
+    assert_eq!(before["a"], (Connecting, None, None, Connecting));
+    // No WebRTC peer at all, and a WebRTC retry behind the circuit.
+    assert_eq!(before["hidden"], relayed(Disconnected));
+    assert_eq!(before["retry"], relayed(Reconnecting));
+
+    let mut states = direct.connection_states.write().unwrap();
+    states.insert(id("retry"), Connected);
+    drop(states);
+    assert_eq!(routes()["retry"], webrtc);
 }

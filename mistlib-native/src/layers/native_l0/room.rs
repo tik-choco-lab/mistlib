@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::init::build_session_context;
@@ -26,7 +27,118 @@ struct PendingJoin {
 }
 
 #[derive(Default)]
-struct PendingJoins(HashMap<String, PendingJoin>);
+struct PendingJoins(HashMap<String, PendingJoin>, AutoJoinedRooms);
+
+const MAX_AUTO_JOINED_ROOMS: usize = 16;
+
+#[derive(Default)]
+struct AutoJoinedRooms(HashMap<String, RoomUse>);
+
+#[derive(Default)]
+struct RoomUse {
+    auto_joined: bool,
+    users: usize,
+    idle_since: Option<Instant>,
+}
+
+impl AutoJoinedRooms {
+    fn begin(&mut self, room: &str, auto_join: bool) -> bool {
+        if auto_join
+            && self.0.values().filter(|entry| entry.auto_joined).count() >= MAX_AUTO_JOINED_ROOMS
+        {
+            return false;
+        }
+        let entry = self.0.entry(room.to_owned()).or_default();
+        entry.auto_joined |= auto_join;
+        entry.users += 1;
+        entry.idle_since = None;
+        true
+    }
+
+    fn end(&mut self, room: &str, now: Instant) {
+        let entry = self.0.get_mut(room).unwrap();
+        entry.users -= 1;
+        if entry.users == 0 {
+            if entry.auto_joined {
+                entry.idle_since = Some(now);
+            } else {
+                self.0.remove(room);
+            }
+        }
+    }
+
+    fn release(&mut self, room: &str) {
+        if let Some(entry) = self.0.get_mut(room) {
+            entry.auto_joined = false;
+            if entry.users == 0 {
+                self.0.remove(room);
+            }
+        }
+    }
+
+    fn release_all(&mut self) {
+        self.0.retain(|_, entry| {
+            entry.auto_joined = false;
+            entry.users != 0
+        });
+    }
+
+    fn expired(&self, now: Instant, idle: Duration) -> Vec<String> {
+        self.0
+            .iter()
+            .filter(|(_, entry)| {
+                entry.auto_joined && entry.idle_since.is_some_and(|since| now - since >= idle)
+            })
+            .map(|(room, _)| room.clone())
+            .collect()
+    }
+}
+
+pub(crate) struct LocalRoomUse(String);
+
+impl Drop for LocalRoomUse {
+    fn drop(&mut self) {
+        JOINS.lock().unwrap().1.end(&self.0, Instant::now());
+    }
+}
+
+/// Reserve a local-link user and join if the room is not ready.
+pub(crate) fn begin_local_room(
+    room: &str,
+    join_rooms: bool,
+    cancel: &CancellationToken,
+) -> Option<LocalRoomUse> {
+    let mut joins = JOINS.lock().unwrap();
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let pending = joins.0.get(room);
+    let auto_join = pending.is_none() && ENGINE.get_session_sync(room).is_none();
+    let needs_join = auto_join || pending.is_some();
+    if pending.is_some_and(|join| join.cancelled)
+        || (needs_join && (!join_rooms || !ENGINE.initialized.load(Ordering::Relaxed)))
+        || !joins.1.begin(room, auto_join)
+    {
+        return None;
+    }
+    if needs_join {
+        start_join(&mut joins, room.to_owned());
+    }
+    Some(LocalRoomUse(room.to_owned()))
+}
+
+pub(crate) fn leave_idle_local_rooms(idle: Duration) {
+    let active = {
+        let mut joins = JOINS.lock().unwrap();
+        joins
+            .1
+            .expired(Instant::now(), idle)
+            .into_iter()
+            .filter_map(|room| remove_room(&mut joins, room))
+            .collect()
+    };
+    finish_leave(active);
+}
 
 impl PendingJoins {
     fn reserve(&mut self, room_id: &str) -> bool {
@@ -98,21 +210,23 @@ pub(super) fn join_room(room_id: String) {
         return;
     }
 
-    {
-        let mut joins = JOINS.lock().unwrap();
-        if !joins.0.contains_key(&room_id) {
-            if let Some(ctx) = ENGINE.get_session_sync(&room_id) {
-                // Report readiness before any await so a leave cannot overtake it.
-                room_event(EVENT_ROOM_JOINED, &room_id, &[]);
-                ENGINE.runtime.spawn(async move { reannounce(&ctx).await });
-                return;
-            }
-        }
-        if !joins.reserve(&room_id) {
+    let mut joins = JOINS.lock().unwrap();
+    joins.1.release(&room_id);
+    if !joins.0.contains_key(&room_id) {
+        if let Some(ctx) = ENGINE.get_session_sync(&room_id) {
+            // Report readiness before any await so a leave cannot overtake it.
+            room_event(EVENT_ROOM_JOINED, &room_id, &[]);
+            ENGINE.runtime.spawn(async move { reannounce(&ctx).await });
             return;
         }
     }
-    ENGINE.runtime.spawn(run_join(room_id));
+    start_join(&mut joins, room_id);
+}
+
+fn start_join(joins: &mut PendingJoins, room_id: String) {
+    if joins.reserve(&room_id) {
+        ENGINE.runtime.spawn(run_join(room_id));
+    }
 }
 
 async fn run_join(room_id: String) {
@@ -297,6 +411,7 @@ pub(super) fn leave_room() {
         for join in joins.0.values_mut() {
             join.cancel();
         }
+        joins.1.release_all();
         let mut sessions = ENGINE.sessions.write().unwrap();
         let (pending, active) = std::mem::take(&mut *sessions)
             .into_iter()
@@ -308,22 +423,24 @@ pub(super) fn leave_room() {
 }
 
 pub(super) fn leave_room_id(room_id: String) {
-    let active = {
-        let mut joins = JOINS.lock().unwrap();
-        if joins.cancel(&room_id) {
-            return;
-        }
-        let mut sessions = ENGINE.sessions.write().unwrap();
-        sessions
-            .iter()
-            .position(|(id, _)| id == &room_id)
-            .map(|index| vec![sessions.remove(index)])
-            .unwrap_or_default()
-    };
-    finish_leave(active);
+    let removed = remove_room(&mut JOINS.lock().unwrap(), room_id);
+    finish_leave(removed.into_iter().collect());
+}
+
+fn remove_room(joins: &mut PendingJoins, room_id: String) -> Option<(String, Arc<SessionCtx>)> {
+    joins.1.release(&room_id);
+    if joins.cancel(&room_id) {
+        return None;
+    }
+    let mut sessions = ENGINE.sessions.write().unwrap();
+    let index = sessions.iter().position(|(id, _)| id == &room_id)?;
+    Some(sessions.remove(index))
 }
 
 fn finish_leave(active: Vec<(String, Arc<SessionCtx>)>) {
+    if active.is_empty() {
+        return;
+    }
     let cleanup = async move {
         for (room_id, ctx) in active {
             teardown(&ctx).await;
@@ -362,6 +479,36 @@ async fn teardown(ctx: &SessionCtx) {
                 err
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod local_room_tests {
+    use super::*;
+
+    #[test]
+    fn auto_join_idle_counts_all_users_and_honors_host_ownership() {
+        let mut rooms = AutoJoinedRooms::default();
+        let now = Instant::now();
+        let idle = Duration::from_secs(2);
+        for id in 0..MAX_AUTO_JOINED_ROOMS {
+            assert!(rooms.begin(&id.to_string(), true));
+        }
+        assert!(!rooms.begin("overflow", true));
+        assert!(rooms.begin("0", false));
+        rooms.end("0", now);
+        assert!(rooms.expired(now + idle, idle).is_empty());
+
+        rooms.end("0", now);
+        assert!(rooms.expired(now + idle / 2, idle).is_empty());
+        assert_eq!(rooms.expired(now + idle, idle), ["0"]);
+        assert!(rooms.begin("0", false));
+        assert!(rooms.expired(now + idle, idle).is_empty());
+
+        rooms.release("0");
+        rooms.end("0", now + idle);
+        assert!(rooms.expired(now + idle * 2, idle).is_empty());
+        assert!(rooms.begin("overflow", true));
     }
 }
 
@@ -767,6 +914,52 @@ mod tests {
             assert_eq!(receive(&rx, Duration::from_secs(5)), EVENT_ROOM_LEFT);
             relay.abort();
         });
+    }
+
+    /// The C API: the host's callback signs, and a node ID and a key that do not
+    /// belong together fail the join for good.
+    #[test]
+    fn node_identity_set_over_ffi_must_match_the_local_node_id() {
+        use crate::ffi::{node_id_for_public_key, set_node_identity};
+        use ed25519_dalek::{Signer, SigningKey};
+        fn key() -> SigningKey {
+            SigningKey::from_bytes(&[1; 32])
+        }
+        unsafe extern "C" fn sign(message: *const u8, len: usize, signature: *mut u8) -> bool {
+            let message = unsafe { std::slice::from_raw_parts(message, len) };
+            let signed = key().sign(message).to_bytes();
+            unsafe { signature.copy_from_nonoverlapping(signed.as_ptr(), signed.len()) };
+            true
+        }
+        let _callbacks = crate::events::tests::TEST_LOCK.lock().unwrap();
+        let public_key = key().verifying_key().to_bytes();
+        let mut id = [0; 64];
+        let write_id = |key: &[u8], id: &mut [u8]| unsafe {
+            node_id_for_public_key(key.as_ptr(), key.len(), id.as_mut_ptr(), id.len())
+        };
+        assert_eq!(write_id(&public_key[1..], &mut id), 0);
+        assert_eq!(write_id(&public_key, &mut []), 34);
+        assert_eq!(write_id(&public_key, &mut id), 34);
+        let bound = NodeId(String::from_utf8(id[..34].to_vec()).unwrap());
+        let plain = NodeId("plain".into());
+        let build = |id: &NodeId| {
+            let built = build_session_context("ffi-identity-room".into(), id.clone());
+            let result = ENGINE.runtime.block_on(built);
+            result.map(drop).map_err(crate::error::MistError::Core)
+        };
+
+        assert!(!is_retryable(&build(&bound).unwrap_err()));
+        assert!(!unsafe { set_node_identity([0; 32].as_ptr(), 32, Some(sign)) });
+        assert!(unsafe { set_node_identity(public_key.as_ptr(), 32, Some(sign)) });
+        assert!(!is_retryable(&build(&plain).unwrap_err()));
+        assert!(build(&bound).is_ok());
+        let identity = ENGINE.node_identity.lock().unwrap().clone().unwrap();
+        let proof = ENGINE.runtime.block_on(identity.prove(b"statement"));
+        assert!(proof.unwrap().proves(&bound, b"statement"));
+
+        assert!(unsafe { set_node_identity(std::ptr::null(), 0, None) });
+        assert!(ENGINE.runtime.block_on(identity.prove(b"later")).is_err());
+        assert!(build(&plain).is_ok());
     }
 
     #[test]

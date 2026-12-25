@@ -1,5 +1,7 @@
 //! Relay role (`peerRelay.serve`): adverts, registration, circuit admission
-//! and rate-limited forwarding between registered direct neighbours.
+//! and rate-limited forwarding between registered direct neighbours. When the
+//! target is not a neighbour, the circuit continues through one other relay
+//! that is (`TransitOpen`); it never crosses more than two relays.
 use super::wire::{CloseReason, Frame, MAX_ADVERT_PEERS};
 use super::{is_reliable, method_from_u8, Ctx, Effect, Inner, State};
 use crate::runtime::AsyncRuntime;
@@ -12,6 +14,7 @@ use std::sync::{Arc, Weak};
 use web_time::{Duration, Instant};
 
 const OPENS_PER_WINDOW: usize = 8;
+const OPENS_PER_TRANSIT_WINDOW: usize = 32;
 const OPEN_WINDOW: Duration = Duration::from_secs(10);
 const UNRELIABLE_QUEUE_BYTES: usize = 256 * 1024;
 
@@ -64,8 +67,12 @@ struct Dir {
 }
 
 pub(super) struct Circuit {
+    /// The neighbours the frames come from and go to. One of them is the other
+    /// relay, not an endpoint, when the circuit crosses two relays.
     a: NodeId,
     b: NodeId,
+    /// The endpoints, `[initiator, responder]`.
+    ends: [NodeId; 2],
     accepted: bool,
     created: Instant,
     last_activity: Instant,
@@ -78,11 +85,25 @@ impl Circuit {
     fn involves(&self, node: &NodeId) -> bool {
         self.a == *node || self.b == *node
     }
+
+    fn serves(&self, end: &NodeId) -> bool {
+        self.ends.contains(end)
+    }
+}
+
+/// Another relay's latest `RelayPeers`.
+struct Transit {
+    accepting: bool,
+    peers: HashSet<NodeId>,
+    at: Instant,
 }
 
 #[derive(Default)]
 pub(super) struct Relay {
     registered: HashSet<NodeId>,
+    /// Neighbours that sent an `Advert`, so are relays themselves.
+    relays: HashSet<NodeId>,
+    transits: HashMap<NodeId, Transit>,
     pub circuits: HashMap<u64, Circuit>,
     opens: HashMap<NodeId, VecDeque<Instant>>,
     global: Option<Bucket>,
@@ -112,6 +133,35 @@ impl Relay {
         }
     }
 
+    fn eligible(&self, ctx: &Ctx, node: &NodeId) -> bool {
+        self.registered.contains(node) && connected(ctx, node)
+    }
+
+    /// The other relay to reach `target` through; the closest one if several.
+    fn transit_to(&self, ctx: &Ctx, target: &NodeId, from: &NodeId) -> Option<NodeId> {
+        let rtt = |relay: &NodeId| ctx.host.rtt_ms(relay).unwrap_or(100.0);
+        self.transits
+            .iter()
+            .filter(|(relay, t)| {
+                *relay != from && t.accepting && t.peers.contains(target) && connected(ctx, relay)
+            })
+            .min_by(|a, b| {
+                rtt(a.0)
+                    .total_cmp(&rtt(b.0))
+                    .then_with(|| a.0 .0.cmp(&b.0 .0))
+            })
+            .map(|(relay, _)| relay.clone())
+    }
+
+    /// Whether the circuit's leg to `hop`, on the way to `end`, is still usable.
+    fn leg_up(&self, hop: &NodeId, end: &NodeId) -> bool {
+        if hop == end {
+            self.registered.contains(hop)
+        } else {
+            self.relays.contains(hop)
+        }
+    }
+
     /// Reliable queue bound per direction: an endpoint honouring the window
     /// never exceeds it, so overflowing it is a protocol violation.
     fn reliable_cap(ctx: &Ctx) -> usize {
@@ -121,6 +171,12 @@ impl Relay {
 
 fn connected(ctx: &Ctx, node: &NodeId) -> bool {
     ctx.direct(node) == ConnectionState::Connected
+}
+
+pub(super) fn note_relay(st: &mut State, ctx: &Ctx, from: &NodeId) {
+    if ctx.inner.cfg.serve && connected(ctx, from) {
+        st.serve.relays.insert(from.clone());
+    }
 }
 
 pub(super) fn on_frame(
@@ -143,7 +199,43 @@ pub(super) fn on_frame(
             peer,
             nonce,
             tag,
-        } => on_open(relay, ctx, from, circuit, peer, nonce, tag, fx),
+        } => {
+            let open = OpenRequest {
+                circuit,
+                initiator: from.clone(),
+                target: peer,
+                nonce,
+                tag,
+            };
+            on_open(relay, ctx, from, open, fx)
+        }
+        Frame::TransitOpen {
+            circuit,
+            initiator,
+            peer,
+            nonce,
+            tag,
+        } => {
+            let open = OpenRequest {
+                circuit,
+                initiator,
+                target: peer,
+                nonce,
+                tag,
+            };
+            on_open(relay, ctx, from, open, fx)
+        }
+        Frame::RelayPeers { accepting, peers } => {
+            if serving && connected(ctx, from) {
+                relay.relays.insert(from.clone());
+                let transit = Transit {
+                    accepting,
+                    peers: peers.into_iter().collect(),
+                    at: ctx.now,
+                };
+                relay.transits.insert(from.clone(), transit);
+            }
+        }
         Frame::Accept {
             circuit,
             nonce,
@@ -232,17 +324,25 @@ fn spawn_worker(c: &mut Circuit, circuit: u64, dir: usize, fx: &mut Vec<Effect>)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn on_open(
-    relay: &mut Relay,
-    ctx: &Ctx,
-    from: &NodeId,
+struct OpenRequest {
     circuit: u64,
+    /// The sender itself, or the endpoint another relay (the sender) serves.
+    /// The endpoints authenticate each other, so a relay that lies about it
+    /// only produces a circuit the responder refuses.
+    initiator: NodeId,
     target: NodeId,
     nonce: [u8; 32],
     tag: [u8; 16],
-    fx: &mut Vec<Effect>,
-) {
+}
+
+fn on_open(relay: &mut Relay, ctx: &Ctx, from: &NodeId, open: OpenRequest, fx: &mut Vec<Effect>) {
+    let OpenRequest {
+        circuit,
+        initiator,
+        target,
+        nonce,
+        tag,
+    } = open;
     let cfg = &ctx.inner.cfg;
     let mut reject = |relay: &mut Relay, reason: CloseReason| {
         relay.rejected_opens += 1;
@@ -255,23 +355,44 @@ fn on_open(
     if !cfg.serve {
         return reject(relay, CloseReason::Refused);
     }
+    // Another relay speaks for all of its neighbours, so it may open more.
+    let transit_in = initiator != *from;
+    let max_opens = if transit_in {
+        OPENS_PER_TRANSIT_WINDOW
+    } else {
+        OPENS_PER_WINDOW
+    };
     let log = relay.opens.entry(from.clone()).or_default();
     log.retain(|t| ctx.now - *t < OPEN_WINDOW);
-    if log.len() >= OPENS_PER_WINDOW {
+    if log.len() >= max_opens {
         return reject(relay, CloseReason::Limit);
     }
     log.push_back(ctx.now);
-    let eligible = |n: &NodeId| relay.registered.contains(n) && connected(ctx, n);
-    if *from == target || target == ctx.inner.local || !eligible(from) || !eligible(&target) {
+    let local = &ctx.inner.local;
+    let source_ok = if transit_in {
+        relay.relays.contains(from) && connected(ctx, from) && initiator != *local
+    } else {
+        relay.eligible(ctx, from)
+    };
+    if !source_ok || target == *from || target == initiator || target == *local {
         return reject(relay, CloseReason::Refused);
     }
+    let next = if relay.eligible(ctx, &target) {
+        target.clone()
+    } else {
+        // A circuit that already crossed a relay must end at a neighbour.
+        match relay.transit_to(ctx, &target, from) {
+            Some(next) if !transit_in => next,
+            _ => return reject(relay, CloseReason::Refused),
+        }
+    };
     if relay.circuits.contains_key(&circuit) {
         return reject(relay, CloseReason::Refused);
     }
-    let per_peer = |n: &NodeId| relay.circuits.values().filter(|c| c.involves(n)).count();
+    let per_peer = |n: &NodeId| relay.circuits.values().filter(|c| c.serves(n)).count();
     let max_per_peer = cfg.max_circuits_per_peer as usize;
     if relay.circuits.len() >= cfg.max_circuits as usize
-        || per_peer(from) >= max_per_peer
+        || per_peer(&initiator) >= max_per_peer
         || per_peer(&target) >= max_per_peer
     {
         return reject(relay, CloseReason::Limit);
@@ -280,7 +401,8 @@ fn on_open(
         circuit,
         Circuit {
             a: from.clone(),
-            b: target.clone(),
+            b: next.clone(),
+            ends: [initiator.clone(), target.clone()],
             accepted: false,
             created: ctx.now,
             last_activity: ctx.now,
@@ -288,13 +410,23 @@ fn on_open(
             dirs: Default::default(),
         },
     );
-    let open = Frame::RelayedOpen {
-        circuit,
-        peer: from.clone(),
-        nonce,
-        tag,
+    let open = if next == target {
+        Frame::RelayedOpen {
+            circuit,
+            peer: initiator,
+            nonce,
+            tag,
+        }
+    } else {
+        Frame::TransitOpen {
+            circuit,
+            initiator,
+            peer: target,
+            nonce,
+            tag,
+        }
     };
-    fx.push(Effect::Send(target, ctx.encode(&open)));
+    fx.push(Effect::Send(next, ctx.encode(&open)));
 }
 
 enum Step {
@@ -323,7 +455,8 @@ fn next_forward(st: &mut State, ctx: &Ctx, circuit: u64, dir: usize, id: u64) ->
     let Some(c) = circuits.get_mut(&circuit) else {
         return Step::Exit;
     };
-    let (src, to) = if dir == 0 { (&c.a, &c.b) } else { (&c.b, &c.a) };
+    let to = if dir == 0 { &c.b } else { &c.a };
+    let src = &c.ends[dir];
     let d = &mut c.dirs[dir];
     if d.worker != Some(id) {
         return Step::Exit;
@@ -363,8 +496,9 @@ fn next_forward(st: &mut State, ctx: &Ctx, circuit: u64, dir: usize, id: u64) ->
         return Step::Wait(global.wait(n).max(source.wait(n)));
     }
     let (data, method, _) = d.reliable.pop_front().expect("front exists");
-    d.reliable_bytes -= n;
     if !close {
+        // Close frames are queued without counting against the bound.
+        d.reliable_bytes -= n;
         global.tokens -= n as f64;
         source.tokens -= n as f64;
         *forwarded_bytes += n as u64;
@@ -441,7 +575,15 @@ pub(super) fn tick(st: &mut State, ctx: &Ctx, fx: &mut Vec<Effect>) {
     neighbors.sort_by(|a, b| a.0.cmp(&b.0));
     let up: HashSet<&NodeId> = neighbors.iter().collect();
     relay.registered.retain(|n| up.contains(n));
-    relay.per_source.retain(|n, _| up.contains(n));
+    relay.relays.retain(|n| up.contains(n));
+    let ttl = t.advert_interval * 3;
+    relay
+        .transits
+        .retain(|n, transit| up.contains(n) && ctx.now - transit.at <= ttl);
+    let circuits = &relay.circuits;
+    relay
+        .per_source
+        .retain(|n, _| up.contains(n) || circuits.values().any(|c| c.serves(n)));
     relay.opens.retain(|_, log| {
         log.retain(|at| ctx.now - *at < OPEN_WINDOW);
         !log.is_empty()
@@ -453,7 +595,7 @@ pub(super) fn tick(st: &mut State, ctx: &Ctx, fx: &mut Vec<Effect>) {
             if ctx.now - at > t.drain {
                 reaped.push(*id);
             }
-        } else if !relay.registered.contains(&c.a) || !relay.registered.contains(&c.b) {
+        } else if !relay.leg_up(&c.a, &c.ends[0]) || !relay.leg_up(&c.b, &c.ends[1]) {
             doomed.push((*id, CloseReason::Normal));
         } else if !c.accepted && ctx.now - c.created > t.open_timeout
             || ctx.now - c.last_activity > t.idle_timeout
@@ -479,8 +621,17 @@ fn send_adverts(relay: &mut Relay, ctx: &Ctx, neighbors: &[NodeId], fx: &mut Vec
         .filter(|n| relay.registered.contains(*n))
         .cloned()
         .collect();
+    // Members only another relay reaches: (member, that relay), sorted.
+    let mut transit: Vec<(&NodeId, &NodeId)> = relay
+        .transits
+        .iter()
+        .filter(|(_, t)| t.accepting)
+        .flat_map(|(via, t)| t.peers.iter().map(move |peer| (peer, via)))
+        .filter(|(peer, _)| **peer != ctx.inner.local && !available.contains(peer))
+        .collect();
+    transit.sort_by(|a, b| (&a.0 .0, &a.1 .0).cmp(&(&b.0 .0, &b.1 .0)));
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (accepting, load, &available, neighbors).hash(&mut hasher);
+    (accepting, load, &available, neighbors, &transit).hash(&mut hasher);
     let digest = hasher.finish();
     let since = relay.last_advert.map(|at| ctx.now - at);
     let due = since.is_none_or(|s| {
@@ -492,18 +643,32 @@ fn send_adverts(relay: &mut Relay, ctx: &Ctx, neighbors: &[NodeId], fx: &mut Vec
     relay.last_advert = Some(ctx.now);
     relay.last_digest = digest;
     for n in neighbors {
+        let direct = || available.iter().filter(|p| *p != n);
+        // What `n` itself told us about is no news to it.
+        let mut indirect: Vec<&NodeId> = transit
+            .iter()
+            .filter(|(peer, via)| *peer != n && *via != n)
+            .map(|(peer, _)| *peer)
+            .collect();
+        indirect.dedup();
         let advert = Frame::Advert {
             accepting,
             load,
             registered: relay.registered.contains(n),
-            peers: available
-                .iter()
-                .filter(|p| *p != n)
+            peers: direct()
+                .chain(indirect)
                 .take(MAX_ADVERT_PEERS)
                 .cloned()
                 .collect(),
         };
         fx.push(Effect::Send(n.clone(), ctx.encode(&advert)));
+        if relay.relays.contains(n) {
+            let peers = Frame::RelayPeers {
+                accepting,
+                peers: direct().take(MAX_ADVERT_PEERS).cloned().collect(),
+            };
+            fx.push(Effect::Send(n.clone(), ctx.encode(&peers)));
+        }
     }
 }
 

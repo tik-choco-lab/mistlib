@@ -323,6 +323,9 @@ pub struct WasmWebRtcTransport {
     pub recovery_backoff: Arc<std::sync::Mutex<mistlib_core::signaling::courtesy::RecoveryBackoff>>,
     pub pair_backoff: Arc<std::sync::Mutex<mistlib_core::signaling::courtesy::PairBackoff>>,
     pub isolation_recovery_epoch: Arc<AtomicU32>,
+    /// Direct links this transport does not own (the local link). With one, we
+    /// are not isolated even if WebRTC never connects.
+    pub external_links: Arc<AtomicU32>,
     pub local_tracks: Arc<RwLock<HashMap<String, LocalTrack>>>,
     pub peer_senders: Arc<RwLock<HashMap<NodeId, HashMap<String, RtcRtpSender>>>>,
     /// One-shot latch recording that a peer's signaling identity rebound to a
@@ -401,6 +404,7 @@ impl WasmWebRtcTransport {
             recovery_backoff: Default::default(),
             pair_backoff: Default::default(),
             isolation_recovery_epoch: Arc::new(AtomicU32::new(0)),
+            external_links: Default::default(),
             local_tracks: Arc::new(RwLock::new(HashMap::new())),
             peer_senders: Arc::new(RwLock::new(HashMap::new())),
             restarted_peers: Arc::new(RwLock::new(HashMap::new())),
@@ -431,6 +435,7 @@ impl WasmWebRtcTransport {
         let signaler = self.signaler.clone();
         let pair_backoff = self.pair_backoff.clone();
         let recovery_backoff = self.recovery_backoff.clone();
+        let external_links = self.external_links.clone();
         let isolation_recovery_epoch = self.isolation_recovery_epoch.clone();
         let room_id = self.room_id.clone();
         let local_node_id = self.local_node_id.clone();
@@ -766,6 +771,7 @@ impl WasmWebRtcTransport {
                                 attempts.clone(),
                                 isolation_recovery_epoch.clone(),
                                 recovery_backoff.clone(),
+                                external_links.clone(),
                             );
                         }
                         tracing::warn!("[Sweeper] Force cleaned session for {}", node.0);
@@ -850,6 +856,13 @@ impl WasmWebRtcTransport {
 
 // --- ICE candidate handling ---
 impl WasmWebRtcTransport {
+    /// The local link now carries `node`: drop a WebRTC attempt to it.
+    pub(crate) fn abandon_for_local_link(&self, node: &NodeId) {
+        if self.get_connection_state(node) != ConnectionState::Disconnected {
+            self.cleanup_peer_connection(node, true, IsolationRecovery::Skip);
+        }
+    }
+
     pub(crate) fn schedule_isolation_recovery(&self) {
         schedule_isolation_recovery(
             self.signaler.clone(),
@@ -857,6 +870,7 @@ impl WasmWebRtcTransport {
             self.connection_attempt_ids.clone(),
             self.isolation_recovery_epoch.clone(),
             self.recovery_backoff.clone(),
+            self.external_links.clone(),
         );
     }
 
@@ -1465,6 +1479,7 @@ impl WasmWebRtcTransport {
         let negotiation_delivery = self.negotiation_delivery.clone();
         let signaler = self.signaler.clone();
         let recovery_backoff = self.recovery_backoff.clone();
+        let external_links = self.external_links.clone();
         let isolation_recovery_epoch = self.isolation_recovery_epoch.clone();
         let timeout_ms = self.connection_timeout_ms.load(Ordering::Relaxed);
         let room_id = self.room_id.clone();
@@ -1593,6 +1608,7 @@ impl WasmWebRtcTransport {
                     attempt_ids,
                     isolation_recovery_epoch,
                     recovery_backoff,
+                    external_links,
                 );
             }
             tracing::warn!(
@@ -2416,6 +2432,7 @@ fn schedule_isolation_recovery(
     connection_attempt_ids: Arc<RwLock<HashMap<NodeId, u32>>>,
     recovery_epoch: Arc<AtomicU32>,
     recovery_backoff: Arc<std::sync::Mutex<mistlib_core::signaling::courtesy::RecoveryBackoff>>,
+    external_links: Arc<AtomicU32>,
 ) {
     let delay_ms = recovery_backoff
         .lock()
@@ -2462,7 +2479,8 @@ fn schedule_isolation_recovery(
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .len();
-        if is_isolated(states, in_flight_attempts) {
+        let has_external_link = external_links.load(Ordering::SeqCst) > 0;
+        if !has_external_link && is_isolated(states, in_flight_attempts) {
             recovery_backoff.lock().unwrap().fired();
             tracing::info!(
                 "[IsolationRecovery] action=backoff_extend delay_ms={}",
@@ -3615,9 +3633,12 @@ impl WasmWebRtcTransport {
             attempts.insert(node.clone(), attempt_id);
         }
 
-        let peer = self
-            .create_pc(node.clone())
-            .map_err(|e| mistlib_core::error::MistError::Internal(format!("{:?}", e)))?;
+        let peer = self.create_pc(node.clone()).map_err(|e| {
+            // Without this the peer would count as connecting forever in a
+            // browser that cannot create peer connections.
+            self.cleanup_peer_connection(node, true, IsolationRecovery::Skip);
+            mistlib_core::error::MistError::Internal(format!("{:?}", e))
+        })?;
 
         peer.unordered_capability.set_initial_offerer();
         let dc_init = RtcDataChannelInit::new();

@@ -1,5 +1,7 @@
 //! Application callback codes shared by every engine. These are not wire protocol tags.
 
+use crate::types::NodeId;
+
 /// Expands the canonical application event table. Kept as literals here because
 /// wasm-bindgen requires literal enum discriminants when generating JS exports.
 #[macro_export]
@@ -43,6 +45,29 @@ macro_rules! define_codes {
 application_event_codes!(define_codes);
 media_event_codes!(define_codes);
 
+/// How much an event's `from` proves, reported next to it. `from` is only
+/// verified for [`SENDER_AUTHENTICATED`]; hosts must treat every other value,
+/// including ones they do not know, as unverified.
+pub const SENDER_UNVERIFIED: u32 = 0;
+/// `from` is a key-bound node ID ([`NodeId::is_key_bound`]) and the message came
+/// directly from the holder of that key.
+pub const SENDER_AUTHENTICATED: u32 = 1;
+
+/// What to report for a message from `from` that the neighbour `via` handed over.
+///
+/// A forwarded message is never verified, because the neighbour could have
+/// written anything. A direct one is, if the ID is key-bound: no link to such an
+/// ID exists without a proof. WebRTC and ICE+QUIC links are checked in
+/// `RoutedSignalingHandler`. Local links and peer-relay circuits use the peer's
+/// Nostr key, which `decode_message_event` accepts only with a proof.
+pub fn sender_auth(from: &NodeId, via: &NodeId) -> u32 {
+    if from == via && from.is_key_bound() {
+        SENDER_AUTHENTICATED
+    } else {
+        SENDER_UNVERIFIED
+    }
+}
+
 /// Tracks the per-session transition from some connected peers to none.
 /// Reconnection arms the next loss notification; an initially empty room is quiet.
 #[derive(Default)]
@@ -74,6 +99,24 @@ pub fn position_payload(x: f32, y: f32, z: f32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_direct_messages_of_key_bound_nodes_are_authenticated() {
+        let bound = crate::node_identity::tests::test_identity(1).node_id();
+        let other = crate::node_identity::tests::test_identity(2).node_id();
+        let plain = NodeId("alice".into());
+        let none = NodeId(String::new());
+        assert_eq!(sender_auth(&bound, &bound), SENDER_AUTHENTICATED);
+        for (from, via) in [
+            (&bound, &other),
+            (&bound, &plain),
+            (&bound, &none),
+            (&plain, &plain),
+            (&none, &none),
+        ] {
+            assert_eq!(sender_auth(from, via), SENDER_UNVERIFIED, "{from} {via}");
+        }
+    }
 
     #[test]
     fn canonical_callback_table_is_pinned() {

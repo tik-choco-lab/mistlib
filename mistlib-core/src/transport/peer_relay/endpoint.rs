@@ -44,7 +44,7 @@ pub(super) struct Respond {
 pub(super) struct PeerLink {
     /// Last `note_connect`; the first one of the current want starts the
     /// fallback delay.
-    wanted: Option<Instant>,
+    pub wanted: Option<Instant>,
     wanted_since: Option<Instant>,
     /// The relay link currently represents the logical connection.
     announced: bool,
@@ -338,6 +338,9 @@ impl PeerLink {
             self.grace = None;
             if self.announced && !direct {
                 self.announced = false;
+                // Lost without a bye. The want may be long past its TTL, and
+                // nothing else might ask again once a relay is back.
+                self.wanted = self.wanted.map(|_| now);
                 fx.push(Effect::Down(peer.clone()));
             }
             self.stream.reset(ctx);
@@ -666,7 +669,10 @@ pub(super) fn on_frame(
             sealed,
         } => on_data(st, ctx, from, circuit, method, counter, &sealed, fx),
         Frame::Close { circuit, reason } => on_close(st, ctx, from, circuit, reason, fx),
-        Frame::Register | Frame::Open { .. } => {}
+        Frame::Register
+        | Frame::Open { .. }
+        | Frame::RelayPeers { .. }
+        | Frame::TransitOpen { .. } => {}
     }
 }
 

@@ -3,6 +3,7 @@ use super::{
     EVENT_ROOM_JOIN_FAILED, EVENT_ROOM_LEFT,
 };
 use mistlib_core::engine::{EngineEvent, EngineEventHandler};
+use mistlib_core::events::sender_auth;
 use mistlib_core::storage::protocol::StorageFrame;
 use mistlib_core::types::NodeId;
 
@@ -26,6 +27,16 @@ impl WasmEngineEventHandler {
 
 impl EngineEventHandler for WasmEngineEventHandler {
     fn on_event(&self, event: EngineEvent) {
+        self.deliver(event, "");
+    }
+
+    fn on_message(&self, event: EngineEvent, via: &NodeId) {
+        self.deliver(event, &via.0);
+    }
+}
+
+impl WasmEngineEventHandler {
+    fn deliver(&self, event: EngineEvent, via: &str) {
         if let Some(frame) = classify_raw_message(&event) {
             if let EngineEvent::RawMessage(from, _) = &event {
                 handle_storage_control_message(&self.room_id, from, frame);
@@ -36,19 +47,15 @@ impl EngineEventHandler for WasmEngineEventHandler {
         let callback = EVENT_CALLBACK.with(|cb| cb.borrow().as_ref().cloned());
         if let Some(f) = callback {
             let room_id = self.room_id.clone();
+            let via = via.to_string();
             let (event_type, from_id, payload_vec) = event.into_application_event();
             wasm_bindgen_futures::spawn_local(async move {
-                dispatch_event(&f, event_type, &from_id.0, &payload_vec, &room_id);
+                dispatch_message_event(&f, event_type, &from_id.0, &payload_vec, &room_id, &via);
             });
         }
     }
 }
 
-/// Invokes the registered JS event callback via `Function::apply` with a
-/// 4-element args array (event_type, from_id, payload, room_id). Existing
-/// 3-arg JS callbacks simply ignore the extra `room_id` argument, so this
-/// stays backward compatible with callbacks registered before multi-room
-/// support (multi-room contract point 9).
 fn dispatch_event(
     f: &js_sys::Function,
     event_type: u32,
@@ -56,11 +63,30 @@ fn dispatch_event(
     payload: &[u8],
     room_id: &str,
 ) {
+    dispatch_message_event(f, event_type, from_id, payload, room_id, "");
+}
+
+/// Invokes the registered JS event callback via `Function::apply` with a
+/// 6-element args array (event_type, from_id, payload, room_id, via,
+/// sender_auth). Existing JS callbacks with fewer parameters simply ignore the
+/// extra arguments, so this stays backward compatible (multi-room contract
+/// point 9). `via` is empty unless the event is a message.
+fn dispatch_message_event(
+    f: &js_sys::Function,
+    event_type: u32,
+    from_id: &str,
+    payload: &[u8],
+    room_id: &str,
+    via: &str,
+) {
     let args = js_sys::Array::new();
     args.push(&JsValue::from_f64(event_type as f64));
     args.push(&JsValue::from_str(from_id));
     args.push(&js_sys::Uint8Array::from(payload).into());
     args.push(&JsValue::from_str(room_id));
+    args.push(&JsValue::from_str(via));
+    let auth = sender_auth(&NodeId(from_id.to_string()), &NodeId(via.to_string()));
+    args.push(&JsValue::from_f64(auth as f64));
     let _ = f.apply(&JsValue::NULL, &args);
 }
 

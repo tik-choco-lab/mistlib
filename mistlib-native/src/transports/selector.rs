@@ -28,17 +28,21 @@ use mistlib_core::signaling::capabilities::{
     decode_connect_request_transports, encode_connect_request_data, TRANSPORT_ICE_QUIC_V1,
     TRANSPORT_WEBRTC,
 };
-use mistlib_core::signaling::{MessageContent, SignalingHandler, SignalingType};
+use mistlib_core::signaling::{MessageContent, Signaler, SignalingHandler, SignalingType};
 use mistlib_core::transport::send::{closed_send, ByteBudget, SendFuture, SendReservation};
 use mistlib_core::transport::{NetworkEventHandler, Transport};
 use mistlib_core::types::{ConnectionState, DeliveryMethod, NodeId};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 
 use mistlib_core::transport::peer_relay::{PeerRelay, PeerRelayStats};
+use mistlib_core::transport::peer_route::{peer_routes, DirectLink, PeerPath, PeerRoute};
 
 use super::ice_quic::IceQuicPeers;
+use super::local_link::LocalLinkPeers;
 use super::peer_relay::RelayHost;
+use super::send_queue::{Queued, SendQueue};
 use super::webrtc::{MediaTrackEvent, SendCommit, WebRtcTransport};
 
 /// A kind of link a peer can be carried over. The declaration order is not
@@ -176,6 +180,7 @@ pub(crate) fn select_link(local: LinkCaps, remote: LinkCaps) -> LinkKind {
 pub(crate) enum Link<'a> {
     WebRtc(&'a Arc<WebRtcTransport>),
     IceQuic(&'a Arc<IceQuicPeers>),
+    Local(&'a Arc<LocalLinkPeers>),
     /// No direct link: a circuit through another native node (SPEC-26).
     Relay(&'a PeerRelay),
 }
@@ -197,15 +202,19 @@ pub(crate) struct LinkTable {
     remote: RwLock<HashMap<NodeId, LinkCaps>>,
     /// The room's ICE+QUIC peers; `None` with `webrtc.iceQuic: false`.
     quic: Option<Arc<IceQuicPeers>>,
+    local_links: Arc<LocalLinkPeers>,
 }
 
 impl LinkTable {
     fn new(webrtc: Arc<WebRtcTransport>, local: LinkCaps) -> Self {
+        let local_links = Arc::new(LocalLinkPeers::default());
+        let _ = webrtc.local_link_peers.set(Arc::downgrade(&local_links));
         Self {
             local,
             webrtc,
             remote: RwLock::new(HashMap::new()),
             quic: None,
+            local_links,
         }
     }
 
@@ -268,10 +277,11 @@ impl LinkTable {
         }
     }
 
-    /// The link that carries `node` now: ICE+QUIC only once its link is
-    /// established; everything else (including a pending ICE+QUIC attempt)
-    /// is WebRTC.
+    /// Local links take priority, then established ICE+QUIC links.
     pub(crate) fn link_for(&self, node: &NodeId) -> Link<'_> {
+        if self.local_links.carries(node) {
+            return Link::Local(&self.local_links);
+        }
         match &self.quic {
             Some(quic) if quic.carries(node) => Link::IceQuic(quic),
             _ => Link::WebRtc(&self.webrtc),
@@ -281,7 +291,11 @@ impl LinkTable {
     // ---- direct links only (the peer relay runs on top of these) ----
 
     pub(super) fn direct_state(&self, node: &NodeId) -> ConnectionState {
-        if let Some(state) = self.quic.as_ref().and_then(|q| q.state(node)) {
+        if let Some(state) = self
+            .local_links
+            .state(node)
+            .or_else(|| self.quic.as_ref().and_then(|q| q.state(node)))
+        {
             return state;
         }
         <WebRtcTransport as Transport>::get_connection_state(&self.webrtc, node)
@@ -289,17 +303,44 @@ impl LinkTable {
 
     pub(super) fn direct_states(&self) -> Vec<(NodeId, ConnectionState)> {
         let mut states = self.webrtc.get_active_connection_states();
-        self.merge_quic_states(&mut states);
+        self.merge_direct_states(&mut states);
         states
     }
 
-    /// ICE+QUIC peers override WebRTC's entry for the same node.
-    fn merge_quic_states(&self, states: &mut Vec<(NodeId, ConnectionState)>) {
+    fn merge_direct_states(&self, states: &mut Vec<(NodeId, ConnectionState)>) {
         if let Some(quic) = &self.quic {
             let quic_states = quic.active_states();
             states.retain(|(node, _)| !quic_states.iter().any(|(n, _)| n == node));
             states.extend(quic_states);
         }
+        let local_states = self.local_links.active_states();
+        states.retain(|(node, _)| !local_states.iter().any(|(n, _)| n == node));
+        states.extend(local_states);
+    }
+
+    fn uses_qmux(&self, node: &NodeId) -> bool {
+        self.quic.as_ref().is_some_and(|quic| quic.uses_qmux(node))
+    }
+
+    /// [`Self::direct_states`] with the link behind each state.
+    fn direct_links(&self) -> Vec<DirectLink> {
+        let quic = self.quic.as_ref().map(|quic| quic.active_states());
+        let by_path = [
+            (PeerPath::WebRtc, self.webrtc.get_active_connection_states()),
+            (PeerPath::IceQuic, quic.unwrap_or_default()),
+            (PeerPath::LocalLink, self.local_links.active_states()),
+        ];
+        let mut links = HashMap::new();
+        for (path, states) in by_path {
+            for (id, state) in states {
+                let path = match path {
+                    PeerPath::IceQuic if self.uses_qmux(&id) => PeerPath::Qmux,
+                    path => path,
+                };
+                links.insert(id.clone(), DirectLink { id, state, path });
+            }
+        }
+        links.into_values().collect()
     }
 
     pub(super) async fn send_direct(
@@ -308,13 +349,23 @@ impl LinkTable {
         data: Bytes,
         method: DeliveryMethod,
     ) -> Result<()> {
-        match &self.quic {
-            Some(quic) if quic.carries(node) => quic.enqueue(node, data, method).await,
-            _ => <WebRtcTransport as Transport>::send(&self.webrtc, node, data, method).await,
+        match self.link_for(node) {
+            Link::Local(local) => local.enqueue(node, data, method).await,
+            Link::IceQuic(quic) => quic.enqueue(node, data, method).await,
+            Link::WebRtc(wt) => <WebRtcTransport as Transport>::send(wt, node, data, method).await,
+            Link::Relay(_) => unreachable!(),
         }
     }
 
     pub(super) async fn connect_direct(&self, node: &NodeId) -> Result<()> {
+        let _guard = self.local_links.takeover.read().await;
+        self.connect_direct_inner(node).await
+    }
+
+    async fn connect_direct_inner(&self, node: &NodeId) -> Result<()> {
+        if self.local_links.carries(node) {
+            return Ok(());
+        }
         if let Some(quic) = &self.quic {
             if quic.state(node).is_some() {
                 return Ok(()); // already connecting or connected over ICE+QUIC
@@ -393,16 +444,30 @@ impl LinkSelector {
         self.peer_relay().map(PeerRelay::stats)
     }
 
+    /// How each peer of this room is reached, for diagnostics.
+    pub(crate) fn peer_routes(&self, room: &str) -> Vec<PeerRoute> {
+        let relayed = self.peer_relay().map(PeerRelay::routes);
+        peer_routes(room, relayed.unwrap_or_default(), self.links.direct_links())
+    }
+
     /// Peers reached only through the peer relay.
     fn relayed_nodes(&self) -> Vec<NodeId> {
         self.peer_relay()
-            .map(|relay| relay.states().into_iter().map(|(node, _)| node).collect())
+            .map(|relay| {
+                relay
+                    .states()
+                    .into_iter()
+                    .map(|(node, _)| node)
+                    .filter(|node| !self.local_links().carries(node))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
     fn merge_relay_states(&self, states: &mut Vec<(NodeId, ConnectionState)>) {
         if let Some(relay) = self.peer_relay() {
-            let relayed = relay.states();
+            let mut relayed = relay.states();
+            relayed.retain(|(node, _)| !self.local_links().carries(node));
             states.retain(|(node, _)| !relayed.iter().any(|(n, _)| n == node));
             states.extend(relayed);
         }
@@ -410,6 +475,43 @@ impl LinkSelector {
 
     fn quic(&self) -> Option<&Arc<IceQuicPeers>> {
         self.links.quic.as_ref()
+    }
+
+    pub(crate) fn local_links(&self) -> &Arc<LocalLinkPeers> {
+        &self.links.local_links
+    }
+
+    pub(super) async fn install_local_link(
+        &self,
+        node: &NodeId,
+        limit: u32,
+        cancel: CancellationToken,
+        server_cancel: &CancellationToken,
+        signaler: &dyn Signaler,
+    ) -> Option<(u64, mpsc::Receiver<Queued>)> {
+        let _guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            _ = server_cancel.cancelled() => return None,
+            guard = self.local_links().takeover.write() => guard,
+        };
+        if !self.local_links().carries(node) {
+            if let Some(quic) = self.quic() {
+                quic.disconnect(node);
+            }
+            let wt = self.webrtc();
+            if wt.has_active_session(node) || wt.peers.read().await.contains_key(node) {
+                <WebRtcTransport as Transport>::disconnect(wt, node)
+                    .await
+                    .ok()?;
+            }
+        }
+        if server_cancel.is_cancelled() {
+            return None;
+        }
+        let room = self.webrtc().get_room_id();
+        self.local_links()
+            .install(&room, node, limit, cancel, signaler)
     }
 
     /// Learn the capabilities a signaling message announces. The engine
@@ -476,6 +578,7 @@ impl LinkSelector {
         match self.link_for(node) {
             Link::WebRtc(wt) => wt.reserve_overlay_send(node, bytes, lane).await,
             Link::IceQuic(q) => q.reserve_overlay_send(node, bytes).await,
+            Link::Local(local) => local.reserve_overlay_send(node, bytes).await,
             Link::Relay(r) => {
                 let permit = r.reserve(node, bytes).await?;
                 let node = node.clone();
@@ -498,6 +601,7 @@ impl LinkSelector {
         match self.link_for(node) {
             Link::WebRtc(wt) => wt.enqueue_received_send(node, data, method).await,
             Link::IceQuic(q) => q.enqueue(node, data, method).await,
+            Link::Local(local) => local.enqueue(node, data, method).await,
             Link::Relay(r) => r.enqueue(node, data, method).await,
         }
     }
@@ -510,12 +614,20 @@ impl LinkSelector {
         data: Bytes,
         method: DeliveryMethod,
     ) -> SendFuture<'static, Result<()>> {
-        if let Some(relay) = self.peer_relay().filter(|_| node.is_broadcast()) {
-            let mut sends: Vec<_> = self
-                .relayed_nodes()
+        if node.is_broadcast() {
+            let local = self.local_links();
+            let mut sends: Vec<_> = local
+                .connected_nodes()
                 .iter()
-                .map(|target| relay.retain(target, data.clone(), method))
+                .map(|target| local.retain(target, data.clone(), method))
                 .collect();
+            if let Some(relay) = self.peer_relay() {
+                sends.extend(
+                    self.relayed_nodes()
+                        .iter()
+                        .map(|target| relay.retain(target, data.clone(), method)),
+                );
+            }
             sends.push(self.links.webrtc.retain_received_send(node, data, method));
             return Box::pin(async move {
                 futures_util::future::join_all(sends)
@@ -527,6 +639,7 @@ impl LinkSelector {
         match self.link_for(node) {
             Link::WebRtc(wt) => wt.retain_received_send(node, data, method),
             Link::IceQuic(q) => q.retain(node, data, method),
+            Link::Local(local) => local.retain(node, data, method),
             Link::Relay(r) => r.retain(node, data, method),
         }
     }
@@ -539,6 +652,7 @@ impl LinkSelector {
         match self.link_for(node) {
             Link::WebRtc(wt) => wt.send_wait_with(node, build).await,
             Link::IceQuic(q) => q.send_wait_with(node, build).await,
+            Link::Local(local) => local.send_wait_with(node, build).await,
             Link::Relay(r) => {
                 // The final size is known only inside `build`; reserve a slot.
                 let permit = r.reserve(node, 0).await?;
@@ -566,6 +680,7 @@ impl LinkSelector {
         match self.link_for(node) {
             Link::WebRtc(wt) => wt.try_enqueue_send_with(node, build),
             Link::IceQuic(q) => q.try_enqueue_with(node, build),
+            Link::Local(local) => local.try_enqueue_with(node, build),
             Link::Relay(r) => {
                 let permit = r.try_reserve(node, 0)?;
                 build(
@@ -585,6 +700,7 @@ impl LinkSelector {
         match self.link_for(node) {
             Link::WebRtc(wt) => wt.try_enqueue_send(node, data, method),
             Link::IceQuic(q) => q.try_enqueue(node, data, method),
+            Link::Local(local) => local.try_enqueue(node, data, method),
             Link::Relay(r) => r.try_enqueue(node, data, method),
         }
     }
@@ -602,7 +718,13 @@ impl LinkSelector {
                 let _ = relay.try_enqueue(&node, data.clone(), method);
             }
         }
-        self.links.webrtc.try_enqueue_broadcast(data, method)
+        let local = self.local_links();
+        let mut result = Ok(());
+        for node in local.connected_nodes() {
+            let admitted = local.try_enqueue(&node, data.clone(), method);
+            result = result.and(admitted);
+        }
+        result.and(self.links.webrtc.try_enqueue_broadcast(data, method))
     }
 
     /// Connected, connecting and reconnecting peers (the overlay's view of
@@ -613,6 +735,11 @@ impl LinkSelector {
         let mut states = self.links.direct_states();
         self.merge_relay_states(&mut states);
         states
+    }
+
+    /// Whether the ICE+QUIC link to `node` fell back to QMux.
+    pub(crate) fn uses_qmux(&self, node: &NodeId) -> bool {
+        self.links.uses_qmux(node)
     }
 
     /// Peers the ICE+QUIC link holds (any state); empty without it.
@@ -638,6 +765,8 @@ impl LinkSelector {
         if let Some(quic) = self.quic() {
             quic.close_all();
         }
+        self.local_links()
+            .close_all(&self.links.webrtc.get_room_id());
         self.links.webrtc.close_all_peer_connections().await;
     }
 
@@ -691,7 +820,7 @@ impl LinkSelector {
         match self.link_for(peer) {
             Link::IceQuic(q) => Ok(q.request_keyframe(peer, track)?),
             // Media is never relayed; WebRTC reports the missing peer.
-            Link::WebRtc(_) | Link::Relay(_) => {
+            Link::WebRtc(_) | Link::Local(_) | Link::Relay(_) => {
                 self.links.webrtc.request_keyframe(peer, track).await
             }
         }
@@ -811,6 +940,7 @@ impl Transport for LinkSelector {
             }
             None => handler,
         };
+        self.local_links().set_handler(handler.clone());
         if let Some(quic) = self.quic() {
             quic.set_handler(handler.clone());
         }
@@ -821,6 +951,7 @@ impl Transport for LinkSelector {
         match self.link_for(node) {
             Link::WebRtc(wt) => <WebRtcTransport as Transport>::send(wt, node, data, method).await,
             Link::IceQuic(q) => q.enqueue(node, data, method).await,
+            Link::Local(local) => local.enqueue(node, data, method).await,
             Link::Relay(r) => r.enqueue(node, data, method).await,
         }
     }
@@ -831,6 +962,7 @@ impl Transport for LinkSelector {
                 <WebRtcTransport as Transport>::send_wait(wt, node, data, method).await
             }
             Link::IceQuic(q) => q.send_wait(node, data, method).await,
+            Link::Local(local) => local.send_wait(node, data, method).await,
             Link::Relay(r) => r.send_wait(node, data, method).await,
         }
     }
@@ -846,6 +978,7 @@ impl Transport for LinkSelector {
                 <WebRtcTransport as Transport>::send_response(wt, node, data, method).await
             }
             Link::IceQuic(q) => q.send_wait(node, data, method).await,
+            Link::Local(local) => local.send_wait(node, data, method).await,
             Link::Relay(r) => r.send_wait(node, data, method).await,
         }
     }
@@ -863,13 +996,10 @@ impl Transport for LinkSelector {
                 <WebRtcTransport as Transport>::send_in_lane(wt, node, data, method, lane, written)
                     .await
             }
-            Link::IceQuic(q) => {
-                if written {
-                    q.send_wait(node, data, method).await
-                } else {
-                    q.enqueue(node, data, method).await
-                }
-            }
+            Link::IceQuic(q) if written => q.send_wait(node, data, method).await,
+            Link::IceQuic(q) => q.enqueue(node, data, method).await,
+            Link::Local(local) if written => local.send_wait(node, data, method).await,
+            Link::Local(local) => local.enqueue(node, data, method).await,
             Link::Relay(r) if written => r.send_wait(node, data, method).await,
             Link::Relay(r) => r.enqueue(node, data, method).await,
         }
@@ -886,12 +1016,17 @@ impl Transport for LinkSelector {
                 let _ = relay.enqueue(&node, data.clone(), method).await;
             }
         }
+        let local = self.local_links();
+        for node in local.connected_nodes() {
+            let _ = local.enqueue(&node, data.clone(), method).await;
+        }
         <WebRtcTransport as Transport>::broadcast(&self.links.webrtc, data, method).await
     }
 
     fn get_connection_state(&self, node: &NodeId) -> ConnectionState {
-        self.peer_relay()
-            .and_then(|relay| relay.state(node))
+        self.local_links()
+            .state(node)
+            .or_else(|| self.peer_relay().and_then(|relay| relay.state(node)))
             .unwrap_or_else(|| self.links.direct_state(node))
     }
 
@@ -899,23 +1034,34 @@ impl Transport for LinkSelector {
         match self.link_for(node) {
             Link::WebRtc(wt) => <WebRtcTransport as Transport>::is_reachable(wt, node),
             Link::IceQuic(q) => q.carries(node),
+            Link::Local(local) => local.carries(node),
             Link::Relay(_) => true,
         }
     }
 
     async fn connect(&self, node: &NodeId) -> Result<()> {
-        if !self.links.webrtc.signaler.peer_protocol(node).can_connect() {
+        let _guard = self.local_links().takeover.read().await;
+        if self.local_links().carries(node)
+            || !self.links.webrtc.signaler.peer_protocol(node).can_connect()
+        {
             return Ok(());
         }
         if let Some(relay) = self.peer_relay() {
             relay.note_connect(node);
         }
-        self.links.connect_direct(node).await
+        self.links.connect_direct_inner(node).await
     }
 
     async fn disconnect(&self, node: &NodeId) -> Result<()> {
+        let _guard = self.local_links().takeover.read().await;
         if let Some(relay) = self.peer_relay() {
             relay.disconnect(node);
+        }
+        if self
+            .local_links()
+            .disconnect(&self.links.webrtc.get_room_id(), node)
+        {
+            return Ok(());
         }
         if let Some(quic) = self.quic() {
             if quic.state(node).is_some() {
@@ -930,6 +1076,7 @@ impl Transport for LinkSelector {
         match self.link_for(node) {
             Link::WebRtc(wt) => <WebRtcTransport as Transport>::message_size_limit(wt, node),
             Link::IceQuic(q) => q.message_size_limit(node),
+            Link::Local(local) => local.message_size_limit(node),
             Link::Relay(r) => r.message_size_limit(node),
         }
     }
@@ -938,14 +1085,14 @@ impl Transport for LinkSelector {
         match self.link_for(node) {
             Link::WebRtc(wt) => <WebRtcTransport as Transport>::bulk_admission_budget(wt, node),
             // Both bound their own queues; no SCTP bulk budget.
-            Link::IceQuic(_) | Link::Relay(_) => None,
+            Link::IceQuic(_) | Link::Local(_) | Link::Relay(_) => None,
         }
     }
 
     fn send_generation(&self, node: &NodeId) -> Option<u64> {
         match self.link_for(node) {
             Link::WebRtc(wt) => <WebRtcTransport as Transport>::send_generation(wt, node),
-            Link::IceQuic(_) | Link::Relay(_) => None,
+            Link::IceQuic(_) | Link::Local(_) | Link::Relay(_) => None,
         }
     }
 
@@ -954,8 +1101,7 @@ impl Transport for LinkSelector {
             Link::WebRtc(wt) => {
                 <WebRtcTransport as Transport>::suspect_disconnected(wt, node).await
             }
-            // QUIC's idle timeout detects a silent peer itself.
-            Link::IceQuic(_) => Ok(()),
+            Link::IceQuic(_) | Link::Local(_) => Ok(()),
             Link::Relay(r) => {
                 r.suspect(node);
                 Ok(())
@@ -966,7 +1112,7 @@ impl Transport for LinkSelector {
     async fn clear_suspect(&self, node: &NodeId) -> Result<()> {
         match self.link_for(node) {
             Link::WebRtc(wt) => <WebRtcTransport as Transport>::clear_suspect(wt, node).await,
-            Link::IceQuic(_) | Link::Relay(_) => Ok(()),
+            Link::IceQuic(_) | Link::Local(_) | Link::Relay(_) => Ok(()),
         }
     }
 
@@ -979,6 +1125,11 @@ impl Transport for LinkSelector {
                 }
             }
         }
+        for node in self.local_links().connected_nodes() {
+            if !nodes.contains(&node) {
+                nodes.push(node);
+            }
+        }
         nodes.extend(self.relayed_nodes());
         nodes
     }
@@ -986,7 +1137,7 @@ impl Transport for LinkSelector {
     fn get_active_connection_states(&self) -> Vec<(NodeId, ConnectionState)> {
         let mut states =
             <WebRtcTransport as Transport>::get_active_connection_states(&self.links.webrtc);
-        self.links.merge_quic_states(&mut states);
+        self.links.merge_direct_states(&mut states);
         self.merge_relay_states(&mut states);
         states
     }
@@ -998,7 +1149,22 @@ impl Transport for LinkSelector {
 #[async_trait]
 impl SignalingHandler for LinkSelector {
     async fn handle_message(&self, msg: MessageContent) -> Result<()> {
+        let _guard = self.local_links().takeover.read().await;
         if let MessageContent::Data(data) = &msg {
+            if self.local_links().carries(&data.sender_id)
+                && matches!(
+                    data.signaling_type,
+                    SignalingType::Offer
+                        | SignalingType::Answer
+                        | SignalingType::Candidate
+                        | SignalingType::Candidates
+                        | SignalingType::Request
+                        | SignalingType::IceQuicOffer
+                        | SignalingType::IceQuicAnswer
+                )
+            {
+                return Ok(());
+            }
             self.observe_signaling(data);
             match data.signaling_type {
                 SignalingType::Request => {
@@ -1063,6 +1229,9 @@ impl SignalingHandler for LinkSelector {
         <WebRtcTransport as SignalingHandler>::handle_message(&self.links.webrtc, msg).await
     }
 }
+
+#[cfg(test)]
+mod key_bound_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1269,6 +1438,22 @@ mod tests {
         id: &str,
         signaler: Arc<PairSignaler>,
     ) -> (Arc<LinkSelector>, Arc<WebRtcTransport>) {
+        quic_selector_with(
+            id,
+            signaler,
+            crate::transports::ice_quic::IceQuicConfig {
+                loopback_only: true,
+                connect_timeout: std::time::Duration::from_secs(20),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn quic_selector_with(
+        id: &str,
+        signaler: Arc<PairSignaler>,
+        config: crate::transports::ice_quic::IceQuicConfig,
+    ) -> (Arc<LinkSelector>, Arc<WebRtcTransport>) {
         let webrtc = Arc::new(WebRtcTransport::new(
             signaler.clone() as Arc<dyn Signaler>,
             NodeId(id.into()),
@@ -1277,11 +1462,7 @@ mod tests {
             NodeId(id.into()),
             "room".into(),
             signaler as Arc<dyn Signaler>,
-            crate::transports::ice_quic::IceQuicConfig {
-                loopback_only: true,
-                connect_timeout: std::time::Duration::from_secs(20),
-                ..Default::default()
-            },
+            config,
             &webrtc,
         );
         let selector = Arc::new(
@@ -1306,6 +1487,97 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "{what} timed out");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+    }
+
+    /// QUIC is blocked: the pair must connect once, over QMux, without the
+    /// WebRTC fallback, and reconnect the same way.
+    #[cfg(feature = "qmux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pair_with_blocked_quic_uses_qmux_instead_of_webrtc() {
+        use crate::transports::ice_quic::{qmux::Endpoint, IceQuicConfig};
+        let signaler = || {
+            Arc::new(PairSignaler {
+                peer: Default::default(),
+                drop_quic: false,
+                drop_first_offer: Default::default(),
+            })
+        };
+        let config = || IceQuicConfig {
+            loopback_only: true,
+            drop_outgoing_quic: true,
+            qmux: Some(Endpoint::loopback()),
+            ..Default::default()
+        };
+        let (sig_a, sig_b) = (signaler(), signaler());
+        let (a, webrtc_a) = quic_selector_with("a", sig_a.clone(), config());
+        let (b, webrtc_b) = quic_selector_with("b", sig_b.clone(), config());
+        sig_a.point_to(&b);
+        sig_b.point_to(&a);
+        let (tx_a, _rx_a) = mpsc::unbounded_channel();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+        a.start(Arc::new(Collect(tx_a))).await.unwrap();
+        b.start(Arc::new(Collect(tx_b))).await.unwrap();
+        let (na, nb) = (NodeId("a".into()), NodeId("b".into()));
+        a.handle_message(capability_request("b", "a"))
+            .await
+            .unwrap();
+        b.handle_message(capability_request("a", "b"))
+            .await
+            .unwrap();
+        for round in 0..2 {
+            a.connect(&nb).await.unwrap();
+            wait_for("QMux link", || a.uses_qmux(&nb) && b.uses_qmux(&na)).await;
+            let routes = serde_json::to_value(a.peer_routes("room")).unwrap();
+            assert_eq!(routes[0]["path"], "qmux", "{routes}");
+            assert!(!webrtc_a.has_active_session(&nb) && !webrtc_b.has_active_session(&na));
+
+            let data = Bytes::from(format!("round {round}"));
+            a.send(&nb, data.clone(), DeliveryMethod::ReliableOrdered)
+                .await
+                .unwrap();
+            assert_eq!(rx_b.recv().await.unwrap().data, data);
+            a.disconnect(&nb).await.unwrap();
+            wait_for("teardown", || {
+                a.ice_quic_states().is_empty() && b.ice_quic_states().is_empty()
+            })
+            .await;
+        }
+        assert!(rx_b.try_recv().is_err(), "a message arrived twice");
+
+        // A path that failed is replaced without waiting for the overlay.
+        let failed = crate::transports::ice_quic::IceQuicState::Failed;
+        a.quic().unwrap().recover(&nb, failed);
+        wait_for("new link", || a.uses_qmux(&nb) && b.uses_qmux(&na)).await;
+    }
+
+    /// Losing the last link over ICE+QUIC announces the node again, as losing
+    /// one over WebRTC does. Without it two peers stay apart for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn losing_the_last_ice_quic_link_starts_isolation_recovery() {
+        let signaler = || {
+            Arc::new(PairSignaler {
+                peer: Default::default(),
+                drop_quic: false,
+                drop_first_offer: Default::default(),
+            })
+        };
+        let (sig_a, sig_b) = (signaler(), signaler());
+        let (a, webrtc_a) = quic_selector("a", sig_a.clone());
+        let (b, _) = quic_selector("b", sig_b.clone());
+        sig_a.point_to(&b);
+        sig_b.point_to(&a);
+        let (na, nb) = (NodeId("a".into()), NodeId("b".into()));
+        a.handle_message(capability_request("b", "a"))
+            .await
+            .unwrap();
+        wait_for("link", || {
+            a.quic().unwrap().carries(&nb) && b.quic().unwrap().carries(&na)
+        })
+        .await;
+        let epoch = || webrtc_a.isolation_recovery_epoch.load(Ordering::SeqCst);
+        let before = epoch();
+        b.disconnect(&na).await.unwrap();
+        wait_for("isolation recovery", || epoch() == before + 2).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

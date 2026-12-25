@@ -145,51 +145,112 @@ also happens across real networks was not measured.
 
 ## TURN from native peers
 
-Last run on 2026-12-12, on `develop`. This is separate from the run above.
+Last run on 2026-12-24, on `develop`. This is separate from the run above. TURN over TCP and TLS and
+proxy support need 0.8.0-beta.10 or later.
 
-The bundled ICE code of native peers can only reach a TURN server over UDP. `turn:` over TCP and
-`turns:` are accepted in `iceServers` but provide no relay. Browsers use their own TURN support,
-which MistLib does not change: it passes the URLs through. That was not measured here.
+Browsers use their own TURN and proxy support, which MistLib does not change. That was not measured
+here.
 
-| `iceServers` URL | To the TURN server | Native peer | Measured on loopback |
-| --- | --- | --- | --- |
-| `turn:host:3478`, `?transport=udp` | UDP | Supported, IPv4 servers only | Two peers limited to relay candidates connected and passed a data channel message |
-| `turn:host:3478?transport=tcp` | TCP | Not supported | No relay candidate. No TCP connection was attempted |
-| `turns:host:5349`, `?transport=tcp` | TLS over TCP | Not supported | No relay candidate. No TCP connection was attempted |
-| `turns:host:5349?transport=udp` | DTLS over UDP | Not supported | No relay candidate |
+| `iceServers` URL | To the TURN server | Native peer |
+| --- | --- | --- |
+| `turn:host:3478`, `?transport=udp` | UDP | Supported, IPv4 servers only |
+| `turn:host:3478?transport=tcp` | TCP | Supported |
+| `turns:host:5349`, `?transport=tcp` | TLS over TCP | Supported. The certificate must be trusted by the operating system and match the host name |
+| `turns:host:5349?transport=udp` | DTLS over UDP | Not supported, provides no relay |
 
-From 0.8.0-beta.9 on, `init_with_config` and `set_config` report each URL in the unsupported rows, a
-TURN server given as an IPv6 address, and an invalid URL as a warning to the log callback, even when
-`RUST_LOG` is not set. The configuration is still accepted, because the same list may be shared with
-browser peers. Rust hosts can call `mistlib::config::ice_url_problems` before they apply a
-configuration.
+`init_with_config` and `set_config` report each URL that native peers cannot use, and an invalid URL,
+as a warning to the log callback, even when `RUST_LOG` is not set. The configuration is still
+accepted, because the same list may be shared with browser peers. Rust hosts can call
+`mistlib::config::ice_url_problems` before they apply a configuration.
 
-To repeat the measurement:
+### Networks that block UDP or require a proxy
 
-```sh
-cargo test -p mistlib-native --locked --lib -- turn_over --nocapture
+Add a TURN server that accepts TCP or TLS to `iceServers`. Port 443 with `turns:` is the most likely
+to be allowed. MistLib ships no TURN server.
+
+```json
+{ "urls": ["turns:turn.example.com:443"], "username": "user", "credential": "pass" }
 ```
 
-It starts a TURN server on `127.0.0.1`. Real networks, a network that blocks UDP, and third-party
-TURN servers were not tested.
+Only the connection to the TURN server changes. The server still relays over UDP, so the other peer
+needs no special setup. TCP delivers in order, so one lost packet holds back everything behind it,
+including unreliable messages.
 
-### Native peers on networks that block UDP
+If TCP also has to go through a proxy, set the usual environment variables before the process starts.
+Native peers then use the proxy for Nostr and WebSocket signaling, the relay list, and TURN over TCP
+and TLS:
 
-There is no supported way to connect them yet. `peerRelay` does not help: it forwards through
-another room member, and reaching that member also needs UDP.
+| Variable | Used for |
+| --- | --- |
+| `HTTPS_PROXY` | `wss:`, `https:`, TURN over TCP and TLS |
+| `HTTP_PROXY` | `ws:`, `http:` |
+| `ALL_PROXY` | Any of these without its own variable |
+| `NO_PROXY` | Comma-separated hosts, domains and IP ranges to reach directly |
 
-The proposed way is to add TCP and TLS between the native peer and the TURN server, the standard
-transports in [RFC 8656](https://www.rfc-editor.org/rfc/rfc8656) that browsers already use. Only the
-connection to the server changes. The server still relays over UDP, so the other peer, signaling and
-the `iceServers` format stay the same. Before it is marked as supported, it needs:
+- `http://`, `socks5://` and `socks5h://` proxies work, with `user:password@` if needed. `https://`
+  proxies are not supported.
+- An HTTP proxy must allow `CONNECT` to the host and port.
+- The proxy resolves host names, so the peer does not need working DNS.
+- Loopback addresses are always reached directly.
+- UDP never goes through the proxy. Without a TURN server over TCP or TLS, a peer that cannot use
+  UDP finds other peers but does not connect, unless QMux reaches them (next section).
 
-- Framing of STUN and ChannelData messages on the stream, and reconnect or failure when the stream
-  closes.
-- TLS that verifies the certificate against the host name in the URL, with no option to skip it.
-- A test on a network where UDP is dropped, for TCP and TLS separately, against a TURN server that
-  the operator has permission to use.
-- A measurement of delay under packet loss. TCP delivers in order, so one lost packet holds back
-  everything behind it, including unreliable messages.
+### Without a TURN server: QMux over TCP (experimental)
+
+Needs 0.8.0-beta.10 or later, and is off by default. When both native peers set `webrtcQmux`, they
+also try a direct TCP connection with TLS 1.3 while ICE+QUIC connects. UDP is still preferred. If it
+does not work, the peers use TCP, and `peerRoutes` in `get_stats()` shows `"path": "qmux"`.
+
+```json
+{
+  "webrtcQmux": true,
+  "webrtcQmuxPort": 443,
+  "webrtcQmuxAddresses": ["203.0.113.10:443"]
+}
+```
+
+- At least one of the two peers must accept incoming TCP connections. Leave out the port and the
+  addresses on the other peer. On a peer behind a forwarded port, `webrtcQmuxAddresses` is the
+  public side of that port.
+- Two peers that both cannot accept connections still need TURN, or a native peer with a public TCP
+  port, `webrtcQmux` and `"peerRelay": { "serve": true }`. That peer forwards encrypted traffic.
+- Each peer checks the certificate fingerprint of the other, as for ICE+QUIC.
+- If UDP stops working later, the peers reconnect over TCP. They do not move back to UDP until the
+  next connection.
+- Messages sent between the loss of UDP and `PeerConnected` are mostly lost, `ReliableOrdered` ones
+  too, and sending them reports no error. Have the application confirm and resend what it cannot lose.
+- A lost packet delays everything behind it. Unreliable messages that have waited 200 ms are dropped
+  before they are sent. During a large transfer on a slow connection, unreliable messages take longer
+  than over QUIC.
+- A library built from source with `--no-default-features` leaves out QMux and its dependencies. It
+  ignores these settings, reports a warning to the log callback, and keeps using ICE+QUIC and WebRTC.
+- Browsers ignore these settings and keep using WebRTC. Older native versions keep using ICE+QUIC.
+
+The protocol is an IETF draft (`draft-ietf-quic-qmux-02`) and may change. Tests ran in Linux
+containers on one machine only, not on real networks, Windows or macOS.
+
+### What was measured
+
+Two native peers ran in Linux x86_64 containers whose firewall dropped everything except TCP to one
+HTTP proxy with a password. Only the proxy could resolve the Nostr relay (`wss:`) and the TURN server
+(coturn 4.19.2). Each peer sent 300 ordered messages of 1 KB. This was one run for each row, on one
+machine.
+
+| TURN URL | Peer link | Connected after | Messages received |
+| --- | --- | --- | --- |
+| `turns:` on port 443 | ICE+QUIC | 2.3 s | 300 of 300, both ways |
+| `turns:` on port 443 | WebRTC | 2.6 s | 300 of 300, both ways |
+| `turn:` with `transport=tcp` | ICE+QUIC | 2.7 s | 300 of 300, both ways |
+| `turns:` on port 443, no proxy set | ICE+QUIC | No connection in 35 s | None |
+
+Real networks, commercial TURN services, delay under packet loss, Windows and macOS were not tested.
+The SOCKS5 handshake is covered by a unit test only.
+
+To repeat the loopback tests:
+
+```sh
+cargo test -p mistlib-native --locked --lib -- turn_ proxy:: --nocapture
+```
 
 ## Measurements by apps built on MistLib
 

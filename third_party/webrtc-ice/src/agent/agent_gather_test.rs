@@ -513,3 +513,41 @@ async fn test_vnet_gather_muxed_udp() -> Result<()> {
 
     Ok(())
 }
+
+// MistLib: a TURN server that listens on TCP only never answers a STUN Binding
+// request over UDP.
+#[tokio::test]
+async fn test_gathering_does_not_wait_for_udp_from_a_tcp_server() -> Result<()> {
+    let silent = UdpSocket::bind("127.0.0.1:0").await?;
+    let url = format!("turn:{}?transport=tcp", silent.local_addr()?);
+    let mut url = Url::parse_url(&url)?;
+    url.username = "user".to_owned();
+    url.password = "dummy".to_owned();
+
+    let a = Agent::new(AgentConfig {
+        urls: vec![url],
+        network_types: vec![NetworkType::Udp4],
+        candidate_types: vec![CandidateType::ServerReflexive],
+        ..Default::default()
+    })
+    .await?;
+    let (done_tx, mut done_rx) = mpsc::channel::<()>(1);
+    a.on_candidate(Box::new(
+        move |c: Option<Arc<dyn Candidate + Send + Sync>>| {
+            let done_tx = done_tx.clone();
+            Box::pin(async move {
+                if c.is_none() {
+                    let _ = done_tx.send(()).await;
+                }
+            })
+        },
+    ));
+    a.gather_candidates()?;
+    tokio::time::timeout(Duration::from_secs(3), done_rx.recv())
+        .await
+        .expect("gathering waited for the TCP server to answer over UDP");
+
+    let mut request = [0; 64];
+    assert!(silent.try_recv(&mut request)? > 0, "the server is still asked");
+    a.close().await
+}

@@ -125,7 +125,8 @@ fn nd_request_rejects_discovery_from_another_identity_room_epoch_or_message_type
     ] {
         data.signaling_type = kind;
         let plain =
-            encode_message_envelope_with_joined_at(&data, 1, Some(7), Some(attachment)).unwrap();
+            encode_message_envelope_with_joined_at(&data, 1, Some(7), Some(attachment), None)
+                .unwrap();
         event.content = crypto.encrypt(&alice, &bob.public_key, &plain).unwrap();
         event.refresh_id();
         event.sig = crypto.sign_event(&alice, &event).unwrap();

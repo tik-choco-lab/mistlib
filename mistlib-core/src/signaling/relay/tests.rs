@@ -11,6 +11,9 @@ struct RecordingSignaler {
     sent: Mutex<Vec<NodeId>>,
     resets: AtomicUsize,
     alive: Mutex<Vec<NodeId>>,
+    /// Fail like a signaler that does not know the peer's key.
+    fail: bool,
+    resolved: Mutex<Vec<NodeId>>,
     protocols: Option<Arc<crate::protocol::PeerProtocols>>,
 }
 
@@ -22,8 +25,15 @@ impl Signaler for RecordingSignaler {
     }
 
     async fn send_signaling(&self, to: &NodeId, _msg: MessageContent) -> crate::error::Result<()> {
+        if self.fail {
+            return Err(crate::error::MistError::RouteNotFound(to.clone()));
+        }
         self.sent.lock().unwrap().push(to.clone());
         Ok(())
+    }
+
+    async fn resolve_peer_key(&self, peer: &NodeId) {
+        self.resolved.lock().unwrap().push(peer.clone());
     }
 
     async fn note_peer_alive(&self, peer: &NodeId) {
@@ -268,19 +278,24 @@ fn overlay_route_overrides_stale_bootstrap_ingress_route() {
     ));
 }
 
-/// A restarted peer asks for a connection over the bootstrap channel while a
-/// neighbour still advertises a dead route to it.
+/// Receivers reject overlay signaling that a third node relayed, and a learned
+/// route may be dead anyway, so a peer that is not a neighbour is reached over
+/// the bootstrap channel. The overlay is only the backup.
 #[test]
-fn learned_route_does_not_capture_the_answer_to_a_bootstrap_peer() {
+fn learned_route_is_only_a_backup_for_the_bootstrap_channel() {
     let peer = NodeId("peer-a".to_string());
     let hop = NodeId("hop".to_string());
-    for (ingress, via_bootstrap) in [
+    for (ingress, bootstrap_works) in [
         (Some(SignalingRoute::WebSocket), true),
-        (Some(SignalingRoute::Overlay), false),
+        (Some(SignalingRoute::Overlay), true),
+        (None, true),
         (None, false),
     ] {
         let handler = Arc::new(RecordingActionHandler::default());
-        let bootstrap = Arc::new(RecordingSignaler::default());
+        let bootstrap = Arc::new(RecordingSignaler {
+            fail: !bootstrap_works,
+            ..Default::default()
+        });
         let (relay, router) = make_relay(handler.clone(), bootstrap.clone());
         {
             let mut table = router.routing_table.lock().unwrap();
@@ -294,10 +309,18 @@ fn learned_route_does_not_capture_the_answer_to_a_bootstrap_peer() {
         futures::executor::block_on(relay.send_signaling(&peer, signaling_msg("local", "peer-a")))
             .unwrap();
 
-        assert_eq!(bootstrap.sent.lock().unwrap().len(), via_bootstrap as usize);
+        assert_eq!(
+            bootstrap.sent.lock().unwrap().len(),
+            bootstrap_works as usize
+        );
         assert_eq!(
             handler.actions.lock().unwrap().len(),
-            !via_bootstrap as usize
+            !bootstrap_works as usize
+        );
+        // An unknown key is asked for, so that the next attempt can use it.
+        assert_eq!(
+            bootstrap.resolved.lock().unwrap().len(),
+            !bootstrap_works as usize
         );
     }
 }
@@ -537,4 +560,59 @@ fn s5_pair_retry_survives_second_isolation_recovery_without_new_ingress() {
             .expect("due CONNECT_REQUEST must reach bootstrap after no-rotation recovery");
     }
     assert_eq!(bootstrap.sent.lock().unwrap().len(), 4);
+}
+
+/// Neither route lets anyone but the key holder open a link in a key-bound name.
+#[tokio::test]
+async fn key_bound_offers_pass_only_with_their_proof_on_every_route() {
+    use crate::node_identity::tests::test_identity;
+    let local = NodeId("local".into());
+    let alice = test_identity(1);
+    let sent = Arc::new(RecordingSignalingHandler::default());
+    struct Capture(Arc<RecordingSignalingHandler>);
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    impl Signaler for Capture {
+        async fn send_signaling(&self, _: &NodeId, msg: MessageContent) -> crate::Result<()> {
+            self.0.handle_message(msg).await
+        }
+        async fn close(&self) -> crate::Result<()> {
+            Ok(())
+        }
+    }
+    let overlay = |id: &NodeId| {
+        Arc::new(OverlayTransport {
+            router: Arc::new(OverlayRouter::new(
+                &Config::new_default(),
+                Arc::new(Mutex::new(crate::overlay::node_store::NodeStore::new())),
+                id.clone(),
+            )),
+            action_handler: Arc::new(RecordingActionHandler::default()),
+        })
+    };
+    let sender = RoutedSignaler::new(Arc::new(Capture(sent.clone())), overlay(&alice.node_id()))
+        .with_node_identity("room".into(), alice.node_id(), Some(alice.clone()));
+    sender.remember_route(&local, SignalingRoute::WebSocket);
+    let offer = signaling_msg(&alice.node_id().0, "local");
+    sender.send_signaling(&local, offer.clone()).await.unwrap();
+    let sealed = sent.handled.lock().unwrap().pop().unwrap();
+
+    let receiver = Arc::new(
+        RoutedSignaler::new(Arc::new(RecordingSignaler::default()), overlay(&local))
+            .with_node_identity("room".into(), local.clone(), None),
+    );
+    for ingress in [SignalingRoute::WebSocket, SignalingRoute::Overlay] {
+        let inner = Arc::new(RecordingSignalingHandler::default());
+        let handler = RoutedSignalingHandler::new(receiver.clone(), inner.clone(), ingress);
+        handler.handle_message(offer.clone()).await.unwrap();
+        assert!(inner.handled.lock().unwrap().is_empty());
+        assert_eq!(receiver.route_for(&alice.node_id()), None);
+        handler.handle_message(sealed.clone()).await.unwrap();
+        let handled = inner.handled.lock().unwrap().pop().unwrap();
+        let (MessageContent::Data(handled), MessageContent::Data(offer)) = (handled, &offer) else {
+            panic!("expected signaling data");
+        };
+        assert_eq!(handled, *offer);
+        receiver.peer_routes.lock().unwrap().clear();
+    }
 }

@@ -27,6 +27,10 @@ const REGISTRY_VERSION: u32 = 1;
 pub struct PinRegistry {
     v: u32,
     roots: HashMap<String, Vec<String>>,
+    /// Pinned roots whose entry is not confirmed to be in the `MetaStore`. They are protected
+    /// like any other pin, but `pin` must not report success for them without writing.
+    #[serde(skip)]
+    unsaved: HashSet<String>,
 }
 
 impl PinRegistry {
@@ -34,6 +38,7 @@ impl PinRegistry {
         Self {
             v: REGISTRY_VERSION,
             roots: HashMap::new(),
+            unsaved: HashSet::new(),
         }
     }
 
@@ -68,14 +73,35 @@ impl PinRegistry {
     /// Adds or replaces the pin entry for `root_cid`. `cids` should be the
     /// root CID itself plus every chunk CID its manifest references.
     /// Idempotent: pinning an already-pinned root just overwrites its entry.
+    /// The entry counts as unsaved until `mark_saved`.
     pub fn pin(&mut self, root_cid: &str, cids: Vec<String>) {
         self.roots.insert(root_cid.to_string(), cids);
+        self.unsaved.insert(root_cid.to_string());
+    }
+
+    /// Whether `root_cid` is pinned and its entry is known to be in the `MetaStore`.
+    pub fn is_saved(&self, root_cid: &str) -> bool {
+        self.is_pinned(root_cid) && !self.unsaved.contains(root_cid)
+    }
+
+    /// Records that `written` is now in the `MetaStore`. Pins added after that snapshot was
+    /// taken stay unsaved.
+    pub fn mark_saved(&mut self, written: &Self) {
+        self.unsaved.retain(|root| !written.is_pinned(root));
+    }
+
+    /// Records that the stored entry of `root_cid` can no longer be relied on.
+    pub fn mark_unsaved(&mut self, root_cid: &str) {
+        if self.is_pinned(root_cid) {
+            self.unsaved.insert(root_cid.to_string());
+        }
     }
 
     /// Removes `root_cid`'s pin entry. Idempotent: unpinning a root with no
     /// entry (never pinned, or already unpinned) is a no-op.
     pub fn unpin(&mut self, root_cid: &str) {
         self.roots.remove(root_cid);
+        self.unsaved.remove(root_cid);
     }
 
     /// The eviction-protected set: the union of every pinned root's

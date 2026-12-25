@@ -6,15 +6,16 @@ Browser peers use WebRTC. Native peers can also negotiate ICE+QUIC. Nostr relays
 
 ## Install
 
-- npm: `npm install --save-exact @tik-choco/mistlib@0.8.0-beta.9` installs the version the examples use. The `latest` dist-tag is the newest stable release and `beta` the newest beta.
-- CDN: import `https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.9/mistlib_wasm.js` in a browser module and await its default export before calling the Wasm API.
+- npm: `npm install --save-exact @tik-choco/mistlib@0.8.0-beta.10` installs the version the examples use. The `latest` dist-tag is the newest stable release and `beta` the newest beta.
+- CDN: import `https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.10/mistlib_wasm.js` in a browser module and await its default export before calling the Wasm API.
 - Rust: clone the repository and check out a release tag. Build the native library with `cargo build --release -p mistlib-native` from that checkout. For a Cargo path dependency on `mistlib-native`, apply the checkout’s vendored `[patch.crates-io]` entries in your own workspace root, with paths adjusted to the checkout. Engines can also use the C ABI from a prebuilt release.
 
 ## Main API
 
 - `init_with_config(id, json)` initializes a node. Use a distinct ID per peer and matching discovery settings.
+- Wasm `set_node_identity(publicKey, sign)` returns the node ID bound to an Ed25519 key. Call it before `init_with_config` with that ID. `sign(message)` returns the 64-byte signature or a Promise of it.
 - Wasm `join_room_async(room)` and `leave_room(room)` manage room membership.
-- `register_event_callback(fn)` receives peer and room events. The Wasm callback receives `(event, fromId, payload, roomId)`. `MistEvent.Raw` carries message bytes.
+- `register_event_callback(fn)` receives peer and room events. The Wasm callback receives `(event, fromId, payload, roomId, via, senderAuth)`. `MistEvent.Raw` carries message bytes. Never authorize anything with `fromId` unless `senderAuth` is `1`, which means a direct message from a key-bound node ID. `via` is the neighbour that delivered the message.
 - Wasm `send_message_in_room(room, target, bytes, delivery)` sends to a peer or broadcasts within the room when `target` is empty. Prefer room-scoped calls for multi-room apps.
 - `update_position(x, y, z)` updates the overlay's area-of-interest position. Exchange game state separately with messages. `storage_add` and `storage_get` handle content-addressed blobs.
 

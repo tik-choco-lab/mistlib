@@ -22,6 +22,47 @@ fn send_message_envelope(action: &OverlayAction) -> OverlayEnvelope {
 }
 
 #[test]
+fn malformed_density_heartbeat_is_ignored() {
+    let (exchanger, ds, _) = make_exchanger("local");
+    let config = test_config();
+    let utils = SpatialDensityUtils::new(config.dnve.density_resolution as usize);
+    let layers = config.dnve.distance_layers as usize;
+    let valid = utils.create_spatial_density(pos(5.0, 0.0, 0.0), &[], layers, 0.0);
+
+    let mut short = valid.clone();
+    short.density_map.truncate(1);
+    let mut no_map = valid.clone();
+    no_map.density_map.clear();
+    let mut too_many_directions = valid.clone();
+    too_many_directions.dir_count = u8::MAX;
+    too_many_directions.density_map = vec![0.0; u8::MAX as usize * layers];
+    let mut too_many_layers = valid.clone();
+    too_many_layers.layer_count += 1;
+    too_many_layers.density_map =
+        vec![0.0; valid.dir_count as usize * too_many_layers.layer_count as usize];
+    let mut nan = valid.clone();
+    nan.density_map[0] = f32::NAN;
+    let mut far = valid.clone();
+    far.position.x = f32::INFINITY;
+
+    for bad in [
+        short,
+        no_map,
+        too_many_directions,
+        too_many_layers,
+        nan,
+        far,
+    ] {
+        exchanger.handle_heartbeat(node("evil"), &bincode::serialize(&bad).unwrap());
+        assert!(ds.lock().unwrap().density_peers.is_empty(), "{bad:?}");
+    }
+    exchanger.handle_heartbeat(node("peer-a"), &bincode::serialize(&valid).unwrap());
+    assert_eq!(ds.lock().unwrap().density_peers.len(), 1);
+    // Merging indexes the stored maps; it used to panic and poison the lock.
+    exchanger.update_and_send_heartbeat(&config, web_time::Instant::now(), &[node("peer-a")]);
+}
+
+#[test]
 fn exchanger_handle_heartbeat_updates_data_store() {
     let (exchanger, ds, _) = make_exchanger("local");
     let config = test_config();

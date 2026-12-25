@@ -511,3 +511,124 @@ mod join_state_tests {
         clear_join_pending(room);
     }
 }
+
+mod message_event_tests {
+    use crate::app::events::WasmEngineEventHandler;
+    use crate::app::register_event_callback;
+    use mistlib_core::engine::{EngineEvent, EngineEventHandler};
+    use mistlib_core::events::{SENDER_AUTHENTICATED, SENDER_UNVERIFIED};
+    use mistlib_core::types::NodeId;
+    use std::{cell::RefCell, rc::Rc};
+    use wasm_bindgen::prelude::*;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test(async)]
+    async fn messages_pass_the_neighbour_and_an_unverified_sender() {
+        type Args = (u32, String, Vec<u8>, String, String, u32);
+        let seen: Rc<RefCell<Vec<Args>>> = Rc::default();
+        let captured = seen.clone();
+        let callback =
+            Closure::<dyn FnMut(u32, String, js_sys::Uint8Array, String, String, u32)>::new(
+                move |code, from, data: js_sys::Uint8Array, room, via, auth| {
+                    let args = (code, from, data.to_vec(), room, via, auth);
+                    captured.borrow_mut().push(args);
+                },
+            );
+        register_event_callback(callback.as_ref().unchecked_ref());
+        let handler = WasmEngineEventHandler::new("room".into());
+        let (from, via) = (NodeId("claimed".into()), NodeId("neighbour".into()));
+        handler.on_message(
+            EngineEvent::RawMessage(from.clone(), b"hello".to_vec().into()),
+            &via,
+        );
+        handler.on_event(EngineEvent::AoiEntered(from));
+        let bound = NodeId(format!("k1{}", "a".repeat(32)));
+        for hop in [&bound, &via] {
+            let raw = EngineEvent::RawMessage(bound.clone(), b"bound".to_vec().into());
+            handler.on_message(raw, hop);
+        }
+        for _ in 0..2 {
+            let turn = js_sys::Promise::resolve(&JsValue::NULL);
+            wasm_bindgen_futures::JsFuture::from(turn).await.unwrap();
+        }
+        register_event_callback(&js_sys::Function::new_no_args(""));
+        let entered = mistlib_core::events::EVENT_AOI_ENTERED;
+        // Only a key-bound sender that is itself the neighbour is verified.
+        let auth: Vec<_> = seen.borrow_mut().drain(2..).map(|args| args.5).collect();
+        assert_eq!(auth, [SENDER_AUTHENTICATED, SENDER_UNVERIFIED]);
+        assert_eq!(
+            *seen.borrow(),
+            [
+                (
+                    mistlib_core::events::EVENT_RAW,
+                    "claimed".into(),
+                    b"hello".to_vec(),
+                    "room".into(),
+                    "neighbour".into(),
+                    SENDER_UNVERIFIED
+                ),
+                (
+                    entered,
+                    "claimed".into(),
+                    b"entered".to_vec(),
+                    "room".into(),
+                    "".into(),
+                    SENDER_UNVERIFIED
+                ),
+            ]
+        );
+    }
+}
+
+pub(crate) mod node_identity_tests {
+    use crate::app::{clear_node_identity, node_identity, set_node_identity};
+    use mistlib_core::node_identity::{check_local_identity, NodeIdentity};
+    use mistlib_core::types::NodeId;
+    use std::sync::Arc;
+    use wasm_bindgen::prelude::*;
+    use wasm_bindgen_futures::JsFuture;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen(inline_js = "
+export async function dummyNodeKey() {
+  const { subtle } = globalThis.crypto;
+  const pair = await subtle.generateKey('Ed25519', false, ['sign', 'verify']);
+  const raw = new Uint8Array(await subtle.exportKey('raw', pair.publicKey));
+  return [raw, message => subtle.sign('Ed25519', pair.privateKey, message)];
+}
+")]
+    extern "C" {
+        #[wasm_bindgen(js_name = dummyNodeKey)]
+        fn dummy_node_key() -> js_sys::Promise;
+    }
+
+    /// Sets a fresh key as this node's and returns it.
+    pub(crate) async fn set_dummy_identity() -> Arc<NodeIdentity> {
+        let key: js_sys::Array = JsFuture::from(dummy_node_key()).await.unwrap().into();
+        let public_key = js_sys::Uint8Array::new(&key.get(0)).to_vec();
+        set_node_identity(&public_key, &key.get(1).into()).unwrap();
+        node_identity().unwrap()
+    }
+
+    #[wasm_bindgen_test(async)]
+    async fn a_non_extractable_webcrypto_key_can_vouch_for_the_node() {
+        let key: js_sys::Array = JsFuture::from(dummy_node_key()).await.unwrap().into();
+        let public_key = js_sys::Uint8Array::new(&key.get(0)).to_vec();
+        let sign: js_sys::Function = key.get(1).into();
+        let id = NodeId(set_node_identity(&public_key, &sign).unwrap());
+        let identity = node_identity().unwrap();
+        check_local_identity(&id, Some(&identity)).unwrap();
+        let proof = identity.prove(b"statement").await.unwrap();
+        assert!(proof.proves(&id, b"statement"));
+
+        // A signer that returns something else is an error, not a bad proof.
+        for body in ["return 'x'", "return new Uint8Array(64)", "throw 1"] {
+            let sign = js_sys::Function::new_with_args("message", body);
+            set_node_identity(&public_key, &sign).unwrap();
+            assert!(node_identity().unwrap().prove(b"x").await.is_err());
+        }
+        assert!(set_node_identity(&public_key[1..], &sign).is_err());
+        clear_node_identity();
+        assert!(node_identity().is_none());
+    }
+}

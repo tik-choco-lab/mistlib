@@ -56,6 +56,33 @@ pub struct StorageEngine<B: BlockStore, P: PeerResolver> {
     // write) so concurrent pin/unpin calls can't clobber each other's
     // updates -- see `ensure_pin_registry_loaded`/`persist_pin_registry`.
     pin_registry_io: tokio::sync::Mutex<()>,
+    // Held while a block is evicted, so that `add_pinned` can wait for a deletion that
+    // started before it protected the block. See `evict`.
+    eviction_io: tokio::sync::Mutex<()>,
+}
+
+/// Keeps the blocks of an unfinished `add_pinned` from being evicted. Dropping it, including
+/// when the add fails or is cancelled, leaves only the protection of the pin registry.
+struct PinningBlocks<'a> {
+    manager: &'a Mutex<StorageManager>,
+    cids: Vec<String>,
+}
+
+impl PinningBlocks<'_> {
+    fn protect(&mut self, cid: &str) {
+        self.manager.lock().unwrap().begin_pinning(cid);
+        self.cids.push(cid.to_string());
+    }
+}
+
+impl Drop for PinningBlocks<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut manager) = self.manager.lock() {
+            for cid in &self.cids {
+                manager.end_pinning(cid);
+            }
+        }
+    }
 }
 
 impl<B: BlockStore, P: PeerResolver> StorageEngine<B, P> {
@@ -96,6 +123,7 @@ impl<B: BlockStore, P: PeerResolver> StorageEngine<B, P> {
             pin_registry: Mutex::new(PinRegistry::new()),
             pin_registry_loaded: AtomicBool::new(false),
             pin_registry_io: tokio::sync::Mutex::new(()),
+            eviction_io: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -144,7 +172,7 @@ impl<B: BlockStore, P: PeerResolver> StorageEngine<B, P> {
         data: &[u8],
         position: Option<Vector3>,
     ) -> Result<String> {
-        let (root_cid, _chunk_cids) = self.add_at_inner(name, data, position).await?;
+        let (root_cid, _chunk_cids) = self.add_at_inner(name, data, position, None).await?;
         Ok(root_cid)
     }
 
@@ -152,11 +180,15 @@ impl<B: BlockStore, P: PeerResolver> StorageEngine<B, P> {
     /// both the root CID and the full chunk CID list so `add_pinned` can
     /// register the pin registry entry without re-deriving or re-fetching
     /// anything: the chunk list is already in hand the moment this returns.
+    ///
+    /// With `pinning`, every block is protected before it is written, so the
+    /// capacity checks in here cannot evict the file being added.
     async fn add_at_inner(
         &self,
         name: &str,
         data: &[u8],
         position: Option<Vector3>,
+        mut pinning: Option<&mut PinningBlocks<'_>>,
     ) -> Result<(String, Vec<String>)> {
         debug!("StorageEngine::add: name={}, size={}", name, data.len());
         let position = match position {
@@ -185,6 +217,9 @@ impl<B: BlockStore, P: PeerResolver> StorageEngine<B, P> {
         for chunk in data.chunks(CHUNK_SIZE) {
             let cid = self.store.compute_cid(chunk, MULTICODEC_RAW).await?;
             chunk_cids.push(cid.clone());
+            if let Some(pinning) = pinning.as_deref_mut() {
+                self.protect_before_write(pinning, &cid).await;
+            }
 
             writes.push(async move {
                 let len = chunk.len() as u64;
@@ -227,6 +262,9 @@ impl<B: BlockStore, P: PeerResolver> StorageEngine<B, P> {
             .compute_cid(&manifest_bytes, MULTICODEC_DAG_CBOR)
             .await?;
 
+        if let Some(pinning) = pinning {
+            self.protect_before_write(pinning, &root_cid).await;
+        }
         self.store.store_block(&root_cid, &manifest_bytes).await?;
         {
             let mut mgr = self.manager.lock().unwrap();
@@ -264,7 +302,11 @@ impl<B: BlockStore, P: PeerResolver> StorageEngine<B, P> {
         let mut pending: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
         let mut futures = FuturesUnordered::new();
         let mut next_index = 0usize;
-        let mut result = Vec::with_capacity(manifest.size as usize);
+        // Only a hint: `size` comes from whoever made the manifest, so it must neither exceed
+        // what the chunks can hold nor abort when the reservation fails.
+        let mut result = Vec::new();
+        let max_len = manifest.chunks.len().saturating_mul(CHUNK_SIZE);
+        let _ = result.try_reserve_exact(manifest.size.min(max_len as u64) as usize);
 
         let drain =
             |result: &mut Vec<u8>, pending: &mut BTreeMap<usize, Vec<u8>>, next: &mut usize| {
@@ -342,10 +384,7 @@ impl<B: BlockStore, P: PeerResolver> StorageEngine<B, P> {
             }
         };
         for cid in victims {
-            info!("StorageEngine: Evicting {}", cid);
-            self.store.delete_block(&cid).await?;
-            let mut mgr = self.manager.lock().unwrap();
-            mgr.untrack_block(&cid);
+            self.evict(&cid).await?;
         }
 
         // Pinned blocks (SPEC-18) are excluded from `victims` above, so once
@@ -364,6 +403,26 @@ impl<B: BlockStore, P: PeerResolver> StorageEngine<B, P> {
             );
         }
         Ok(())
+    }
+
+    /// Deletes a victim unless it became protected after it was selected. Returns whether it
+    /// was deleted.
+    async fn evict(&self, cid: &str) -> Result<bool> {
+        let _guard = self.eviction_io.lock().await;
+        if self.manager.lock().unwrap().is_protected(cid) {
+            return Ok(false);
+        }
+        info!("StorageEngine: Evicting {}", cid);
+        self.store.delete_block(cid).await?;
+        self.manager.lock().unwrap().untrack_block(cid);
+        Ok(true)
+    }
+
+    /// Once this returns, no eviction can remove `cid`: later ones see the protection, and one
+    /// already deleting an older copy has finished.
+    async fn protect_before_write(&self, pinning: &mut PinningBlocks<'_>, cid: &str) {
+        pinning.protect(cid);
+        drop(self.eviction_io.lock().await);
     }
 
     /// Runs one decay sweep: probabilistically deletes spatially-tagged
@@ -407,11 +466,9 @@ impl<B: BlockStore, P: PeerResolver> StorageEngine<B, P> {
 
         let mut evicted = 0;
         for cid in victims {
-            match self.store.delete_block(&cid).await {
-                Ok(()) => {
-                    self.manager.lock().unwrap().untrack_block(&cid);
-                    evicted += 1;
-                }
+            match self.evict(&cid).await {
+                Ok(true) => evicted += 1,
+                Ok(false) => {}
                 Err(e) => {
                     warn!("StorageEngine: decay sweep failed to delete {}: {}", cid, e);
                 }
@@ -425,8 +482,12 @@ impl<B: BlockStore, P: PeerResolver> StorageEngine<B, P> {
     /// `unpin`. Resolves the manifest locally first, falling back to peers
     /// (`resolve_or_fetch`) like `get` does -- an unresolvable root can't be
     /// pinned, since promising to protect something that doesn't exist
-    /// would be a lie. Idempotent: pinning an already-pinned root succeeds
-    /// without re-resolving anything.
+    /// would be a lie. Idempotent: pinning a root whose pin is already saved
+    /// succeeds without re-resolving anything.
+    ///
+    /// Success means the pin is saved. If saving fails, this process keeps
+    /// protecting the root and returns the error; calling `pin` again retries
+    /// the save.
     ///
     /// Requires a `MetaStore` (`with_meta_store`): pin state that can't
     /// survive a restart isn't a promise this method is willing to make.
@@ -436,7 +497,8 @@ impl<B: BlockStore, P: PeerResolver> StorageEngine<B, P> {
         })?;
         self.ensure_pin_registry_loaded().await?;
 
-        if self.pin_registry.lock().unwrap().is_pinned(root_cid) {
+        // Not `is_pinned`: an earlier save may have failed, or may still be running.
+        if self.pin_registry.lock().unwrap().is_saved(root_cid) {
             return Ok(());
         }
 
@@ -451,12 +513,13 @@ impl<B: BlockStore, P: PeerResolver> StorageEngine<B, P> {
         // MetaStore write below fails, this process still won't evict what
         // it just promised to pin (fail toward over-protecting, not
         // under-protecting). The caller does see the error and can retry.
-        let pinned_cids = {
-            let mut registry = self.pin_registry.lock().unwrap();
-            registry.pin(root_cid, cids);
-            registry.pinned_cids()
-        };
-        self.manager.lock().unwrap().set_pinned(pinned_cids);
+        self.update_pins(|registry| registry.pin(root_cid, cids));
+
+        // A manifest fetched while pinned data already fills the capacity can be evicted
+        // before the line above protects it. Pins win over the limit, so put it back.
+        if self.store.load_block(root_cid).await?.is_none() {
+            self.store_and_track(root_cid, &manifest_bytes).await?;
+        }
         self.persist_pin_registry(&meta).await
     }
 
@@ -479,19 +542,27 @@ impl<B: BlockStore, P: PeerResolver> StorageEngine<B, P> {
         // durably record (the opposite ordering from `pin`, for the same
         // fail-safe reason -- removing protection is the risky direction
         // here).
-        let bytes = {
-            let mut registry = self.pin_registry.lock().unwrap();
-            registry.unpin(root_cid);
-            registry.to_json()?
-        };
+        //
+        // The lock covers the snapshot and the write, as in `persist_pin_registry`: a
+        // concurrent pin must not be overwritten by an older snapshot.
+        let _guard = self.pin_registry_io.lock().await;
+        let mut snapshot = self.pin_registry.lock().unwrap().clone();
+        snapshot.unpin(root_cid);
+        let bytes = snapshot.to_json()?;
+        // A failed write may still have reached the disk, so until this one succeeds the pin
+        // is no longer known to be saved, and a later `pin` has to write it again.
+        self.pin_registry.lock().unwrap().mark_unsaved(root_cid);
         meta.set(PIN_REGISTRY_META_KEY, &bytes).await?;
-
-        let pinned_cids = self.pin_registry.lock().unwrap().pinned_cids();
-        self.manager.lock().unwrap().set_pinned(pinned_cids);
+        // Not `= snapshot`: a pin may have been added in memory during the write.
+        self.update_pins(|registry| {
+            registry.mark_saved(&snapshot);
+            registry.unpin(root_cid);
+        });
         Ok(())
     }
 
-    /// Whether `root_cid` is currently pinned (SPEC-18). Never fails: absent
+    /// Whether `root_cid` is currently pinned (SPEC-18), including a pin that
+    /// `pin` could not save: it protects this process only. Never fails: absent
     /// a `MetaStore`, or if the persisted registry turns out to be
     /// unreadable, this reports `false` rather than propagating an error a
     /// caller can't easily act on -- see `ensure_pin_registry_loaded`.
@@ -511,6 +582,10 @@ impl<B: BlockStore, P: PeerResolver> StorageEngine<B, P> {
     /// returns -- so no caller ever observes a root CID that isn't already
     /// protected.
     ///
+    /// Pins win over the capacity limit, so this succeeds even if the file does not fit; other
+    /// unpinned blocks are evicted instead. If writing the file fails, nothing new is pinned,
+    /// and what was already written becomes evictable like any other block.
+    ///
     /// Requires a `MetaStore`, like `pin`; checked up front so a doomed call
     /// fails before writing any data.
     pub async fn add_pinned(&self, name: &str, data: &[u8]) -> Result<String> {
@@ -521,15 +596,29 @@ impl<B: BlockStore, P: PeerResolver> StorageEngine<B, P> {
         })?;
         self.ensure_pin_registry_loaded().await?;
 
-        let (root_cid, mut cids) = self.add_at_inner(name, data, None).await?;
+        let mut pinning = PinningBlocks {
+            manager: &self.manager,
+            cids: Vec::new(),
+        };
+        let added = self
+            .add_at_inner(name, data, None, Some(&mut pinning))
+            .await;
+        let (root_cid, mut cids) = match added {
+            Ok(added) => added,
+            Err(e) => {
+                // The part already written was exempt from the limit until now.
+                drop(pinning);
+                if let Err(cleanup) = self.enforce_capacity_limit().await {
+                    warn!("StorageEngine: eviction after a failed add_pinned failed: {cleanup}");
+                }
+                return Err(e);
+            }
+        };
         cids.push(root_cid.clone());
 
-        let pinned_cids = {
-            let mut registry = self.pin_registry.lock().unwrap();
-            registry.pin(&root_cid, cids);
-            registry.pinned_cids()
-        };
-        self.manager.lock().unwrap().set_pinned(pinned_cids);
+        // The registry takes over the protection before `pinning` gives it up.
+        self.update_pins(|registry| registry.pin(&root_cid, cids));
+        drop(pinning);
         self.persist_pin_registry(&meta).await?;
         Ok(root_cid)
     }
@@ -560,12 +649,21 @@ impl<B: BlockStore, P: PeerResolver> StorageEngine<B, P> {
         }
         if let Some(bytes) = meta.get(PIN_REGISTRY_META_KEY).await? {
             let registry = PinRegistry::from_json(&bytes)?;
-            let pinned_cids = registry.pinned_cids();
-            *self.pin_registry.lock().unwrap() = registry;
-            self.manager.lock().unwrap().set_pinned(pinned_cids);
+            self.update_pins(|current| *current = registry);
         }
         self.pin_registry_loaded.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Changes the in-memory registry and the eviction protection derived from it as one
+    /// step, so that concurrent changes cannot apply an older protected set last.
+    fn update_pins(&self, change: impl FnOnce(&mut PinRegistry)) {
+        let mut registry = self.pin_registry.lock().unwrap();
+        change(&mut registry);
+        self.manager
+            .lock()
+            .unwrap()
+            .set_pinned(registry.pinned_cids());
     }
 
     async fn persist_pin_registry(&self, meta: &Arc<dyn MetaStore>) -> Result<()> {
@@ -573,8 +671,11 @@ impl<B: BlockStore, P: PeerResolver> StorageEngine<B, P> {
         // concurrent persists can't land in reversed order and roll the
         // stored registry back to a stale snapshot.
         let _guard = self.pin_registry_io.lock().await;
-        let bytes = self.pin_registry.lock().unwrap().to_json()?;
-        meta.set(PIN_REGISTRY_META_KEY, &bytes).await
+        let snapshot = self.pin_registry.lock().unwrap().clone();
+        meta.set(PIN_REGISTRY_META_KEY, &snapshot.to_json()?)
+            .await?;
+        self.pin_registry.lock().unwrap().mark_saved(&snapshot);
+        Ok(())
     }
 
     async fn resolve_positions_for_eviction(&self) -> Vec<Vector3> {
@@ -611,14 +712,22 @@ impl<B: BlockStore, P: PeerResolver> StorageEngine<B, P> {
             warn!("StorageEngine: Hash mismatch for {}", cid);
             return Err(MistError::Internal("Hash mismatch".into()));
         }
-        let position = self.resolve_auto_position().await;
-        {
-            let mut mgr = self.manager.lock().unwrap();
-            mgr.track_block(cid, data.len() as u64, position);
-        }
+        self.store_and_track(cid, &data).await?;
         self.enforce_capacity_limit().await?;
-        self.store.store_block(cid, &data).await?;
         Ok(data)
+    }
+
+    /// Writes a block and only then makes it an eviction candidate (see `add_at_inner`).
+    /// Tracked first, it could be evicted before the write, which would leave it on disk
+    /// without counting towards the capacity.
+    async fn store_and_track(&self, cid: &str, data: &[u8]) -> Result<()> {
+        let position = self.resolve_auto_position().await;
+        self.store.store_block(cid, data).await?;
+        self.manager
+            .lock()
+            .unwrap()
+            .track_block(cid, data.len() as u64, position);
+        Ok(())
     }
 }
 

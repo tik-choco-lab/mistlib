@@ -7,7 +7,7 @@ description: Add MistLib peer-to-peer networking (WebRTC with Nostr relay discov
 
 MistLib connects browsers, Unity and native apps peer to peer. Peers find each other through
 Nostr relays, so there is no signaling or game server to run. This skill describes the release
-documented in this repository, **mistlib v0.8.0-beta.9**. The facts below come from
+documented in this repository, **mistlib v0.8.0-beta.10**. The facts below come from
 [COMPATIBILITY.md](../../COMPATIBILITY.md); when they disagree with something you remember, trust
 that file, and tell the user which file you used.
 
@@ -31,11 +31,11 @@ stable line, which does not talk to the tutorial or the demos.
 
 | The user wants to | Use | Engine |
 | --- | --- | --- |
-| Try MistLib, or start a browser app | The [five-minute tutorial](../../README.md#five-minute-tutorial), then `npm install --save-exact @tik-choco/mistlib@0.8.0-beta.9` or the jsDelivr URL `https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.9/mistlib_wasm.js` | This release |
+| Try MistLib, or start a browser app | The [five-minute tutorial](../../README.md#five-minute-tutorial), then `npm install --save-exact @tik-choco/mistlib@0.8.0-beta.10` or the jsDelivr URL `https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.10/mistlib_wasm.js` | This release |
 | Use the JavaScript wrapper | `@tik-choco/mistlib-web@0.3.1-beta.7`, installed with `--save-exact` together with the engine version that COMPATIBILITY.md lists for it | 0.8.0-beta.6 |
 | **Use Unity (recommended Unity path)**, including any app that talks to browsers, the hosted demos or Python | The Unity wrapper in [mistlib-examples](https://github.com/tik-choco-lab/mistlib-examples) (`wrappers/unity`, C# API `MistLib.MistEngine`), with the engine from `just fetch 0.8.0-beta.6`. Follow [references/unity.md](references/unity.md) | 0.8.0-beta.6 |
 | Ship a Unity desktop app where **every** peer is Unity or native 0.7.1, installed from a Git URL with the engine bundled | [mistlib-unity](https://github.com/tik-choco-lab/mistlib-unity) `0.7.1` (UPM tag `v0.7.1`, C# API `TikChoco.MistLib.MistClient` and `MistRuntimeHost`) | 0.7.1 |
-| Embed MistLib in C, C++ or another engine | The native libraries of the [release for this version](https://github.com/tik-choco-lab/mistlib/releases/tag/v0.8.0-beta.9) and the [Native C ABI](../../README.md#native-c-abi) | This release |
+| Embed MistLib in C, C++ or another engine | The native libraries of the [release for this version](https://github.com/tik-choco-lab/mistlib/releases/tag/v0.8.0-beta.10) and the [Native C ABI](../../README.md#native-c-abi) | This release |
 
 Unity rules:
 

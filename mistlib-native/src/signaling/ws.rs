@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::time::Instant;
-use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
+use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_util::sync::CancellationToken;
 
 /// Interval between keepalive `Ping` frames sent on the signaling websocket.
@@ -134,8 +134,8 @@ impl WebSocketSupervisor {
 
         loop {
             tracing::info!("WebSocketSignaler: connecting to {}", self.url);
-            let ws_stream = match connect_async(&self.url).await {
-                Ok((stream, _)) => stream,
+            let ws_stream = match crate::proxy::connect_websocket(&self.url).await {
+                Ok(stream) => stream,
                 Err(err) => {
                     let err = crate::error::MistError::Network(err.to_string());
                     if let Some(tx) = initial_tx.take() {

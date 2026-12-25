@@ -23,12 +23,15 @@
 use crate::app::{Session, WasmEngineEventHandler};
 use crate::layers::wasm_l1::WasmL1Transport;
 use crate::signaling::{WasmBootstrapSignaler, WasmNostrSignaler, WasmWebSocketSignaler};
+use crate::transport::direct_links::DirectLinks;
+use crate::transport::local_link::LocalLink;
 use crate::transport::peer_relay::RelayedTransport;
 use crate::transport::webrtc::WasmWebRtcTransport;
 use async_trait::async_trait;
 use mistlib_core::config::{Config, SignalingMode};
 use mistlib_core::engine::{MistEngine, RunningContext};
 use mistlib_core::layers::L0Engine;
+use mistlib_core::node_identity::{check_local_identity, NodeIdentity};
 use mistlib_core::overlay::OverlayRouter;
 use mistlib_core::signaling::{
     MessageContent, RoutedSignaler, RoutedSignalingHandler, Signaler, SignalingHandler,
@@ -354,6 +357,7 @@ pub(crate) async fn run_leave(
 fn teardown_session(session: &Session) {
     if let Some(relayed) = &session.relayed {
         relayed.relay().close();
+        relayed.links().close();
     }
     session.webrtc.close_all_peer_connections();
     session.engine.leave_room();
@@ -367,6 +371,7 @@ async fn teardown_session_and_wait(session: &Session) {
             // Let the sealed goodbyes leave before their links close.
             gloo_timers::future::TimeoutFuture::new(50).await;
         }
+        relayed.links().close();
     }
     session.webrtc.close_all_peer_connections();
     session.engine.leave_room_and_wait().await;
@@ -381,6 +386,9 @@ async fn build_session(
     local_id: NodeId,
     config: Config,
 ) -> Result<Session, JsValue> {
+    let node_identity = crate::app::node_identity();
+    check_local_identity(&local_id, node_identity.as_deref())
+        .map_err(|error| JsValue::from_str(&error.to_string()))?;
     let engine = MistEngine::new(Arc::new(crate::runtime::WasmRuntime));
     *engine.self_id.lock().unwrap() = local_id.clone();
     *engine.config.lock().unwrap() = config.clone();
@@ -399,6 +407,7 @@ async fn build_session(
         &local_id,
         &config.signaling_url,
         router.nd().map(|nd| nd.protocol_features()),
+        node_identity.clone(),
     );
     let router_arc = Arc::new(router);
 
@@ -441,10 +450,13 @@ async fn build_session(
         action_handler: action_handler.clone(),
     });
 
-    let routed_signaler = Arc::new(RoutedSignaler::new(
-        signaler.clone() as Arc<dyn Signaler>,
-        overlay_transport.clone(),
-    ));
+    let routed_signaler = Arc::new(
+        RoutedSignaler::new(
+            signaler.clone() as Arc<dyn Signaler>,
+            overlay_transport.clone(),
+        )
+        .with_node_identity(room_id.clone(), local_id.clone(), node_identity),
+    );
     let webrtc = Arc::new(WasmWebRtcTransport::new(
         routed_signaler.clone() as Arc<dyn Signaler>,
         local_id.clone(),
@@ -459,28 +471,29 @@ async fn build_session(
         config.webrtc.defer_connection_watchdog_until_negotiated,
         config.webrtc.buffer_early_ice_candidates,
     );
-    let ws_signaling_handler = Arc::new(RoutedSignalingHandler::new(
-        routed_signaler.clone(),
-        webrtc.clone() as Arc<dyn SignalingHandler>,
-        SignalingRoute::WebSocket,
-    ));
-    let p2p_signaling_handler = Arc::new(RoutedSignalingHandler::new(
-        routed_signaler.clone(),
-        webrtc.clone() as Arc<dyn SignalingHandler>,
-        SignalingRoute::Overlay,
-    ));
-
     let l1 = Arc::new(WasmL1Transport::new(
         overlay_transport.clone() as Arc<dyn mistlib_core::transport::Transport>,
         engine.node_store.clone(),
         local_id.clone(),
     ));
 
-    // WebSocket signaling has no per-peer keys, so circuits could never open.
-    let relayed = (config.peer_relay.enabled && config.signaling.mode != SignalingMode::WebSocket)
-        .then(|| {
+    // Both need per-peer keys, which WebSocket signaling does not have.
+    let has_peer_keys = config.signaling.mode != SignalingMode::WebSocket;
+    let links = Arc::new(DirectLinks {
+        webrtc: webrtc.clone(),
+        local: LocalLink::new(
+            webrtc.clone(),
+            routed_signaler.clone() as Arc<dyn Signaler>,
+            &config,
+            local_id.clone(),
+            room_id.clone(),
+        )
+        .filter(|_| has_peer_keys),
+    });
+    let relayed =
+        (has_peer_keys && (config.peer_relay.enabled || links.local.is_some())).then(|| {
             Arc::new(RelayedTransport::new(
-                webrtc.clone(),
+                links.clone(),
                 routed_signaler.clone() as Arc<dyn Signaler>,
                 &config,
                 local_id.clone(),
@@ -494,6 +507,21 @@ async fn build_session(
             .unwrap()
             .set_sealed_peers(relayed.relay().sealed_peers());
     }
+    let direct_handler: Arc<dyn SignalingHandler> = match &relayed {
+        Some(relayed) => relayed.clone(),
+        None => links.clone(),
+    };
+    let ws_signaling_handler = Arc::new(RoutedSignalingHandler::new(
+        routed_signaler.clone(),
+        direct_handler.clone(),
+        SignalingRoute::WebSocket,
+    ));
+    let p2p_signaling_handler = Arc::new(RoutedSignalingHandler::new(
+        routed_signaler.clone(),
+        direct_handler,
+        SignalingRoute::Overlay,
+    ));
+
     let network_transport: Arc<dyn mistlib_core::transport::Transport> = match &relayed {
         Some(relayed) => relayed.clone(),
         None => webrtc.clone(),
@@ -562,6 +590,7 @@ fn build_bootstrap_signaler(
     local_id: &NodeId,
     signaling_url: &str,
     nd_features: Option<[String; 2]>,
+    node_identity: Option<Arc<NodeIdentity>>,
 ) -> Arc<WasmBootstrapSignaler> {
     match config.signaling.mode {
         SignalingMode::WebSocket => Arc::new(WasmBootstrapSignaler::WebSocket(Arc::new(
@@ -576,6 +605,7 @@ fn build_bootstrap_signaler(
             Arc::new(WasmBootstrapSignaler::Nostr(Arc::new(
                 WasmNostrSignaler::new(local_id.clone(), nostr_config)
                     .with_nd_features(nd_features)
+                    .with_node_identity(node_identity)
                     .with_local_relay_preference(config.signaling.mode == SignalingMode::NostrAuto),
             )))
         }

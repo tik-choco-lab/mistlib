@@ -1542,3 +1542,511 @@ async fn get_concurrency_uses_config_and_clamps_to_one_through_64() {
         );
     }
 }
+
+/// `size` is written by whoever made the manifest, and the CID only proves the
+/// bytes are unchanged. It must never decide how much memory `get` reserves.
+#[test]
+fn get_does_not_trust_the_size_in_a_fetched_manifest() {
+    let chunk = b"small".to_vec();
+    let chunk_cid = compute_cid(&chunk, MULTICODEC_RAW);
+    for size in [u64::MAX, 1 << 62, 0] {
+        let manifest = serde_cbor::to_vec(&FileManifest {
+            name: "forged.bin".into(),
+            size,
+            chunks: vec![chunk_cid.clone()],
+        })
+        .unwrap();
+        let root = compute_cid(&manifest, MULTICODEC_DAG_CBOR);
+        let engine = StorageEngine::new(
+            MemBlockStore::new(),
+            CountingResolver::new(HashMap::from([
+                (root.clone(), manifest),
+                (chunk_cid.clone(), chunk.clone()),
+            ])),
+            1024 * 1024,
+            None,
+            SpatialPolicy::default(),
+        );
+        assert_eq!(block_on(engine.get(&root)).unwrap(), chunk);
+    }
+}
+
+/// With pinned data filling the capacity, a fetched block is the only eviction
+/// candidate. Evicting it before it was written left it on disk uncounted.
+#[test]
+fn fetched_blocks_do_not_escape_the_capacity_limit_when_pins_fill_it() {
+    block_on(async {
+        let remote = b"remote block".to_vec();
+        let cid = compute_cid(&remote, MULTICODEC_RAW);
+        let engine = StorageEngine::new(
+            MemBlockStore::new(),
+            CountingResolver::new(HashMap::from([(cid.clone(), remote.clone())])),
+            1,
+            None,
+            SpatialPolicy::default(),
+        )
+        .with_meta_store(Arc::new(MemMetaStore::new()));
+        // Pin before writing, so that the tiny capacity cannot evict the data.
+        engine.ensure_pin_registry_loaded().await.unwrap();
+        let pinned = compute_cid(b"pinned", MULTICODEC_RAW);
+        engine
+            .manager
+            .lock()
+            .unwrap()
+            .set_pinned([pinned.clone()].into());
+        engine.store.store_block(&pinned, b"pinned").await.unwrap();
+        engine.manager.lock().unwrap().track_block(&pinned, 6, None);
+
+        let fetched = engine.resolve_or_fetch(&cid, MULTICODEC_RAW).await;
+        assert_eq!(fetched.unwrap(), remote);
+
+        let on_disk: usize = engine
+            .store
+            .blocks
+            .lock()
+            .unwrap()
+            .values()
+            .map(Vec::len)
+            .sum();
+        assert_eq!(
+            on_disk as u64,
+            engine.manager.lock().unwrap().current_usage()
+        );
+        assert!(engine.store.blocks.lock().unwrap().contains_key(&pinned));
+    });
+}
+
+/// Pinning a root that has to be fetched keeps its manifest even when the
+/// capacity is already exceeded: pins win over the limit.
+#[test]
+fn pinning_a_remote_root_keeps_its_manifest_over_capacity() {
+    block_on(async {
+        let manifest = serde_cbor::to_vec(&FileManifest {
+            name: "remote.bin".into(),
+            size: 0,
+            chunks: Vec::new(),
+        })
+        .unwrap();
+        let root = compute_cid(&manifest, MULTICODEC_DAG_CBOR);
+        let engine = StorageEngine::new(
+            MemBlockStore::new(),
+            CountingResolver::new(HashMap::from([(root.clone(), manifest.clone())])),
+            1,
+            None,
+            SpatialPolicy::default(),
+        )
+        .with_meta_store(Arc::new(MemMetaStore::new()));
+        engine.pin(&root).await.unwrap();
+        assert_eq!(
+            engine.store.load_block(&root).await.unwrap(),
+            Some(manifest.clone())
+        );
+        let usage = engine.manager.lock().unwrap().current_usage();
+        assert_eq!(usage, manifest.len() as u64);
+    });
+}
+
+/// Commits the first write only after yielding, like a backend whose earlier
+/// write is slower than a later one. Can also be told to reject writes.
+struct SlowFirstSetMetaStore {
+    inner: Arc<MemMetaStore>,
+    slow: AtomicBool,
+    failing: AtomicBool,
+    fail_after_write: AtomicBool,
+}
+
+#[async_trait]
+impl MetaStore for SlowFirstSetMetaStore {
+    async fn set(&self, key: &str, data: &[u8]) -> Result<()> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(MistError::Internal("disk full".into()));
+        }
+        if self.slow.swap(false, Ordering::SeqCst) {
+            for _ in 0..64 {
+                YieldOnce(false).await;
+            }
+        }
+        self.inner.set(key, data).await?;
+        if self.fail_after_write.load(Ordering::SeqCst) {
+            return Err(MistError::Internal("sync failed".into()));
+        }
+        Ok(())
+    }
+    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        self.inner.get(key).await
+    }
+    async fn delete(&self, key: &str) -> Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+async fn engine_with_one_pin() -> (
+    StorageEngine<MemBlockStore, NullResolver>,
+    Arc<SlowFirstSetMetaStore>,
+    String,
+) {
+    let meta = Arc::new(SlowFirstSetMetaStore {
+        inner: Arc::new(MemMetaStore::new()),
+        slow: AtomicBool::new(false),
+        failing: AtomicBool::new(false),
+        fail_after_write: AtomicBool::new(false),
+    });
+    let engine = StorageEngine::new(
+        MemBlockStore::new(),
+        NullResolver,
+        10 * 1024 * 1024,
+        None,
+        SpatialPolicy::default(),
+    )
+    .with_meta_store(meta.clone());
+    let root = engine.add_pinned("old.bin", b"old").await.unwrap();
+    (engine, meta, root)
+}
+
+#[test]
+fn unpin_does_not_overwrite_a_concurrent_pin() {
+    block_on(async {
+        let (engine, meta, old) = engine_with_one_pin().await;
+        meta.slow.store(true, Ordering::SeqCst);
+        let (unpinned, new) =
+            futures::join!(engine.unpin(&old), engine.add_pinned("new.bin", b"new"));
+        unpinned.unwrap();
+        let new = new.unwrap();
+
+        let saved = meta
+            .inner
+            .get(PIN_REGISTRY_META_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        let saved = PinRegistry::from_json(&saved).unwrap();
+        assert!(saved.is_pinned(&new), "the new pin must survive a restart");
+        assert!(!saved.is_pinned(&old));
+        assert!(engine.is_pinned(&new).await);
+        assert!(!engine.is_pinned(&old).await);
+    });
+}
+
+#[test]
+fn failed_unpin_keeps_the_pin_until_a_retry_succeeds() {
+    block_on(async {
+        let (engine, meta, old) = engine_with_one_pin().await;
+        meta.failing.store(true, Ordering::SeqCst);
+        assert!(engine.unpin(&old).await.is_err());
+        meta.failing.store(false, Ordering::SeqCst);
+        assert!(engine.is_pinned(&old).await);
+
+        // Another pin recomputes the protected set from the registry.
+        engine.add_pinned("new.bin", b"new").await.unwrap();
+        // Push usage over the limit, so that every unprotected block is a candidate.
+        let candidates = || {
+            let mut manager = engine.manager.lock().unwrap();
+            manager.track_block("filler", 20 * 1024 * 1024, None);
+            manager.eviction_candidates()
+        };
+        assert!(!candidates().contains(&old));
+
+        engine.unpin(&old).await.unwrap();
+        assert!(!engine.is_pinned(&old).await);
+        assert!(candidates().contains(&old));
+    });
+}
+
+/// A second engine over the same blocks and metadata, as after a process restart.
+async fn restarted(
+    engine: &StorageEngine<MemBlockStore, NullResolver>,
+    meta: &SlowFirstSetMetaStore,
+) -> StorageEngine<MemBlockStore, NullResolver> {
+    let store = MemBlockStore::new();
+    let blocks = engine.store.blocks.lock().unwrap().clone();
+    for (cid, data) in &blocks {
+        store.store_block(cid, data).await.unwrap();
+    }
+    StorageEngine::new(
+        store,
+        NullResolver,
+        10 * 1024 * 1024,
+        None,
+        SpatialPolicy::default(),
+    )
+    .with_meta_store(meta.inner.clone())
+}
+
+/// Fills the engine past its capacity and reports whether `root` can still be read.
+async fn survives_eviction(
+    engine: &StorageEngine<MemBlockStore, NullResolver>,
+    root: &str,
+    content: &[u8],
+) -> bool {
+    let blocks = engine.store.blocks.lock().unwrap().clone();
+    {
+        let mut manager = engine.manager.lock().unwrap();
+        for (cid, data) in &blocks {
+            manager.track_block(cid, data.len() as u64, None);
+        }
+        manager.track_block("filler", 20 * 1024 * 1024, None);
+    }
+    engine.enforce_capacity_limit().await.unwrap();
+    // The filler has to go, or nothing was evicted and the check proves nothing.
+    assert!(engine.manager.lock().unwrap().current_usage() < 10 * 1024 * 1024);
+    matches!(engine.get(root).await, Ok(data) if data == content)
+}
+
+#[test]
+fn retrying_a_failed_pin_makes_it_survive_a_restart() {
+    block_on(async {
+        let (engine, meta, old) = engine_with_one_pin().await;
+        let root = engine.add("new.bin", b"new").await.unwrap();
+
+        meta.failing.store(true, Ordering::SeqCst);
+        assert!(engine.pin(&root).await.is_err());
+        // Still not saved, so a retry must not report success either.
+        assert!(engine.pin(&root).await.is_err());
+        // A pin that was saved earlier is unaffected by the outage.
+        engine.pin(&old).await.unwrap();
+        assert!(survives_eviction(&engine, &root, b"new").await);
+        assert!(!restarted(&engine, &meta).await.is_pinned(&root).await);
+
+        meta.failing.store(false, Ordering::SeqCst);
+        engine.pin(&root).await.unwrap();
+
+        let engine = restarted(&engine, &meta).await;
+        assert!(survives_eviction(&engine, &root, b"new").await);
+        assert!(engine.is_pinned(&root).await);
+        assert!(engine.is_pinned(&old).await);
+    });
+}
+
+#[test]
+fn pinning_after_a_failed_add_pinned_makes_it_survive_a_restart() {
+    block_on(async {
+        let (engine, meta, _) = engine_with_one_pin().await;
+        meta.failing.store(true, Ordering::SeqCst);
+        assert!(engine.add_pinned("new.bin", b"new").await.is_err());
+        meta.failing.store(false, Ordering::SeqCst);
+
+        // The same content has the same root, so this finds the blocks already written.
+        let root = engine.add("new.bin", b"new").await.unwrap();
+        engine.pin(&root).await.unwrap();
+
+        let engine = restarted(&engine, &meta).await;
+        assert!(survives_eviction(&engine, &root, b"new").await);
+    });
+}
+
+#[test]
+fn a_concurrent_pin_does_not_succeed_before_the_first_one_is_saved() {
+    block_on(async {
+        let (engine, meta, _) = engine_with_one_pin().await;
+        let root = engine.add("new.bin", b"new").await.unwrap();
+        meta.slow.store(true, Ordering::SeqCst);
+
+        let second = async {
+            engine.pin(&root).await.unwrap();
+            assert!(restarted(&engine, &meta).await.is_pinned(&root).await);
+        };
+        let (first, ()) = futures::join!(engine.pin(&root), second);
+        first.unwrap();
+    });
+}
+
+#[test]
+fn pinning_after_an_unpin_that_failed_late_saves_the_pin_again() {
+    block_on(async {
+        let (engine, meta, old) = engine_with_one_pin().await;
+        // The write reaches the disk, but reports an error (such as a failed directory sync).
+        meta.fail_after_write.store(true, Ordering::SeqCst);
+        assert!(engine.unpin(&old).await.is_err());
+        meta.fail_after_write.store(false, Ordering::SeqCst);
+        assert!(!restarted(&engine, &meta).await.is_pinned(&old).await);
+
+        engine.pin(&old).await.unwrap();
+        let engine = restarted(&engine, &meta).await;
+        assert!(survives_eviction(&engine, &old, b"old").await);
+    });
+}
+
+/// A block store whose writes can start failing and whose deletes can take a while.
+struct FaultyBlockStore {
+    inner: MemBlockStore,
+    writes_left: StdMutex<usize>,
+    slow_delete: AtomicBool,
+}
+
+#[async_trait]
+impl BlockStore for FaultyBlockStore {
+    async fn store_block(&self, cid: &str, data: &[u8]) -> Result<()> {
+        {
+            let mut left = self.writes_left.lock().unwrap();
+            *left = left
+                .checked_sub(1)
+                .ok_or_else(|| MistError::Internal("disk full".into()))?;
+        }
+        self.inner.store_block(cid, data).await
+    }
+    async fn load_block(&self, cid: &str) -> Result<Option<Vec<u8>>> {
+        self.inner.load_block(cid).await
+    }
+    async fn delete_block(&self, cid: &str) -> Result<()> {
+        if self.slow_delete.load(Ordering::SeqCst) {
+            for _ in 0..64 {
+                YieldOnce(false).await;
+            }
+        }
+        self.inner.delete_block(cid).await
+    }
+}
+
+type FaultyEngine = StorageEngine<FaultyBlockStore, NullResolver>;
+
+/// An engine without peers, so whatever `get` returns was kept locally.
+fn small_engine(
+    blocks: HashMap<String, Vec<u8>>,
+    meta: Arc<dyn MetaStore>,
+    capacity: u64,
+    positions: Vec<Vector3>,
+) -> FaultyEngine {
+    StorageEngine::new(
+        FaultyBlockStore {
+            inner: MemBlockStore {
+                blocks: StdMutex::new(blocks),
+            },
+            writes_left: StdMutex::new(usize::MAX),
+            slow_delete: AtomicBool::new(false),
+        },
+        NullResolver,
+        capacity,
+        Some(Arc::new(FixedPositionSource::new(positions))),
+        SpatialPolicy::default(),
+    )
+    .with_meta_store(meta)
+}
+
+fn blocks_of(engine: &FaultyEngine) -> HashMap<String, Vec<u8>> {
+    engine.store.inner.blocks.lock().unwrap().clone()
+}
+
+fn assert_usage_matches_disk(engine: &FaultyEngine) {
+    let on_disk: usize = blocks_of(engine).values().map(Vec::len).sum();
+    let usage = engine.manager.lock().unwrap().current_usage();
+    assert_eq!(usage, on_disk as u64);
+}
+
+/// `chunks` chunks that all differ, followed by a short one.
+fn distinct_chunks(chunks: u8, seed: u8) -> Vec<u8> {
+    let mut data: Vec<u8> = (0..chunks)
+        .flat_map(|i| vec![seed + i; CHUNK_SIZE])
+        .collect();
+    data.extend_from_slice(b"tail");
+    data
+}
+
+/// Pins win over the capacity limit, including against the add that writes them.
+#[test]
+fn add_pinned_over_capacity_stays_readable_after_a_restart() {
+    let capacity = 2 * CHUNK_SIZE as u64;
+    let near = vec![Vector3::new(0.0, 0.0, 0.0)];
+    for positions in [Vec::new(), near] {
+        block_on(async {
+            let meta: Arc<dyn MetaStore> = Arc::new(MemMetaStore::new());
+            let engine = small_engine(HashMap::new(), meta.clone(), capacity, positions.clone());
+            let cached = engine.add("cached.bin", b"cached").await.unwrap();
+
+            // Larger than the whole capacity by itself.
+            let old = distinct_chunks(6, 10);
+            let old_root = engine.add_pinned("old.bin", &old).await.unwrap();
+            // Small, but pins already fill the capacity.
+            let small_root = engine.add_pinned("small.bin", b"small").await.unwrap();
+            // Large, and pins already fill the capacity.
+            let new = distinct_chunks(6, 20);
+            let new_root = engine.add_pinned("new.bin", &new).await.unwrap();
+
+            assert!(!blocks_of(&engine).contains_key(&cached));
+            assert_usage_matches_disk(&engine);
+
+            let restarted = small_engine(blocks_of(&engine), meta, capacity, positions);
+            for engine in [&engine, &restarted] {
+                for (root, data) in [
+                    (&old_root, old.as_slice()),
+                    (&small_root, b"small"),
+                    (&new_root, new.as_slice()),
+                ] {
+                    assert!(engine.is_pinned(root).await);
+                    assert!(engine.get(root).await.unwrap() == data);
+                }
+            }
+
+            // Nothing stays protected beyond the pins themselves.
+            for root in [&old_root, &small_root, &new_root] {
+                engine.unpin(root).await.unwrap();
+            }
+            engine.enforce_capacity_limit().await.unwrap();
+            assert!(engine.manager.lock().unwrap().current_usage() <= capacity);
+            assert_usage_matches_disk(&engine);
+        });
+    }
+}
+
+#[test]
+fn a_failed_add_pinned_over_capacity_keeps_only_the_existing_pins() {
+    block_on(async {
+        let meta: Arc<dyn MetaStore> = Arc::new(MemMetaStore::new());
+        let engine = small_engine(HashMap::new(), meta.clone(), 1, Vec::new());
+        let old_root = engine.add_pinned("old.bin", b"old").await.unwrap();
+        let pinned_only = blocks_of(&engine);
+
+        // The manifest is the write that fails.
+        let new = distinct_chunks(6, 20);
+        *engine.store.writes_left.lock().unwrap() = 7;
+        let error = engine.add_pinned("new.bin", &new).await.unwrap_err();
+        assert!(error.to_string().contains("disk full"), "{error}");
+
+        // What was written is an ordinary block again, so the limit has removed it.
+        assert!(blocks_of(&engine) == pinned_only);
+        assert_usage_matches_disk(&engine);
+        let restarted = small_engine(blocks_of(&engine), meta, 1, Vec::new());
+        for engine in [&engine, &restarted] {
+            assert!(engine.is_pinned(&old_root).await);
+            assert_eq!(engine.get(&old_root).await.unwrap(), b"old");
+        }
+
+        *engine.store.writes_left.lock().unwrap() = usize::MAX;
+        let new_root = engine.add_pinned("new.bin", &new).await.unwrap();
+        assert!(engine.get(&new_root).await.unwrap() == new);
+    });
+}
+
+/// Another task may already be evicting an unpinned copy of the same content.
+#[test]
+fn add_pinned_survives_an_eviction_of_the_same_blocks_in_progress() {
+    block_on(async {
+        let engine = small_engine(
+            HashMap::new(),
+            Arc::new(MemMetaStore::new()),
+            10,
+            Vec::new(),
+        );
+        // Tracked by hand: a normal add would evict them right away.
+        for content in [b"first".as_slice(), b"second"] {
+            let cid = compute_cid(content, MULTICODEC_RAW);
+            engine.store.store_block(&cid, content).await.unwrap();
+            let mut manager = engine.manager.lock().unwrap();
+            manager.track_block(&cid, 10, None);
+        }
+        engine
+            .manager
+            .lock()
+            .unwrap()
+            .track_block("filler", 1, None);
+        engine.store.slow_delete.store(true, Ordering::SeqCst);
+
+        let (evicted, first, second) = futures::join!(
+            engine.enforce_capacity_limit(),
+            engine.add_pinned("first.bin", b"first"),
+            engine.add_pinned("second.bin", b"second"),
+        );
+        evicted.unwrap();
+        assert_eq!(engine.get(&first.unwrap()).await.unwrap(), b"first");
+        assert_eq!(engine.get(&second.unwrap()).await.unwrap(), b"second");
+    });
+}

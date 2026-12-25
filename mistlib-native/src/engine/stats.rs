@@ -25,6 +25,7 @@ impl super::MistEngine {
     /// Stats stay a process-wide aggregate across all active sessions (v1;
     /// see SPEC-15): per-room SCTP/connection-state maps are merged, so a
     /// NodeId connected in more than one room collapses to a single entry.
+    /// `peerRoutes` keeps one row per room and peer.
     pub async fn get_stats_json(&self) -> String {
         let snapshot = mistlib_core::stats::STATS.snapshot_and_reset();
 
@@ -42,8 +43,13 @@ impl super::MistEngine {
         let mut diag_peers = 0usize;
         let mut diag_connection_states = 0usize;
         let mut diag_pending_candidates = 0usize;
-        // Nodes the ICE+QUIC link carries; every other node is on WebRTC.
-        let mut ice_quic_nodes = std::collections::HashSet::new();
+        // `nodes[].link` keeps its published meaning: "webrtc" for every node
+        // without another direct link, even one reached only through a relay.
+        // `peerRoutes` has the path in use.
+        let mut quic_nodes = std::collections::HashMap::new();
+        let mut local_links = Vec::new();
+        let mut peer_routes = Vec::new();
+        let mut local_nodes = std::collections::HashSet::new();
         let mut peer_relay = mistlib_core::transport::peer_relay::PeerRelayStats::default();
 
         for (room_id, ctx) in &sessions {
@@ -104,7 +110,17 @@ impl super::MistEngine {
             connection_states.extend(states_json);
             for (node_id, state) in links.ice_quic_states() {
                 connection_states.insert(node_id.0.clone(), state.to_string());
-                ice_quic_nodes.insert(node_id.0);
+                let link = if links.uses_qmux(&node_id) {
+                    "qmux"
+                } else {
+                    "iceQuic"
+                };
+                quic_nodes.insert(node_id.0, link);
+            }
+            for node in links.local_links().connected_nodes() {
+                connection_states.insert(node.0.clone(), ConnectionState::Connected.to_string());
+                local_links.push(serde_json::json!({ "room": room_id, "id": &node.0 }));
+                local_nodes.insert(node.0);
             }
             if let Some(stats) = links.peer_relay_stats() {
                 for peer in &stats.relayed_peers {
@@ -115,6 +131,7 @@ impl super::MistEngine {
                 }
                 peer_relay.merge(stats);
             }
+            peer_routes.extend(links.peer_routes(room_id));
             diag_peers += peers;
             diag_connection_states += states_len;
             diag_pending_candidates += cands;
@@ -184,12 +201,16 @@ impl super::MistEngine {
                     .load(std::sync::atomic::Ordering::Relaxed)
                     .into();
                 value["peerRelay"] = serde_json::to_value(&peer_relay).unwrap_or_default();
+                value["localLinks"] = local_links.into();
+                value["peerRoutes"] = serde_json::to_value(&peer_routes).unwrap_or_default();
                 if let Some(nodes) = value["nodes"].as_array_mut() {
                     for node in nodes {
-                        let on_ice_quic = node["id"]
-                            .as_str()
-                            .is_some_and(|id| ice_quic_nodes.contains(id));
-                        node["link"] = if on_ice_quic { "iceQuic" } else { "webrtc" }.into();
+                        node["link"] = match node["id"].as_str() {
+                            Some(id) if local_nodes.contains(id) => "localLink",
+                            Some(id) => quic_nodes.get(id).copied().unwrap_or("webrtc"),
+                            None => "webrtc",
+                        }
+                        .into();
                         if let Some(transport) = node["id"]
                             .as_str()
                             .and_then(|id| transport_stats.remove(id))

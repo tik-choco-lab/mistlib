@@ -78,9 +78,27 @@ impl DNVE3Exchanger {
     }
 
     pub fn handle_heartbeat(&self, from: NodeId, payload: &[u8]) {
-        if let Some(data) = Self::decode_heartbeat_payload(payload) {
-            self.apply_heartbeat_density(from, data);
+        let Some(data) = Self::decode_heartbeat_payload(payload) else {
+            return;
+        };
+        if !self.density_is_usable(&data) {
+            tracing::debug!("[DNVE3] ignoring malformed density heartbeat from {}", from);
+            return;
         }
+        self.apply_heartbeat_density(from, data);
+    }
+
+    /// The declared dimensions index both the received map and our own
+    /// directions and merged map, so they must be consistent and fit ours.
+    fn density_is_usable(&self, data: &SpatialDensityData) -> bool {
+        let (dirs, layers) = (data.dir_count as usize, data.layer_count as usize);
+        dirs <= self.spatial_utils.directions.len()
+            && layers <= self.distance_layers
+            && data.density_map.len() == dirs * layers
+            && data.density_map.iter().all(|value| value.is_finite())
+            && [data.position.x, data.position.y, data.position.z]
+                .iter()
+                .all(|value| value.is_finite())
     }
 
     fn local_density_input(&self, connected_nodes: &[NodeId]) -> LocalDensityInput {

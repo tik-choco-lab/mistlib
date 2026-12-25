@@ -1,5 +1,6 @@
 use super::{EngineEvent, MistEngine};
 use crate::overlay::dnve3::Vector3;
+use crate::overlay::message::ReceivedMessage;
 use crate::overlay::OverlayEnvelope;
 use crate::signaling::MessageContent;
 use crate::types::NodeId;
@@ -24,7 +25,7 @@ impl MistEngine {
                 from.0
             );
             self.touch_node(&from);
-            self.emit(EngineEvent::RawMessage(from, event.data));
+            self.emit_message(EngineEvent::RawMessage(from.clone(), event.data), &from);
             return;
         };
 
@@ -41,11 +42,17 @@ impl MistEngine {
             return;
         }
         let envelope_from = envelope.from.clone();
-        if let Some(ov) = &overlay {
-            ov.learn_route(&envelope_from, &from);
-        }
         self.touch_node(&from);
-        self.touch_node(&envelope_from);
+        match &overlay {
+            Some(ov) if ov.admits(&envelope, &from) => {
+                ov.learn_route(&envelope_from, &from);
+                self.touch_node(&envelope_from);
+            }
+            Some(_) => {}
+            // Without a router nothing below checks the claimed sender.
+            None if !envelope.origin_matches_hop(&from) => return,
+            None => self.touch_node(&envelope_from),
+        }
 
         let to_self = {
             let id = self.self_id.lock().expect("self_id lock poisoned");
@@ -59,7 +66,10 @@ impl MistEngine {
             to_self
         );
 
-        let content = envelope.content.clone();
+        let message = ReceivedMessage {
+            via: from.clone(),
+            content: envelope.content.clone(),
+        };
         let seq = envelope.seq;
 
         let result = overlay
@@ -84,12 +94,12 @@ impl MistEngine {
                 Some(ov) => {
                     let identity = |node: &NodeId| running.as_ref()?.peer_identity(node);
                     for ordered in
-                        ov.reorder_inbound_with_identity(&envelope_from, seq, content, &identity)
+                        ov.reorder_inbound_with_identity(&envelope_from, seq, message, &identity)
                     {
                         self.handle_message_content(envelope_from.clone(), ordered);
                     }
                 }
-                None => self.handle_message_content(envelope_from, content),
+                None => self.handle_message_content(envelope_from, message),
             }
         }
     }
@@ -99,14 +109,15 @@ impl MistEngine {
     /// `pub(super)` (not private): also called from `tick.rs`'s periodic
     /// `flush_expired_inbound` poll, which delivers reorder-buffer gaps that
     /// timed out without new traffic to re-trigger the lazy flush above.
-    pub(super) fn handle_message_content(&self, from: NodeId, content: MessageContent) {
+    pub(super) fn handle_message_content(&self, from: NodeId, message: ReceivedMessage) {
+        let ReceivedMessage { via, content } = message;
         match content {
             MessageContent::Raw(payload) => {
                 tracing::debug!(
                     "MistEngine: Dispatching RawMessage, payload_len={}",
                     payload.len()
                 );
-                self.emit(EngineEvent::RawMessage(from, payload));
+                self.emit_message(EngineEvent::RawMessage(from, payload), &via);
             }
             MessageContent::Overlay(msg) => {
                 tracing::debug!(
@@ -127,7 +138,7 @@ impl MistEngine {
                 if msg.message_type == MSG_TYPE_SYNC_POS_BIN {
                     self.try_apply_sync_pos_bin(&from, &msg.payload);
                 }
-                self.emit(EngineEvent::OverlayMessage(from, msg.payload));
+                self.emit_message(EngineEvent::OverlayMessage(from, msg.payload), &via);
             }
             MessageContent::Data(sig_data) => {
                 tracing::debug!(
@@ -135,6 +146,13 @@ impl MistEngine {
                     sig_data.sender_id.0,
                     sig_data.receiver_id.0
                 );
+                let Some(permit) = self.signaling_quota.try_acquire(&sig_data.sender_id) else {
+                    tracing::warn!(
+                        "MistEngine: dropping signaling from {}: too many unfinished messages",
+                        sig_data.sender_id
+                    );
+                    return;
+                };
                 self.ensure_node_registered(&sig_data.sender_id);
                 if let Some(c) = self.running_context() {
                     let handler = c
@@ -142,6 +160,7 @@ impl MistEngine {
                         .clone()
                         .unwrap_or_else(|| c.signaling_handler.clone());
                     self.runtime.spawn(Box::pin(async move {
+                        let _permit = permit;
                         if let Err(err) =
                             handler.handle_message(MessageContent::Data(sig_data)).await
                         {

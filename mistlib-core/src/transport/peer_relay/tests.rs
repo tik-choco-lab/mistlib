@@ -3,6 +3,7 @@ mod harness;
 
 use super::wire::{self, CloseReason, Frame};
 use crate::config::PeerRelayConfig;
+use crate::transport::peer_route::RelayedRoute;
 use crate::types::{ConnectionState, DeliveryMethod, NodeId};
 use bytes::Bytes;
 use harness::*;
@@ -55,6 +56,14 @@ async fn falls_back_to_relay_only_after_the_delay() {
         Some(ConnectionState::Connected)
     );
     assert_eq!(via(&world, "a"), "r");
+    assert_eq!(
+        world.relay("a").routes(),
+        vec![RelayedRoute {
+            id: id("b"),
+            via: Some(id("r")),
+            direct_state: ConnectionState::Failed,
+        }]
+    );
     world.send("a", "b", Bytes::from_static(b"hi")).await;
     assert!(wait_until(2000, || world.relayed("b", "a").len() == 1).await);
     assert!(world
@@ -95,6 +104,9 @@ async fn upgrade_to_direct_without_down_up_flaps() {
     // Announced over the relay already: the app must not see a second connect.
     assert!(!world.relay("a").note_direct_connected(&id("b")));
     assert!(!world.relay("b").note_direct_connected(&id("a")));
+    // The circuit drains, but it is no longer the path to the peer.
+    assert_eq!(via(&world, "a"), "r");
+    assert!(world.relay("a").routes().is_empty());
     for i in 100..200 {
         world.send("a", "b", msg(i, 300)).await;
     }
@@ -353,6 +365,8 @@ async fn peer_down_after_grace_without_another_relay() {
         world.relay("a").state(&id("b")),
         Some(ConnectionState::Connected)
     );
+    let routes = world.relay("a").routes();
+    assert_eq!((routes.len(), &routes[0].via), (1, &None));
     assert!(
         wait_until(3000, || world.has_event("a", "down:b")
             && world.has_event("b", "down:a"))
@@ -684,6 +698,27 @@ async fn incoming_attempts_and_lost_links_are_relayed_without_connect_calls() {
 }
 
 #[tokio::test]
+async fn a_pair_lost_with_its_relay_returns_with_it_after_the_want_ttl() {
+    let mut t = timings();
+    t.want_ttl = Duration::from_millis(900);
+    let world = World::triangle(&["r"], t);
+    world.wait_covered(&["r"]).await;
+    world.want("a", "b");
+    let up = |n| move |events: Vec<String>| events.iter().filter(|e| *e == "up:b").count() == n;
+    assert!(wait_until(3000, || up(1)(world.events("a"))).await);
+    sleep_ms(1000).await;
+    let relay_links = |state: ConnectionState| {
+        world.link("a", "r", state);
+        world.link("b", "r", state);
+    };
+    relay_links(ConnectionState::Disconnected);
+    assert!(wait_until(3000, || world.has_event("a", "down:b")).await);
+    sleep_ms(100).await;
+    relay_links(ConnectionState::Connected);
+    assert!(wait_until(3000, || up(2)(world.events("a"))).await);
+}
+
+#[tokio::test]
 async fn covered_wants_stay_sealed_past_their_ttl() {
     let mut t = timings();
     t.want_ttl = Duration::from_millis(50);
@@ -740,4 +775,145 @@ async fn missing_and_stale_keys_are_resolved_then_retried() {
         *world.node("b").key.lock().unwrap() = b;
         world.establish("a", "b").await;
     }
+}
+
+/// `a`-`r1`-`r2`-`b`: each endpoint reaches only its own relay.
+async fn chain(extra: &[(&str, &str)]) -> World {
+    let specs = [
+        ("a", endpoint()),
+        ("b", endpoint()),
+        ("r1", relay_cfg()),
+        ("r2", relay_cfg()),
+        ("r3", relay_cfg()),
+    ];
+    let world = World::new(&specs, timings());
+    world.link("a", "b", ConnectionState::Failed);
+    for (x, y) in [("a", "r1"), ("r1", "r2"), ("r2", "b")].iter().chain(extra) {
+        world.link(x, y, ConnectionState::Connected);
+    }
+    world
+}
+
+#[tokio::test]
+async fn circuit_crosses_two_relays_sealed_and_ordered() {
+    let world = chain(&[]).await;
+    world.establish("a", "b").await;
+    assert_eq!(via(&world, "a"), "r1");
+    assert_eq!(via(&world, "b"), "r2");
+    let mut payload = MARKER.to_vec();
+    payload.resize(3000, b'x');
+    world.send("a", "b", Bytes::from(payload.clone())).await;
+    for i in 0..200 {
+        world.send("a", "b", msg(i, 900)).await;
+        world.send("b", "a", msg(i, 900)).await;
+    }
+    assert!(
+        wait_until(5000, || world.relayed("b", "a").len() == 201
+            && world.relayed("a", "b").len() == 200)
+        .await
+    );
+    assert_eq!(world.relayed("b", "a")[0], payload);
+    let expected: Vec<u32> = (0..200).collect();
+    assert_eq!(indices(&world.relayed("b", "a")[1..]), expected);
+    assert_eq!(indices(&world.relayed("a", "b")), expected);
+    for relay in ["r1", "r2"] {
+        assert_eq!(world.relay(relay).stats().served_circuits, 1);
+    }
+    for (from, to) in [("a", "r1"), ("r1", "r2"), ("r2", "b")] {
+        assert!(world
+            .frames(from, to)
+            .iter()
+            .all(|(bytes, _)| !contains(bytes, MARKER)));
+    }
+    // An explicit disconnect crosses both relays and frees both.
+    world.relay("a").disconnect(&id("b"));
+    assert!(wait_until(1000, || world.has_event("b", "down:a")).await);
+    assert!(
+        wait_until(1000, || ["r1", "r2"].iter().all(|r| world
+            .relay(r)
+            .stats()
+            .served_circuits
+            == 0))
+        .await
+    );
+}
+
+#[tokio::test]
+async fn circuits_never_cross_three_relays() {
+    let world = World::new(
+        &[
+            ("a", endpoint()),
+            ("b", endpoint()),
+            ("r1", relay_cfg()),
+            ("r2", relay_cfg()),
+            ("r3", relay_cfg()),
+        ],
+        timings(),
+    );
+    for (x, y) in [("a", "r1"), ("r1", "r2"), ("r2", "r3"), ("r3", "b")] {
+        world.link(x, y, ConnectionState::Connected);
+    }
+    world.want("a", "b");
+    world.want("b", "a");
+    // r2 reaches b through r3, but must not offer that to r1.
+    assert!(wait_until(2000, || world.advertised("r2", "r1", "b")).await);
+    sleep_ms(800).await;
+    assert!(!world.advertised("r1", "a", "b"));
+    let forced = Frame::TransitOpen {
+        circuit: 77,
+        initiator: id("a"),
+        peer: id("b"),
+        nonce: [0; 32],
+        tag: [0; 16],
+    };
+    world
+        .net
+        .send(&id("r1"), &id("r2"), wire::encode(&id("r1"), &forced))
+        .await
+        .unwrap();
+    assert!(wait_until(1000, || world.closes("r2", "r1").contains(&77)).await);
+    assert!(world.events("a").is_empty() && world.events("b").is_empty());
+}
+
+#[tokio::test]
+async fn transit_open_is_refused_from_a_member_that_is_not_a_relay() {
+    let world = World::triangle(&["r"], timings());
+    world.wait_covered(&["r"]).await;
+    let forged = Frame::TransitOpen {
+        circuit: 78,
+        initiator: id("someone"),
+        peer: id("b"),
+        nonce: [0; 32],
+        tag: [0; 16],
+    };
+    world
+        .net
+        .send(&id("a"), &id("r"), wire::encode(&id("a"), &forged))
+        .await
+        .unwrap();
+    assert!(wait_until(1000, || world.closes("r", "a").contains(&78)).await);
+    assert!(world
+        .frames("r", "b")
+        .iter()
+        .all(|(_, f)| !matches!(f, Frame::RelayedOpen { circuit: 78, .. })));
+}
+
+#[tokio::test]
+async fn losing_the_second_relay_moves_the_circuit_to_another() {
+    let world = chain(&[("r1", "r3"), ("r3", "b")]).await;
+    world.establish("a", "b").await;
+    let used = via(&world, "b");
+    for peer in ["r1", "b"] {
+        world.link(peer, &used, ConnectionState::Disconnected);
+    }
+    for i in 0..100 {
+        world.send("a", "b", msg(i, 500)).await;
+    }
+    assert!(wait_until(5000, || world.relayed("b", "a").len() == 100).await);
+    assert_eq!(
+        indices(&world.relayed("b", "a")),
+        (0..100).collect::<Vec<_>>()
+    );
+    assert_ne!(via(&world, "b"), used);
+    assert_eq!(world.events("a"), vec!["up:b"]);
 }

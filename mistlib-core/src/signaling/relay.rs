@@ -1,3 +1,5 @@
+use super::link_proof::LinkGuard;
+use crate::node_identity::NodeIdentity;
 use crate::overlay::OverlayTransport;
 use crate::signaling::{MessageContent, Signaler, SignalingHandler, SignalingType};
 use crate::types::NodeId;
@@ -15,6 +17,7 @@ pub struct RoutedSignaler {
     bootstrap: Arc<dyn Signaler>,
     overlay: Arc<OverlayTransport>,
     peer_routes: Mutex<HashMap<NodeId, SignalingRoute>>,
+    link_guard: LinkGuard,
 }
 
 impl RoutedSignaler {
@@ -23,7 +26,25 @@ impl RoutedSignaler {
             bootstrap,
             overlay,
             peer_routes: Mutex::new(HashMap::new()),
+            link_guard: LinkGuard::default(),
         }
+    }
+
+    /// Names this session, which key-bound peers (`NodeId::is_key_bound`) sign
+    /// their Offers and Answers for, and the key this node signs its own with.
+    /// Without this call every key-bound peer is refused.
+    pub fn with_node_identity(
+        mut self,
+        room: String,
+        local: NodeId,
+        identity: Option<Arc<NodeIdentity>>,
+    ) -> Self {
+        self.link_guard = LinkGuard {
+            room,
+            local: Some(local),
+            identity,
+        };
+        self
     }
 
     pub fn remember_route(&self, peer: &NodeId, route: SignalingRoute) {
@@ -55,7 +76,11 @@ impl Signaler for RoutedSignaler {
     fn has_overlay_route(&self, peer: &NodeId) -> bool {
         self.overlay.has_signaling_route(peer)
     }
-    async fn send_signaling(&self, to: &NodeId, msg: MessageContent) -> crate::error::Result<()> {
+    async fn send_signaling(
+        &self,
+        to: &NodeId,
+        mut msg: MessageContent,
+    ) -> crate::error::Result<()> {
         if to.is_server() || to.is_broadcast() {
             return self.bootstrap.send_signaling(to, msg).await;
         }
@@ -63,17 +88,20 @@ impl Signaler for RoutedSignaler {
         if !self.peer_protocol(to).can_connect() {
             return Err(crate::error::MistError::RouteNotFound(to.clone()));
         }
+        if let MessageContent::Data(data) = &mut msg {
+            self.link_guard.seal(data).await?;
+        }
 
-        // A learned multi-hop route is hearsay: after `to` restarts, two
-        // neighbours can each believe the other still reaches it, and overlay
-        // delivery reports no failure. If `to` last spoke to us over the
-        // bootstrap channel, answer there and keep the overlay as the backup.
-        if !self.overlay.is_neighbor(to)
-            && self.route_for(to) == Some(SignalingRoute::WebSocket)
-            && self.overlay.has_signaling_route(to)
-            && self.bootstrap.send_signaling(to, msg.clone()).await.is_ok()
-        {
-            return Ok(());
+        // Receivers only accept overlay signaling from the neighbour that wrote
+        // it (`OverlayEnvelope::origin_matches_hop`), because a relayed sender
+        // cannot be authenticated. Reach anyone further away over the bootstrap
+        // channel. If their key is not known yet, ask for it so that a retry
+        // gets through, and keep the overlay as a backup for older receivers.
+        if !self.overlay.is_neighbor(to) && self.overlay.has_signaling_route(to) {
+            if self.bootstrap.send_signaling(to, msg.clone()).await.is_ok() {
+                return Ok(());
+            }
+            self.bootstrap.resolve_peer_key(to).await;
         }
 
         if self.overlay.has_signaling_route(to) {
@@ -207,9 +235,18 @@ impl RoutedSignalingHandler {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl SignalingHandler for RoutedSignalingHandler {
-    async fn handle_message(&self, msg: MessageContent) -> crate::error::Result<()> {
-        if let MessageContent::Data(data) = &msg {
+    async fn handle_message(&self, mut msg: MessageContent) -> crate::error::Result<()> {
+        if let MessageContent::Data(data) = &mut msg {
             if !self.routes.peer_protocol(&data.sender_id).can_connect() {
+                return Ok(());
+            }
+            if !self.routes.link_guard.open(data) {
+                tracing::warn!(
+                    "dropping {:?} from {} over {:?}: no valid proof for this key-bound node ID",
+                    data.signaling_type,
+                    data.sender_id,
+                    self.ingress
+                );
                 return Ok(());
             }
             self.routes.remember_route(&data.sender_id, self.ingress);

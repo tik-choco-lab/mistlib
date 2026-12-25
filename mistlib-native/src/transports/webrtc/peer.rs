@@ -321,6 +321,7 @@ pub struct PeerSharedHandles {
     // Installed by the selector before starting this room. Share the live
     // counter, not a snapshot from when this WebRTC peer was created.
     pub(crate) external_active: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    pub(crate) local_link_peers: Weak<crate::transports::local_link::LocalLinkPeers>,
     pub peers: Arc<RwLock<HashMap<NodeId, Arc<Peer>>>>,
     /// Sync mirror of `peers`' keyset -- see
     /// `WebRtcTransport::send_queues`'s doc comment. Threaded through here
@@ -1245,7 +1246,7 @@ impl PeerSharedHandles {
         true
     }
 
-    pub(super) fn schedule_isolation_recovery(&self) {
+    pub(crate) fn schedule_isolation_recovery(&self) {
         let delay = self.recovery_backoff.lock().unwrap().delay(rand::random());
         #[cfg(not(test))]
         let delay_ms = delay.as_millis() as u64;
@@ -1276,6 +1277,7 @@ impl PeerSharedHandles {
         let recovery_epoch = self.isolation_recovery_epoch.clone();
         let connection_states = self.connection_states.clone();
         let external_active = self.external_active.clone();
+        let local_link_peers = self.local_link_peers.clone();
         let signaler = self.signaler.clone();
         let backoff = self.recovery_backoff.clone();
         tokio::spawn(async move {
@@ -1300,10 +1302,13 @@ impl PeerSharedHandles {
                         | ConnectionState::Reconnecting
                 )
             });
-            // A failed WebRTC attempt can coexist with many healthy
-            // ICE+QUIC links. Rotating the identity here makes all of
-            // those peers process a spurious Rejoin and tear down a link.
-            if !isolated || external_active.is_some_and(|count| count.load(Ordering::Relaxed) > 0) {
+            // Avoid rotating the signaling identity while a direct link is active.
+            if !isolated
+                || external_active.is_some_and(|count| count.load(Ordering::Relaxed) > 0)
+                || local_link_peers
+                    .upgrade()
+                    .is_some_and(|peers| !peers.is_empty())
+            {
                 tracing::info!("[IsolationRecovery] action=skip reason=active_peer");
                 return;
             }

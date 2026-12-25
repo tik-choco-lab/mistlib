@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use mistlib_core::config::NostrSignalingConfig;
+use mistlib_core::node_identity::NodeIdentity;
 use mistlib_core::signaling::nostr::measurement::{signaling_label, NostrMeasurements};
 use mistlib_core::signaling::nostr::{
     build_discovery_announcement, build_message_event_with_protocol, event_frame_json,
@@ -63,6 +64,8 @@ pub struct WasmNostrSignaler {
     relays: Vec<String>,
     prefer_local_relays: bool,
     relay_list_url: Option<String>,
+    /// Set for the public placeholder invite: never use a shared relay.
+    local_relays_only: bool,
     retry_incoming: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<MessageContent>>>>,
     local_node_id: NodeId,
     identity: TemporarySignalingIdentity,
@@ -74,6 +77,8 @@ pub struct WasmNostrSignaler {
     reconnect_state: Arc<Mutex<connection_state::ReconnectState>>,
     reconnect_cancel: tokio::sync::watch::Sender<u64>,
     room_id: Arc<Mutex<Option<String>>>,
+    /// The node key that vouches for `identity`, when the host set one.
+    node_identity: Option<Arc<NodeIdentity>>,
     protocols: Arc<mistlib_core::protocol::PeerProtocols>,
     discovery_table: Arc<Mutex<DiscoveryTable>>,
     bootstrap: Arc<Mutex<DiscoveryBootstrap>>,
@@ -107,6 +112,7 @@ impl WasmNostrSignaler {
         let crypto = InvitePskCrypto::new(&config.invite_salt, &config.invite_code);
         let dedupe_ttl = Duration::from_secs(config.ttl_seconds.saturating_mul(2).max(1));
         let relay_list_url = config.effective_relay_list_url().map(str::to_owned);
+        let local_relays_only = config.uses_default_invite();
         Self {
             governor_worker: Default::default(),
             governor: Default::default(),
@@ -115,6 +121,7 @@ impl WasmNostrSignaler {
             relays: config.relays,
             prefer_local_relays: false,
             relay_list_url,
+            local_relays_only,
             retry_incoming: Default::default(),
             local_node_id,
             identity: TemporarySignalingIdentity::generate(),
@@ -126,6 +133,7 @@ impl WasmNostrSignaler {
             reconnect_state: Default::default(),
             reconnect_cancel: tokio::sync::watch::channel(0).0,
             room_id: Arc::new(Mutex::new(None)),
+            node_identity: None,
             protocols: discovery_table.protocols(),
             discovery_table: Arc::new(Mutex::new(discovery_table)),
             bootstrap: Arc::new(Mutex::new(DiscoveryBootstrap::default())),
@@ -156,10 +164,35 @@ impl WasmNostrSignaler {
         self
     }
 
+    /// Sets the key behind a key-bound `local_node_id`.
+    pub fn with_node_identity(mut self, identity: Option<Arc<NodeIdentity>>) -> Self {
+        self.node_identity = identity;
+        self
+    }
+
     /// Enables loopback relay preference for the initial connection.
     pub fn with_local_relay_preference(mut self, prefer_local_relays: bool) -> Self {
         self.prefer_local_relays = prefer_local_relays;
         self
+    }
+
+    /// Has the node key vouch for the signaling key before anything is sent.
+    /// Peers drop messages in a key-bound name without this.
+    async fn vouch_for_identity(&self) -> mistlib_core::error::Result<()> {
+        let identity = self.current_identity();
+        if self.node_identity.is_none() || identity.node_proof().is_some() {
+            return Ok(());
+        }
+        let pubkey = identity.public_key.clone();
+        let vouched = identity.vouched_by(self.node_identity.as_deref()).await?;
+        // A rotation during the await already installed a vouched identity.
+        if self.current_identity().public_key == pubkey {
+            *self
+                .rotated_identity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(vouched);
+        }
+        Ok(())
     }
 
     fn current_identity(&self) -> TemporarySignalingIdentity {
@@ -919,13 +952,20 @@ impl Signaler for WasmNostrSignaler {
         if !rotate {
             return self.publish_discovery(&room_id);
         }
+        let fresh = TemporarySignalingIdentity::generate()
+            .vouched_by(self.node_identity.as_deref())
+            .await?;
+        if !self.room_is_current(&room_id) {
+            // Left while the host was signing.
+            return Ok(());
+        }
         tracing::info!("[NostrReset] node={} reason={reason}", self.local_node_id.0);
         self.measurements.lock().unwrap().reset();
         self.cancel_discovery_refresh();
         *self
             .rotated_identity
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(TemporarySignalingIdentity::generate());
+            .unwrap_or_else(|e| e.into_inner()) = Some(fresh);
         self.reset_session_state(true);
         self.mark_local_joined();
         // Replace the `#p`-filtered relay subscription immediately after

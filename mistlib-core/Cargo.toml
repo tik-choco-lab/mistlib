@@ -1,6 +1,6 @@
 [package]
 name = "mistlib-core"
-version = "0.8.0-beta.9"
+version = "0.8.0-beta.10"
 edition = "2021"
 license = "MPL-2.0"
 description = "Core peer-to-peer networking for multiplayer games and other MistLib applications"
@@ -19,6 +19,8 @@ rand = "0.8"
 tracing = "0.1"
 futures-util = "0.3"
 sha2 = "0.10"
+# Node keys (src/node_identity.rs). Verification only: hosts keep their secret keys.
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "fast", "zeroize"] }
 k256 = { version = "0.13", features = ["schnorr", "ecdh"] }
 aes-gcm = "0.10"
 hkdf = "0.12"

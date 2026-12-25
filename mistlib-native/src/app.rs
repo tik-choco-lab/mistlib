@@ -8,6 +8,7 @@ use crate::engine::*;
 use mistlib_core::action::OverlayAction;
 use mistlib_core::config::Config;
 use mistlib_core::layers::L0Engine;
+use mistlib_core::node_identity::{NodeIdentity, NodeSigner, SIGNATURE_LEN};
 use mistlib_core::signaling::Signaler;
 use mistlib_core::transport::Transport;
 use mistlib_core::types::{ConnectionState, DeliveryMethod, NodeId};
@@ -65,6 +66,40 @@ pub fn init_and_join(id: String, signaling_url: String, room_id: String) {
     join_room(room_id);
 }
 
+struct FnSigner<F>(F);
+
+#[async_trait::async_trait]
+impl<F> NodeSigner for FnSigner<F>
+where
+    F: Fn(&[u8]) -> Option<[u8; SIGNATURE_LEN]> + Send + Sync,
+{
+    async fn sign(&self, message: &[u8]) -> mistlib_core::Result<[u8; SIGNATURE_LEN]> {
+        (self.0)(message).ok_or_else(|| {
+            mistlib_core::MistError::Signaling("the node signer returned no signature".into())
+        })
+    }
+}
+
+/// Sets the Ed25519 key behind a node ID from
+/// [`node_id_for_public_key`](mistlib_core::node_identity::node_id_for_public_key),
+/// and returns that ID. `sign` returns the signature of the exact bytes; it runs
+/// on library threads, possibly several at once, and should return quickly.
+/// Applies to rooms joined afterwards.
+pub fn set_node_identity<F>(public_key: &[u8], sign: F) -> mistlib_core::Result<NodeId>
+where
+    F: Fn(&[u8]) -> Option<[u8; SIGNATURE_LEN]> + Send + Sync + 'static,
+{
+    let identity = NodeIdentity::new(public_key, Arc::new(FnSigner(sign)))?;
+    let node_id = identity.node_id();
+    *ENGINE.node_identity.lock().unwrap() = Some(Arc::new(identity));
+    Ok(node_id)
+}
+
+/// Forgets the key set by [`set_node_identity`], for rooms joined afterwards.
+pub fn clear_node_identity() {
+    *ENGINE.node_identity.lock().unwrap() = None;
+}
+
 /// Replaces the log callback. When this returns, the previous callback is no
 /// longer running on another thread and will not be called again, so the host
 /// may free it. See [`clear_log_callback`].
@@ -101,6 +136,34 @@ pub fn clear_event_callback_v2() {
     ENGINE.global_callback_v2.set(None);
 }
 
+/// v3 callback: same events as `register_event_callback_v2`, plus the
+/// neighbour each message came through and whether its sender is verified (see
+/// [`HostEvent`]). All registered versions fire. Replacement has the same
+/// guarantee as `register_event_callback`.
+pub fn register_event_callback_v3(cb: EventCallbackV3) {
+    ENGINE.global_callback_v3.set(Some(cb));
+}
+
+/// Unregisters the v3 event callback, with the guarantee of [`register_event_callback`].
+pub fn clear_event_callback_v3() {
+    ENGINE.global_callback_v3.set(None);
+}
+
+/// Rust counterpart of [`register_event_callback_v3`]. Independent of
+/// [`register_raw_handler`]; both fire if both are registered.
+pub fn register_host_event_handler<F>(handler: F)
+where
+    F: Fn(&HostEvent) + Send + Sync + 'static,
+{
+    *ENGINE.rust_host_event_callback.lock().unwrap() = Some(Arc::new(handler));
+}
+
+pub fn clear_host_event_handler() {
+    *ENGINE.rust_host_event_callback.lock().unwrap() = None;
+}
+
+/// The `String` is the claimed sender. Use [`register_host_event_handler`] to
+/// also learn the room, the neighbour and whether the sender is verified.
 pub fn register_raw_handler<F>(handler: F)
 where
     F: Fn(u32, String, Vec<u8>) + Send + Sync + 'static,
@@ -323,6 +386,7 @@ fn config_from_json(data: &str) -> Option<Config> {
     }
 
     config.validate_nd_rooms().ok()?;
+    config.local_link.validate().ok()?;
     config.validate_signaling().then_some(config)
 }
 
@@ -341,8 +405,10 @@ pub fn init_with_config(id: String, data: &[u8]) -> bool {
     let signaling_url = config.signaling_url.clone();
 
     crate::config::warn_ice_url_problems(&config.webrtc.ice_servers);
+    crate::config::warn_missing_qmux(config.webrtc.qmux);
     ENGINE.l0.set_config(config);
     ENGINE.l0.initialize(NodeId(id), signaling_url);
+    crate::transports::local_link::apply_config(&ENGINE.config.lock().unwrap());
     ensure_send_worker();
     ensure_stats_worker();
     true
@@ -363,6 +429,7 @@ pub fn leave_room_id(room_id: String) {
 }
 
 pub fn shutdown() {
+    crate::transports::local_link::stop();
     leave_all_rooms();
 }
 
@@ -413,12 +480,14 @@ pub fn on_disconnected(node_id: NodeId) {
 pub fn set_config(data: &[u8]) {
     if let Ok(json_str) = std::str::from_utf8(data) {
         if let Some(config) = config_from_json(json_str) {
-            // A partial update keeps the current servers; do not repeat the warning.
-            let servers = &config.webrtc.ice_servers;
-            if *servers != ENGINE.l0.get_config().webrtc.ice_servers {
-                crate::config::warn_ice_url_problems(servers);
+            // A partial update keeps the other settings; do not repeat their warnings.
+            let current = ENGINE.l0.get_config().webrtc;
+            if config.webrtc.ice_servers != current.ice_servers {
+                crate::config::warn_ice_url_problems(&config.webrtc.ice_servers);
             }
+            crate::config::warn_missing_qmux(config.webrtc.qmux && !current.qmux);
             ENGINE.l0.set_config(config);
+            crate::transports::local_link::apply_config(&ENGINE.config.lock().unwrap());
         }
     }
 }

@@ -3,7 +3,7 @@ use super::WasmNostrSignaler;
 use js_sys::Uint8Array;
 use mistlib_core::signaling::nostr::{
     discovery_filter, message_filter, parse_relay_message, req_frame_json, split_local_relays,
-    RelayMessage,
+    RelayMessage, PLACEHOLDER_INVITE_HINT,
 };
 use mistlib_core::signaling::MessageContent;
 use mistlib_core::stats::STATS;
@@ -54,6 +54,9 @@ impl WasmNostrSignaler {
     }
 
     pub async fn connect(&self, tx: mpsc::UnboundedSender<MessageContent>) -> Result<(), JsValue> {
+        self.vouch_for_identity()
+            .await
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
         *self.retry_incoming.lock().unwrap() = Some(tx.clone());
         let epoch = self.next_reconnect_epoch();
         self.close_sockets();
@@ -123,6 +126,10 @@ impl WasmNostrSignaler {
             .await?;
         if opened {
             Ok(())
+        } else if self.local_relays_only {
+            Err(JsValue::from_str(&format!(
+                "WasmNostrSignaler: failed to connect to any relay; {PLACEHOLDER_INVITE_HINT}"
+            )))
         } else if timed_out {
             Err(JsValue::from_str(
                 "WasmNostrSignaler: relay connection timed out",

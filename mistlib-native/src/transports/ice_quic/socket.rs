@@ -51,20 +51,26 @@ impl IceSocket {
         let (incoming, rx) = mpsc::channel(QUEUE_PACKETS);
         let send_conn = conn.clone();
         let send_task = tokio::spawn(async move {
+            let mut failing = false;
             while let Some(data) = outgoing.recv().await {
                 if drop_outgoing {
                     continue;
                 }
                 match send_conn.send(&data).await {
-                    Ok(n) if n == data.len() => {}
                     Ok(n) => {
-                        tracing::debug!(n, len = data.len(), "ICE+QUIC: short ICE send");
+                        failing = false;
+                        if n != data.len() {
+                            tracing::debug!(n, len = data.len(), "ICE+QUIC: short ICE send");
+                        }
                     }
+                    // A lost packet, as when an interface goes away for a
+                    // moment. Reporting it would end quinn's driver and with
+                    // it the idle timer that detects a dead path.
                     Err(error) => {
-                        // Closing the queue surfaces the failure to quinn on
-                        // its next try_send.
-                        tracing::debug!(%error, "ICE+QUIC: ICE send failed");
-                        break;
+                        if !failing {
+                            tracing::debug!(%error, "ICE+QUIC: ICE send failed");
+                        }
+                        failing = true;
                     }
                 }
             }
@@ -212,5 +218,67 @@ impl AsyncUdpSocket for IceSocket {
     // No ECN, no offload, no DF: quinn keeps PLPMTUD off on this socket.
     fn may_fragment(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use util::{Error, Result};
+
+    /// Fails its first send, then works.
+    struct Flaky(AtomicBool, mpsc::Sender<Vec<u8>>);
+
+    #[async_trait::async_trait]
+    impl Conn for Flaky {
+        async fn connect(&self, _: SocketAddr) -> Result<()> {
+            Ok(())
+        }
+        async fn recv(&self, _: &mut [u8]) -> Result<usize> {
+            std::future::pending().await
+        }
+        async fn recv_from(&self, _: &mut [u8]) -> Result<(usize, SocketAddr)> {
+            std::future::pending().await
+        }
+        async fn send(&self, data: &[u8]) -> Result<usize> {
+            if !self.0.swap(true, Ordering::Relaxed) {
+                return Err(Error::Other("network is unreachable".into()));
+            }
+            self.1.send(data.to_vec()).await.unwrap();
+            Ok(data.len())
+        }
+        async fn send_to(&self, data: &[u8], _: SocketAddr) -> Result<usize> {
+            self.send(data).await
+        }
+        fn local_addr(&self) -> Result<SocketAddr> {
+            Ok(([127, 0, 0, 1], 1).into())
+        }
+        fn remote_addr(&self) -> Option<SocketAddr> {
+            Some(([127, 0, 0, 1], 2).into())
+        }
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+        fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+            self
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_is_a_lost_packet() {
+        let (tx, mut sent) = mpsc::channel(2);
+        let socket = IceSocket::new(Arc::new(Flaky(AtomicBool::new(false), tx)), false).unwrap();
+        for contents in [b"lost", b"sent"] {
+            let transmit = Transmit {
+                destination: socket.remote,
+                ecn: None,
+                contents,
+                segment_size: None,
+                src_ip: None,
+            };
+            socket.try_send(&transmit).unwrap();
+        }
+        assert_eq!(sent.recv().await.unwrap(), b"sent");
+        assert!(!socket.tx.is_closed());
     }
 }

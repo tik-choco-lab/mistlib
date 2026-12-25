@@ -1,7 +1,7 @@
 # Compatibility
 
 Which MistLib packages work together, and what each combination was checked against. Last
-reviewed on 2026-12-23.
+reviewed on 2026-12-24.
 
 ## The rule
 
@@ -35,11 +35,11 @@ A project that already pins `@tik-choco/mistlib@0.7.3` fails to add it with npm 
 `@tik-choco/mistlib-web@0.3.1-beta.7` with `@tik-choco/mistlib@0.8.0-beta.6`, or let npm pick the
 0.7.1 engine. No `@tik-choco/mistlib-web` release requires 0.8.0-beta.7 yet.
 
-### Next beta: 0.8.0-beta.9
+### Next beta: 0.8.0-beta.10
 
-The next beta is `0.8.0-beta.9`. `0.8.0-beta.8` was a development version and was never published,
-so the published betas go from `0.8.0-beta.7` to `0.8.0-beta.9`. Until
-`npm view @tik-choco/mistlib@0.8.0-beta.9 version` prints it, it is a release candidate: npm and
+The next beta is `0.8.0-beta.10`. `0.8.0-beta.8` and `0.8.0-beta.9` were development versions and
+were never published, so the published betas go from `0.8.0-beta.7` to `0.8.0-beta.10`. Until
+`npm view @tik-choco/mistlib@0.8.0-beta.10 version` prints it, it is a release candidate: npm and
 jsDelivr pins and release links that name it do not resolve yet. Compared with 0.8.0-beta.7 it
 falls back to the last good relay list when fetching the list fails, and warns about ICE server
 URLs that native peers cannot use.
@@ -48,13 +48,14 @@ These changes since 0.8.0-beta.7 do not cover the same builds. "Native" is the n
 which Unity and Python wrappers load once they move to this version. "Wasm" is the npm package, the
 CDN files and the Wasm bundle.
 
-| Change in 0.8.0-beta.9 | Native | Wasm |
+| Change in 0.8.0-beta.10 | Native | Wasm |
 | --- | --- | --- |
 | Recovery when no Nostr relay can be reached at first, for example because the relay starts later | Yes. After `RoomJoinFailed` the engine keeps retrying in the background, at most about 36 seconds apart, and reports `RoomJoined` when it succeeds. Leave the room to stop it. Configuration errors are not retried | **No.** The join fails as before. The app has to call `join_room` or `join_room_async` again |
 | Synchronizing stored blocks and metadata to disk before a write reports success | Yes. On Linux and macOS the file and its directory entry are synchronized. On Windows only the file contents are; the rename is not waited for | **No.** A write succeeds when the browser closes the file in the Origin Private File System. Whether it survives a power cut depends on the browser |
 | Detecting a damaged local block and fetching it again | Yes | Yes |
 | Announcing the library version and wire generation in discovery, and refusing an incompatible peer with a reason in `get_stats()` | Yes | Yes |
 | Rooms with a chosen number of coordinates (`ndRooms`, experimental, off unless configured) | Yes, `update_position_nd_in_room` | Yes, `update_position_nd_in_room` |
+| `peerRoutes` in `get_stats()`: per room and peer, whether it is reachable (`state`) and what carries it (`path`: `webrtc`, `iceQuic`, `qmux`, `localLink` or `peerRelay`). `nodes` is unchanged | Yes | Yes. `iceQuic` and `qmux` never appear |
 | `memoryAvailable` in `get_stats()`, which tells a measured `memoryMb` from one that is not available | Yes. `true` on Linux, `false` on Windows and macOS | **No.** The field is absent |
 
 A damaged block is one whose bytes do not match its content ID (CID). It is never returned as
@@ -62,12 +63,12 @@ content. The engine fetches it from a peer that has it and replaces the local co
 provide it, the read fails. Storing data reports success for this node only and does not mean that
 another peer has a copy.
 
-Every peer in an `ndRooms` room has to run 0.8.0-beta.9 or later and use the same number of
+Every peer in an `ndRooms` room has to run 0.8.0-beta.10 or later and use the same number of
 dimensions, unit, range and message size limit for that room. Peers with other settings are refused.
 Rooms that are not listed in `ndRooms` keep the three-axis position API. The Unity, Python and
 JavaScript wrappers do not expose the new function yet.
 
-No `@tik-choco/mistlib-web` release requires 0.8.0-beta.9 yet. The wrapper requires an exact engine
+No `@tik-choco/mistlib-web` release requires 0.8.0-beta.10 yet. The wrapper requires an exact engine
 version, so check `npm view @tik-choco/mistlib-web@beta peerDependencies` before you install the two
 together.
 
@@ -96,9 +97,9 @@ in one Editor. Neither check has been run in a Unity Editor yet (see [Not checke
 
 | You run | Peer on the same engine version (supported) | Peer on another engine version (not supported) |
 | --- | --- | --- |
-| [Hosted tutorial](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/) and [demos](https://tik-choco-lab.github.io/mistlib-examples/examples/web/demos.html) (CDN `0.8.0-beta.6`) | Another tab or device running them; the mistlib-examples Unity or Python wrapper after `just fetch 0.8.0-beta.6`; `@tik-choco/mistlib-web@0.3.1-beta.7` with `@tik-choco/mistlib@0.8.0-beta.6` | The README tutorial (`0.8.0-beta.9`) and npm `beta` (`0.8.0-beta.7`); npm `latest` (`0.7.3`); the mistlib-unity package (`0.7.1`) |
-| npm `beta` (`0.8.0-beta.7`) | Another peer on npm `0.8.0-beta.7`; native `v0.8.0-beta.7` release libraries | The README tutorial in this checkout (`0.8.0-beta.9`); the hosted tutorial, demos and mistlib-examples (`0.8.0-beta.6`); npm `latest` (`0.7.3`); mistlib-unity (`0.7.1`) |
-| README [five-minute tutorial](README.md#five-minute-tutorial) (`0.8.0-beta.9`, once published) | Another tab or device running the README tutorial; native `v0.8.0-beta.9` release libraries | npm `0.8.0-beta.7`; the hosted tutorial, demos and mistlib-examples (`0.8.0-beta.6`); npm `latest` (`0.7.3`); mistlib-unity (`0.7.1`) |
+| [Hosted tutorial](https://tik-choco-lab.github.io/mistlib-examples/examples/web/tutorial/) and [demos](https://tik-choco-lab.github.io/mistlib-examples/examples/web/demos.html) (CDN `0.8.0-beta.6`) | Another tab or device running them; the mistlib-examples Unity or Python wrapper after `just fetch 0.8.0-beta.6`; `@tik-choco/mistlib-web@0.3.1-beta.7` with `@tik-choco/mistlib@0.8.0-beta.6` | The README tutorial (`0.8.0-beta.10`) and npm `beta` (`0.8.0-beta.7`); npm `latest` (`0.7.3`); the mistlib-unity package (`0.7.1`) |
+| npm `beta` (`0.8.0-beta.7`) | Another peer on npm `0.8.0-beta.7`; native `v0.8.0-beta.7` release libraries | The README tutorial in this checkout (`0.8.0-beta.10`); the hosted tutorial, demos and mistlib-examples (`0.8.0-beta.6`); npm `latest` (`0.7.3`); mistlib-unity (`0.7.1`) |
+| README [five-minute tutorial](README.md#five-minute-tutorial) (`0.8.0-beta.10`, once published) | Another tab or device running the README tutorial; native `v0.8.0-beta.10` release libraries | npm `0.8.0-beta.7`; the hosted tutorial, demos and mistlib-examples (`0.8.0-beta.6`); npm `latest` (`0.7.3`); mistlib-unity (`0.7.1`) |
 | npm `latest` (`0.7.3`) | Native `v0.7.3` release libraries | Everything on `0.8.0-beta.6` or later; mistlib-unity (`0.7.1`) |
 | mistlib-unity `0.7.1` | Another Unity project on mistlib-unity `0.7.1`; native `v0.7.1` release libraries; a web app on `@tik-choco/mistlib-web@0.3.0` with `@tik-choco/mistlib` 0.7.1 | Everything on `0.8.0-beta.6` or later; npm `latest` (`0.7.3`) |
 
@@ -111,6 +112,31 @@ and [Not checked](#not-checked)).
 To message a browser from Unity today, use the
 [mistlib-examples Unity wrapper](https://github.com/tik-choco-lab/mistlib-examples#exchange-messages-between-unity-and-a-browser),
 which pins the same `0.8.0-beta.6` engine as the hosted tutorial and demos.
+
+### A restarted peer in a room with older versions
+
+In a room of three or more, when a peer on `0.8.0-beta.10` or later restarts while two or more peers
+run `0.8.0-beta.6` or earlier, its direct connections may not come back. One such older peer can be
+enough. **Run the same version on every peer.** This is a limit of mixing versions, and the newer
+versions will not work around it.
+
+Without the direct connection, `PeerConnected` does not arrive for that peer. Messages may still
+arrive through a third peer, but do not rely on it. Waiting may not help: in one local check with
+`v0.7.3`, 5 of 6 restarted peers were still without it after 8 minutes.
+
+Trials in which the restarted peer had direct connections to both others again within 45 seconds,
+measured on 2026-12-24 with three native peers on one Linux x86_64 machine and a loopback relay:
+
+| Published release | Development build restarts, two published peers | Development build restarts, one published peer | Published peer restarts, two development peers |
+| --- | ---: | ---: | ---: |
+| `v0.7.3` | 2 / 6 | 2 / 6 | 6 / 6 |
+| `v0.8.0-beta.6` | 2 / 6 | 4 / 6 | 6 / 6 |
+| `v0.8.0-beta.7` | 6 / 6 | 6 / 6 | 6 / 6 |
+
+With the development build on all three peers it was 6 / 6. A restarting native development build next
+to two `0.8.0-beta.6` browser peers also reached 2 / 6. Of the releases up to `0.8.0-beta.6`, only the
+two in the table were measured. With `v0.7.3` and `v0.8.0-beta.6`, a room of two reconnected in every
+local trial.
 
 Matching versions is not enough. Both peers also need the same discovery settings: the same room,
 `inviteSalt` and `inviteCode`, and at least one Nostr relay that both peers can reach.
@@ -164,6 +190,43 @@ arrive first. It also happens when every peer runs `v0.7.3`.
   in browsers.
 - Or update the receiving peer to `0.8.0-beta.7` or later. The problem did not occur with those
   receivers in the same local tests, native only.
+
+### Messages sent after `PeerConnected` in a room of three
+
+Measured on 2026-12-24. In rooms that included `v0.7.3`, some `ReliableOrdered` messages did not
+arrive even though they were sent after the direct connections were back.
+
+**Setup.** Three native peers ran on one Linux x86_64 machine, in a container without external network
+access and with a loopback relay. Each peer sent a numbered `ReliableOrdered` message to each of the
+others about every 40 ms, before, during and after the restart. One peer was killed and started again
+under the same node ID. Counting began once the restarted peer and both others had reported
+`PeerConnected` for each other. Sending then went on for at least about 2.5 seconds, and messages in
+all six directions were counted. The development build was `0.8.0-beta.9`, which was never published.
+
+| Room | Trials | Trials with direct connections back within 45 seconds | Of those, trials with a loss | Messages lost / sent after that |
+| --- | ---: | ---: | ---: | ---: |
+| Development build only | 30 | 30 | 0 | 0 / 11,268 |
+| Development build and `v0.8.0-beta.7` | 54 | 54 | 0 | 0 / 20,242 |
+| Development build and `v0.8.0-beta.6` | 18 | 15 | 0 | 0 / 16,404 |
+| Development build and `v0.7.3` | 18 | 9 | 5 | 94 / 11,690 |
+
+Each mixed row adds up three rooms with equally many trials: two published peers or one published peer
+with a restarting development build, and a restarting published peer with two development peers. This
+was a separate run from
+[the reconnection results above](#a-restarted-peer-in-a-room-with-older-versions), so its counts differ.
+
+**What was observed with `v0.7.3`.** All 94 lost messages came from the restarted peer. In each affected
+direction, one run of 10 to 13 consecutive messages was missing, about the first half second after the
+connections were back, and later messages arrived. It happened in 4 of the 6 trials in which
+`v0.7.3` restarted, and in 1 of the 3 in which the development build restarted and reconnected.
+
+**What this does not show.** The cause has not been investigated. The counts are not a loss rate to
+expect in an application or on a real network: no application, browser, second machine, NAT, public
+relay or packet loss was part of the test. Zero losses means that none were seen in these trials.
+Messages sent before the direct connections were back are not in the table; some of them were lost in
+every kind of room.
+
+These observations do not change what is supported. That is set by [the rule](#the-rule) alone.
 
 These tests delayed the direct connection on purpose, on one machine with a local relay. How often
 this happens in normal use has not been measured.
@@ -241,11 +304,13 @@ identity while the other peer was away falls into this case.
 This does not widen [the rule](#the-rule): mixed versions remain unsupported. From now on, the
 release workflow (`compat.yml`) blocks a release when the candidate fails a pair marked `pass` in
 `qa/compat/expectations.json`. Today those are the pairs with the newest published build,
-`v0.8.0-beta.7`. Pairs with `v0.7.3` and `v0.6.6` are recorded only. Leaving the latest stable
-`v0.7.3` out of the blocking pairs is provisional: it avoids a gate that fails on the 8–9 second
-delay above, and will be reviewed. That delay is recorded per trial, apart from the pass counts.
+`v0.8.0-beta.7`. Pairs with `v0.7.3` and `v0.6.6` are recorded only, because a gate would fail on the
+8–9 second delay above. That delay is recorded per trial, apart from the pass counts. A separate job
+restarts one of three native peers: rooms with the development build only and with `v0.8.0-beta.7`
+must pass, and rooms with `v0.7.3` and `v0.8.0-beta.6` are recorded only (see
+[the results](#a-restarted-peer-in-a-room-with-older-versions)).
 
-Peers on `0.8.0-beta.9` and later announce their library version and wire generation in discovery.
+Peers on `0.8.0-beta.10` and later announce their library version and wire generation in discovery.
 `get_stats()` reports them under `protocol`, together with any peer that was refused and why.
 Peers that announce nothing, which includes every published release, are treated as the current
 wire generation 4.

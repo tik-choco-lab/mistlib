@@ -15,7 +15,7 @@
 
 MistLib 是一个 Rust 库，用于构建支持消息传递、共享存储和媒体的 P2P 应用。它为浏览器提供 WebAssembly，为游戏引擎和桌面应用提供原生库。节点通过 Nostr 中继发现彼此，无需运维专用的信令服务器。
 
-本文适用于 **mistlib v0.8.0-beta.9**。
+本文适用于 **mistlib v0.8.0-beta.10**。
 
 ## 快速试用
 
@@ -64,7 +64,7 @@ MistLib 适用于无需专用游戏服务器的小规模对战或合作游戏。
 import init, {
   init_with_config, join_room_async, register_event_callback,
   send_message_in_room, Delivery, MistEvent,
-} from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.9/mistlib_wasm.js";
+} from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.10/mistlib_wasm.js";
 
 const id = prompt("Your player ID")?.trim();
 const inviteCode = prompt("Shared invite code")?.trim();
@@ -130,7 +130,7 @@ try {
   const {
     default: init, init_with_config, join_room_async, send_message_in_room,
     register_event_callback, MistEvent, Delivery,
-  } = await import("https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.9/mistlib_wasm.js");
+  } = await import("https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.10/mistlib_wasm.js");
   await init();
   const ready = init_with_config(nodeId, JSON.stringify({
     signaling: { mode: "nostr", nostr: { inviteSalt: "mistlib-quickstart", inviteCode } },
@@ -166,7 +166,7 @@ try {
 运行示例时请安装指定版本。npm 的 dist-tag 指向各发布渠道的最新版本。
 
 ```sh
-npm install --save-exact @tik-choco/mistlib@0.8.0-beta.9  # 本 README 对应的版本
+npm install --save-exact @tik-choco/mistlib@0.8.0-beta.10  # 本 README 对应的版本
 npm install @tik-choco/mistlib@beta                       # 最新的 beta，每次发布 beta 都会变化
 npm install @tik-choco/mistlib                            # 最新的 stable（`latest`），可能与本 README 的版本不同
 ```
@@ -174,11 +174,11 @@ npm install @tik-choco/mistlib                            # 最新的 stable（`
 不想引入构建流程？固定同一版本后直接从 CDN 引入：
 
 ```js
-import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.9/mistlib_wasm.js";
+import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.10/mistlib_wasm.js";
 ```
 
 面向游戏引擎和桌面应用，请从
-[对应版本的发布页](https://github.com/tik-choco-lab/mistlib/releases/tag/v0.8.0-beta.9)
+[对应版本的发布页](https://github.com/tik-choco-lab/mistlib/releases/tag/v0.8.0-beta.10)
 下载同一版本的原生构建。请通过标签打开预发布版本。`releases/latest` 只显示稳定版。
 
 | 平台 | 文件 | 库 |
@@ -292,7 +292,9 @@ send_message("", new TextEncoder().encode("hello"), Delivery.Reliable); // "" �
 | `send_message_in_room(room_id: string, target_id: string, data: Uint8Array, method: number): void` | 经由指定房间发送。未加入时抛出异常 |
 | `get_neighbors(): string` / `get_all_nodes(): string` | 以 JSON 获取当前视图 |
 | `get_neighbors_in_room(room_id: string): string` / `get_all_nodes_in_room(room_id: string): string` | 以 JSON 获取指定房间的邻居和节点信息。尚未加入该房间时抛出异常 |
-| `register_event_callback(callback: Function): void` | 以 `callback(eventType, fromId, payload, roomId)` 接收节点、兴趣区域与房间事件 |
+| `set_node_identity(publicKey: Uint8Array, sign: Function): string` / `clear_node_identity(): void` | 在加入房间前调用，设置返回的节点 ID 所对应的 Ed25519 密钥。`sign(message)` 返回签名或其 `Promise`。其他成员无法冒用该 ID，对方直接收到的消息中 `senderAuth` 为 `1` |
+| `node_id_for_public_key(publicKey: Uint8Array): string` | 返回与 Ed25519 公钥对应的节点 ID |
+| `register_event_callback(callback: Function): void` | 以 `callback(eventType, fromId, payload, roomId, via, senderAuth)` 接收节点、兴趣区域与房间事件。除非 `senderAuth` 为 `1`，否则不要把 `fromId` 用作授权依据 |
 | `storage_add(name: string, data: Uint8Array): Promise<string>` | 保存数据块，resolve 为其内容 ID（CID） |
 | `storage_get(root_cid: string): Promise<Uint8Array>` | 按 CID 获取数据块 |
 | `get_version(): string` / `get_build_info(): string` | 发布版本，以及描述已加载构建的 JSON |
@@ -335,10 +337,14 @@ WASM 中已弃用、但在本版本中仍可使用的函数：
 `get_build_info()` 返回包含 `version`、`commit`、`dirty`、`profile` 和 `target` 的 JSON 字符串。
 即使发布版本相同，也可以确认其对应的源代码提交以及是否包含本地修改。
 
-**投递模式** —— `Delivery.Reliable`（`0`）必达且保持顺序；`Delivery.UnreliableOrdered`
+**投递模式** —— 描述连接正常持续期间的重传与顺序特性。
+`Delivery.Reliable`（`0`）会重传丢失的数据并保持顺序；`Delivery.UnreliableOrdered`
 （`1`）可能丢失但绝不乱序；`Delivery.Unreliable`（`2`）可能丢失或乱序，延迟最低。
-`Delivery.ReliableUnordered`（`3`）保证可靠投递，不保证顺序；可选通道不可用时回退到可靠有序通道。
+`Delivery.ReliableUnordered`（`3`）会重传丢失的数据，但不保证顺序；可选通道不可用时回退到可靠有序通道。
 事件 ID 同样可以从 `MistEvent` 取得。
+
+任何模式都不保证消息能跨越断线或重连送达，也不表示对方应用已处理完消息。
+如有需要，请在应用层设计消息 ID、ACK（确认）、重发和去重。
 
 ## 配置
 
@@ -349,7 +355,7 @@ WASM 中已弃用、但在本版本中仍可使用的函数：
 | --- | --- | --- |
 | `signaling.mode` | `"nostr_auto"` | `"nostr_auto"` 先尝试环回地址上的中继，均无法连接时再使用其他中继；`"nostr"` 连接所有中继；`"websocket"` 使用 WebSocket 信令 |
 | `signaling.nostr.relays` | *(空)* | 用于节点发现的中继。留空时会在启动阶段联网获取中继列表，若想自行掌控请显式指定 |
-| `signaling.nostr.inviteSalt` / `inviteCode` | 占位值 | 将发现范围限定到你的应用的共享密钥 |
+| `signaling.nostr.inviteSalt` / `inviteCode` | 占位值 | 将发现范围限定到你的应用的共享密钥。占位值是公开的，使用它们时 mistlib 只连接本机回环中继。请设置自己的值，并为 `inviteCode` 使用较长的随机值 |
 | `aoiRange` | `10.0` | 视为「附近」的半径（世界单位） |
 | `maxConnectionCount` | `30` | 同时连接数的上限 |
 | `hopCount` | `2` | 消息中继的最大跳数 |
@@ -362,7 +368,7 @@ WASM 中已弃用、但在本版本中仍可使用的函数：
 默认的 `iceServers` 包含三个公共 STUN 服务器，不包含 TURN 服务器。STUN 帮助对等节点建立直连。移动网络、运营商级 NAT（CGNAT）或防火墙导致无法直连时，TURN 服务器可以中继流量。
 
 1. 确认两个节点使用相同的邀请码加入了同一房间。让同一对节点换个网络重试。如果换网后能连接，但使用手机热点或企业网络时一直等待，请尝试 TURN。
-2. 在两个节点上，将示例中的 `iceServers` 数组加入传给 `init_with_config` 的 JSON。该数组会替换默认列表，因此请保留仍需使用的 STUN 服务器。将 TURN URL、`username` 和 `credential` 替换为两个节点都能访问的 TURN 服务器所提供的值。如果 UDP 被封锁，且服务器支持 TCP，浏览器节点可以使用 `turn:turn.example.com:3478?transport=tcp` 这样的 TURN 端点。原生节点目前需要通过 UDP 访问 TURN 服务器。TCP 或 `turns:` URL 不会为原生节点提供中继。详见 [TURN from native peers](CONNECTIVITY.md#turn-from-native-peers)。
+2. 在两个节点上，将示例中的 `iceServers` 数组加入传给 `init_with_config` 的 JSON。该数组会替换默认列表，因此请保留仍需使用的 STUN 服务器。将 TURN URL、`username` 和 `credential` 替换为两个节点都能访问的 TURN 服务器所提供的值。如果 UDP 被封锁，请使用服务器提供的 TCP 或 TLS 端点，例如 `turns:turn.example.com:443`。如果网络要求使用代理，还需为原生节点设置 `HTTPS_PROXY`。原生节点需要 0.8.0-beta.10 或更高版本才支持这两项。详见 [Networks that block UDP or require a proxy](CONNECTIVITY.md#networks-that-block-udp-or-require-a-proxy)。
 3. 重启两个节点并重新加入房间，确认一个节点发送的消息能被另一个节点收到。
 
 ```json

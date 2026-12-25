@@ -64,6 +64,23 @@ pub(super) enum Frame {
         circuit: u64,
         reason: u8,
     },
+    // The variants below were added later: append only, so that older nodes
+    // keep decoding the ones above and ignore these.
+    /// relay → relay: members registered with and directly connected to the
+    /// sender, i.e. the targets it accepts `TransitOpen` for.
+    RelayPeers {
+        accepting: bool,
+        peers: Vec<NodeId>,
+    },
+    /// relay → relay: `initiator` (a neighbour of the sending relay) wants
+    /// `peer` (a neighbour of the receiving one). Never forwarded again.
+    TransitOpen {
+        circuit: u64,
+        initiator: NodeId,
+        peer: NodeId,
+        nonce: [u8; 32],
+        tag: [u8; 16],
+    },
 }
 
 pub(super) fn encode(from: &NodeId, frame: &Frame) -> Bytes {
@@ -132,7 +149,13 @@ pub(super) fn decode(data: &[u8]) -> Option<Frame> {
         Frame::Advert { peers, load, .. } => {
             peers.len() <= MAX_ADVERT_PEERS && *load <= 100 && peers.iter().all(id_ok)
         }
+        Frame::RelayPeers { peers, .. } => {
+            peers.len() <= MAX_ADVERT_PEERS && peers.iter().all(id_ok)
+        }
         Frame::Open { peer, .. } | Frame::RelayedOpen { peer, .. } => id_ok(peer),
+        Frame::TransitOpen {
+            initiator, peer, ..
+        } => id_ok(initiator) && id_ok(peer),
         _ => true,
     };
     valid.then_some(frame)
@@ -166,6 +189,17 @@ mod tests {
                 load: 3,
                 registered: false,
                 peers: vec![NodeId("b".into())],
+            },
+            Frame::RelayPeers {
+                accepting: true,
+                peers: vec![NodeId("b".into())],
+            },
+            Frame::TransitOpen {
+                circuit: 1,
+                initiator: NodeId("a".into()),
+                peer: NodeId("b".into()),
+                nonce: [1; 32],
+                tag: [2; 16],
             },
         ] {
             let bytes = encode(&from, &frame);

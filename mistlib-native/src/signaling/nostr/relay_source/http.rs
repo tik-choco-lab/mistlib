@@ -71,17 +71,24 @@ fn decode_chunked_body(mut body: &[u8]) -> Result<Vec<u8>> {
             .ok_or_else(|| MistError::Network("invalid chunked response".to_string()))?;
         let size_line = std::str::from_utf8(&body[..line_end])
             .map_err(|_| MistError::Network("invalid chunk size".to_string()))?;
-        let size = usize::from_str_radix(size_line.split(';').next().unwrap_or_default(), 16)
+        let digits = size_line.split(';').next().unwrap_or_default();
+        // `from_str_radix` also accepts a leading `+`, which is not a valid chunk size.
+        if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(MistError::Network("invalid chunk size".to_string()));
+        }
+        let size = usize::from_str_radix(digits, 16)
             .map_err(|_| MistError::Network("invalid chunk size".to_string()))?;
         body = &body[line_end + 2..];
         if size == 0 {
             return Ok(decoded);
         }
-        if body.len() < size + 2 || &body[size..size + 2] != b"\r\n" {
-            return Err(MistError::Network("invalid chunked response".to_string()));
-        }
-        decoded.extend_from_slice(&body[..size]);
-        body = &body[size + 2..];
+        // `size` is untrusted and may be close to `usize::MAX`: never do arithmetic on it.
+        let (chunk, rest) = body
+            .split_at_checked(size)
+            .and_then(|(chunk, rest)| Some((chunk, rest.strip_prefix(b"\r\n")?)))
+            .ok_or_else(|| MistError::Network("invalid chunked response".to_string()))?;
+        decoded.extend_from_slice(chunk);
+        body = rest;
     }
 }
 
@@ -114,7 +121,8 @@ fn status_code_is_success(status: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_header, parse_response, request};
+    use super::{decode_chunked_body, host_header, parse_response, request};
+    use crate::error::MistError;
     use url::Url;
 
     #[test]
@@ -135,6 +143,64 @@ mod tests {
         .unwrap();
 
         assert_eq!(body, "hello");
+    }
+
+    #[test]
+    fn decodes_valid_chunked_bodies() {
+        let cases: [(&[u8], &[u8]); 5] = [
+            (b"0\r\n\r\n", b""),
+            (b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", b"hello world"),
+            (b"5;name=value\r\nhello\r\n0\r\n\r\n", b"hello"),
+            (b"000A\r\n0123456789\r\n0\r\n\r\n", b"0123456789"),
+            (b"4\r\na\r\nb\r\n0\r\n\r\n", b"a\r\nb"),
+        ];
+        for (body, expected) in cases {
+            assert_eq!(decode_chunked_body(body).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_chunk_lengths_without_panicking() {
+        let sizes = [
+            format!("{:x}", usize::MAX),
+            format!("{:x}", usize::MAX - 1),
+            format!("{:x}", usize::MAX - 2),
+            format!("{:x}", isize::MAX),
+            format!("{:x}0", usize::MAX), // does not fit in usize
+            "6".to_string(),              // one byte into the trailing CRLF
+            "7".to_string(),
+            "8".to_string(),
+        ];
+        for size in sizes {
+            for prefix in ["", "2\r\nok\r\n"] {
+                let body = format!("{prefix}{size}\r\nhello\r\n");
+                let result = decode_chunked_body(body.as_bytes());
+                assert!(matches!(result, Err(MistError::Network(_))), "{body:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_chunked_bodies() {
+        let cases: [&[u8]; 13] = [
+            b"",
+            b"5",
+            b"5\r\n",
+            b"5\r\nhel",
+            b"5\r\nhello",
+            b"5\r\nhello\r",
+            b"5\r\nhelloXX0\r\n\r\n",
+            b"4\r\nhello\r\n0\r\n\r\n",
+            b"5\r\nhello\r\n",
+            b"\r\nhello\r\n",
+            b"-5\r\nhello\r\n0\r\n\r\n",
+            b"+5\r\nhello\r\n0\r\n\r\n",
+            b"\xff\r\nhello\r\n0\r\n\r\n",
+        ];
+        for body in cases {
+            let result = decode_chunked_body(body);
+            assert!(matches!(result, Err(MistError::Network(_))), "{body:?}");
+        }
     }
 
     #[test]

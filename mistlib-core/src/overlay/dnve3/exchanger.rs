@@ -24,6 +24,7 @@ pub struct DNVE3Exchanger {
     aoi_range: f32,
     node_list_aoi_extra_limit: usize,
     hop_count: u32,
+    distance_layers: usize,
 }
 
 impl DNVE3Exchanger {
@@ -46,6 +47,7 @@ impl DNVE3Exchanger {
             aoi_range: config.dnve.aoi_range,
             node_list_aoi_extra_limit: config.limits.max_connection_count as usize,
             hop_count: config.limits.hop_count,
+            distance_layers: config.dnve.distance_layers as usize,
         }
     }
 

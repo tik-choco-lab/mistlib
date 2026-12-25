@@ -6,7 +6,7 @@ use mistlib_core::signaling::nostr::closed::{
 };
 use mistlib_core::signaling::nostr::{
     discovery_filter, message_filter, parse_relay_message, req_frame_json, split_local_relays,
-    RelayMessage,
+    RelayMessage, PLACEHOLDER_INVITE_HINT,
 };
 use mistlib_core::signaling::reconnect::ReconnectBackoff;
 use mistlib_core::signaling::MessageContent;
@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::time::Instant;
-use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
+use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_util::sync::CancellationToken;
 
 /// Per-attempt deadline of background reconnects: the supervisor of an
@@ -54,8 +54,7 @@ enum RelayAttempts {
 
 const LOCAL_ATTEMPT: RelayAttempts = RelayAttempts::Single(RELAY_CONNECT_ATTEMPT_TIMEOUT);
 
-type RelayStream =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type RelayStream = crate::proxy::WebSocket;
 
 /// Why one connection attempt failed, and whether a new attempt may help.
 #[derive(Debug)]
@@ -221,6 +220,7 @@ impl NostrSignaler {
         incoming_tx: mpsc::Sender<MessageContent>,
         retry_remote: bool,
     ) -> crate::error::Result<()> {
+        self.vouch_for_identity().await?;
         *self.retry_incoming.lock().await = Some(incoming_tx.clone());
         let cancel = CancellationToken::new();
         {
@@ -289,6 +289,10 @@ impl NostrSignaler {
             .await
         {
             Ok(())
+        } else if self.local_relays_only {
+            Err(crate::error::MistError::Network(format!(
+                "NostrSignaler: failed to connect to any relay; {PLACEHOLDER_INVITE_HINT}"
+            )))
         } else {
             Err(Self::connection_failed())
         }
@@ -473,12 +477,12 @@ impl NostrSignaler {
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ConnectFailure::cancelled()),
-            result = tokio::time::timeout(timeout, connect_async(relay)) => result,
+            result = tokio::time::timeout(timeout, crate::proxy::connect_websocket(relay)) => result,
         };
         match result {
             Err(_) => Err(ConnectFailure::timed_out(relay, timeout)),
             Ok(Err(err)) => Err(ConnectFailure::handshake(err)),
-            Ok(Ok((ws_stream, _))) => Ok(ws_stream),
+            Ok(Ok(ws_stream)) => Ok(ws_stream),
         }
     }
 

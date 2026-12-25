@@ -1,3 +1,4 @@
+use crate::overlay::message::ReceivedMessage;
 use crate::signaling::MessageContent;
 use crate::types::NodeId;
 use std::collections::{BTreeMap, HashMap};
@@ -17,15 +18,47 @@ pub const REORDER_MAX_SOURCES: usize = 1024;
 /// fill the gap before it's force-flushed and the late arrival is dropped.
 pub const REORDER_GAP_TIMEOUT: Duration = Duration::from_secs(8);
 
-struct SourceState {
+/// Largest sequence number accepted. Senders count up from 1 per destination,
+/// so no real stream gets near it, and `seq + 1` can never overflow.
+pub const REORDER_MAX_SEQ: u64 = 1 << 48;
+/// Payload bytes buffered per source before the gap is force-flushed.
+pub const REORDER_MAX_BYTES_PER_SOURCE: usize = 16 * 1024 * 1024;
+/// Payload bytes buffered across all sources before the source that is adding
+/// to them is force-flushed.
+pub const REORDER_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// What the buffer holds: something whose payload size counts against the caps.
+pub trait Buffered {
+    fn payload_bytes(&self) -> usize;
+}
+
+impl Buffered for MessageContent {
+    fn payload_bytes(&self) -> usize {
+        match self {
+            MessageContent::Raw(data) => data.len(),
+            MessageContent::Overlay(msg) => msg.payload.len(),
+            MessageContent::Data(data) => data.data.len() + data.room_id.len(),
+        }
+    }
+}
+
+impl Buffered for ReceivedMessage {
+    fn payload_bytes(&self) -> usize {
+        self.content.payload_bytes()
+    }
+}
+
+struct SourceState<T> {
     next_expected: u64,
-    buffered: BTreeMap<u64, MessageContent>,
+    buffered: BTreeMap<u64, T>,
+    /// Sum of `payload_bytes` over `buffered`.
+    buffered_bytes: usize,
     /// When the current gap first appeared; drives the time-based flush.
     gap_since: Option<Instant>,
     last_activity: Instant,
 }
 
-impl SourceState {
+impl<T> SourceState<T> {
     fn new(now: Instant) -> Self {
         Self {
             // The sender assigns per-destination seq starting at 1, so a fresh
@@ -34,6 +67,7 @@ impl SourceState {
             // never fills and the cap/timeout stall protection re-baselines it.
             next_expected: 1,
             buffered: BTreeMap::new(),
+            buffered_bytes: 0,
             gap_since: None,
             last_activity: now,
         }
@@ -46,7 +80,7 @@ impl SourceState {
     /// buffered message (i.e. the half-open range `next_expected..first_buffered`
     /// was never delivered), or `None` if the flush was contiguous. Callers
     /// use this purely for observability (logging); behavior is unchanged.
-    fn flush(&mut self, out: &mut Vec<MessageContent>) -> Option<(u64, u64)> {
+    fn flush(&mut self, out: &mut Vec<T>) -> Option<(u64, u64)> {
         let skipped = self.buffered.keys().next().and_then(|&first| {
             if first > self.next_expected {
                 Some((self.next_expected, first))
@@ -59,6 +93,7 @@ impl SourceState {
                 out.push(content);
             }
             self.next_expected = max_seq + 1;
+            self.buffered_bytes = 0;
         }
         self.gap_since = None;
         skipped
@@ -72,19 +107,23 @@ impl SourceState {
 /// background timer and is shared with WASM, so ordering never depends on a wall
 /// clock being polled elsewhere. Memory is bounded per source and per source count;
 /// delivery is never blocked indefinitely.
-pub struct ReorderBuffer {
-    sources: HashMap<NodeId, SourceState>,
+pub struct ReorderBuffer<T = MessageContent> {
+    sources: HashMap<NodeId, SourceState<T>>,
     max_per_source: usize,
     max_sources: usize,
+    max_source_bytes: usize,
+    max_total_bytes: usize,
     gap_timeout: Duration,
 }
 
-impl ReorderBuffer {
+impl<T: Buffered> ReorderBuffer<T> {
     pub fn new(max_per_source: usize, max_sources: usize, gap_timeout: Duration) -> Self {
         Self {
             sources: HashMap::new(),
             max_per_source,
             max_sources,
+            max_source_bytes: REORDER_MAX_BYTES_PER_SOURCE,
+            max_total_bytes: REORDER_MAX_BYTES,
             gap_timeout,
         }
     }
@@ -133,22 +172,11 @@ impl ReorderBuffer {
     }
 
     /// Accepts an inbound message and returns the messages now deliverable, in order.
-    pub fn accept(
-        &mut self,
-        from: &NodeId,
-        seq: u64,
-        content: MessageContent,
-    ) -> Vec<MessageContent> {
+    pub fn accept(&mut self, from: &NodeId, seq: u64, content: T) -> Vec<T> {
         self.accept_at(from, seq, content, Instant::now())
     }
 
-    fn accept_at(
-        &mut self,
-        from: &NodeId,
-        seq: u64,
-        content: MessageContent,
-        now: Instant,
-    ) -> Vec<MessageContent> {
+    fn accept_at(&mut self, from: &NodeId, seq: u64, content: T, now: Instant) -> Vec<T> {
         // seq == 0 means "no sequencing": deliver immediately, never buffer.
         // If this source already has a pending gap (from earlier ReliableOrdered
         // traffic), still drive its stale-gap flush so an unreliable/broadcast
@@ -179,8 +207,21 @@ impl ReorderBuffer {
             return vec![content];
         }
 
+        if seq > REORDER_MAX_SEQ {
+            tracing::warn!("[Reorder] dropping message from {from}: implausible seq={seq}");
+            return Vec::new();
+        }
+
         self.evict_sources_if_needed(from, now);
 
+        // Only a message that will be held needs the total.
+        let expected = self.sources.get(from).map_or(1, |s| s.next_expected);
+        let total_bytes: usize = if seq > expected {
+            self.sources.values().map(|s| s.buffered_bytes).sum()
+        } else {
+            0
+        };
+        let (max_source_bytes, max_total_bytes) = (self.max_source_bytes, self.max_total_bytes);
         let max_per_source = self.max_per_source;
         let gap_timeout = self.gap_timeout;
         let state = self
@@ -243,6 +284,7 @@ impl ReorderBuffer {
             out.push(content);
             state.next_expected += 1;
             while let Some(next) = state.buffered.remove(&state.next_expected) {
+                state.buffered_bytes -= next.payload_bytes();
                 out.push(next);
                 state.next_expected += 1;
             }
@@ -253,17 +295,25 @@ impl ReorderBuffer {
             };
         } else {
             // seq > next_expected: hold until the gap fills.
-            state.buffered.insert(seq, content);
+            let added = content.payload_bytes();
+            state.buffered_bytes += added;
+            if let Some(replaced) = state.buffered.insert(seq, content) {
+                state.buffered_bytes -= replaced.payload_bytes();
+            }
             if state.gap_since.is_none() {
                 state.gap_since = Some(now);
             }
             let buffered_count = state.buffered.len();
-            if buffered_count > max_per_source {
+            let buffered_bytes = state.buffered_bytes;
+            if buffered_count > max_per_source
+                || buffered_bytes > max_source_bytes
+                || total_bytes + added > max_total_bytes
+            {
                 if let Some((skip_from, skip_to)) = state.flush(&mut out) {
                     tracing::warn!(
-                        "[Reorder] buffer cap exceeded ({} > {}): forced flush from {} skipped seq {}..={}",
+                        "[Reorder] buffer cap exceeded ({} messages, {} bytes): forced flush from {} skipped seq {}..={}",
                         buffered_count,
-                        max_per_source,
+                        buffered_bytes,
                         from,
                         skip_from,
                         skip_to - 1
@@ -286,7 +336,7 @@ impl ReorderBuffer {
     /// Returns `(source, messages)` pairs, messages in seq order, for every
     /// source flushed. Sources with no pending gap, or a gap that hasn't yet
     /// reached the timeout, are left untouched.
-    pub fn flush_expired(&mut self, now: Instant) -> Vec<(NodeId, Vec<MessageContent>)> {
+    pub fn flush_expired(&mut self, now: Instant) -> Vec<(NodeId, Vec<T>)> {
         let gap_timeout = self.gap_timeout;
         let mut flushed = Vec::new();
         for (id, state) in self.sources.iter_mut() {
@@ -329,7 +379,7 @@ impl ReorderBuffer {
     }
 }
 
-impl Default for ReorderBuffer {
+impl<T: Buffered> Default for ReorderBuffer<T> {
     fn default() -> Self {
         Self::new(
             REORDER_MAX_PER_SOURCE,
@@ -350,6 +400,43 @@ mod tests {
 
     fn raw(tag: &str) -> MessageContent {
         MessageContent::Raw(Bytes::copy_from_slice(tag.as_bytes()))
+    }
+
+    #[test]
+    fn implausible_seq_neither_overflows_nor_moves_the_stream() {
+        let mut buf = ReorderBuffer::default();
+        let from = node("a");
+        for seq in [u64::MAX, u64::MAX - 1, REORDER_MAX_SEQ + 1] {
+            assert!(buf.accept(&from, seq, raw("bad")).is_empty());
+            assert!(!buf.has_source(&from));
+        }
+        assert_eq!(buf.accept(&from, 1, raw("m1")).len(), 1);
+        assert_eq!(buf.accept(&from, 2, raw("m2")).len(), 1);
+    }
+
+    #[test]
+    fn buffered_bytes_are_bounded_per_source_and_in_total() {
+        let mut buf = ReorderBuffer::default();
+        (buf.max_source_bytes, buf.max_total_bytes) = (10, 15);
+        let bytes = |buf: &ReorderBuffer, id: &str| buf.sources[&node(id)].buffered_bytes;
+
+        assert!(buf.accept(&node("a"), 2, raw("12345")).is_empty());
+        assert!(buf.accept(&node("a"), 3, raw("12345")).is_empty());
+        // Replacing a held message does not count twice.
+        assert!(buf.accept(&node("a"), 3, raw("54321")).is_empty());
+        assert_eq!(bytes(&buf, "a"), 10);
+        assert_eq!(buf.accept(&node("a"), 4, raw("1")).len(), 3);
+        assert_eq!(bytes(&buf, "a"), 0);
+
+        // Filling the gap releases the bytes as well.
+        assert!(buf.accept(&node("b"), 2, raw("12345678")).is_empty());
+        assert_eq!(buf.accept(&node("b"), 1, raw("x")).len(), 2);
+        assert_eq!(bytes(&buf, "b"), 0);
+
+        // Over the total, only the source that is adding gets flushed.
+        assert!(buf.accept(&node("c"), 2, raw("1234567890")).is_empty());
+        assert_eq!(buf.accept(&node("d"), 2, raw("123456")).len(), 1);
+        assert_eq!((bytes(&buf, "c"), bytes(&buf, "d")), (10, 0));
     }
 
     /// Gap timeout used by tests that need a concrete, short threshold to

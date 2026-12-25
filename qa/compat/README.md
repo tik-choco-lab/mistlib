@@ -27,6 +27,17 @@ Use `--slots` and `--pairs` with comma-separated names to select rows. Use `--st
 
 Add `--quick` for one trial of `first,messages,broadcast` on native-native pairs. Quick mode overrides the pair, trial and step selections and needs only the development native artifact.
 
+## Restart in a room of three
+
+`compat_restart.mjs` kills one of three native peers and starts it again under the same node ID. A trial passes when that peer has direct links to both others again within the deadline and no message arrives out of order or twice. Lost messages are recorded only. Two-peer pairs cannot show this, because the links can depend on what the third peer forwards.
+
+```sh
+just qa compat-restart
+just qa compat-restart --slots latest-stable,deployed-release
+```
+
+For each release it covers two published peers with a restarting development build, one published peer with a restarting development build, and a restarting published peer with two development peers. `restart` in `expectations.json` lists the slots; `dev-dev` and `previous-release` must pass. `restartSlots` in `baselines.json` pins releases used only here. `--out` receives `RESTART.md`, `restart.json` and the client logs, and the exit codes are those of the matrix. The library must be built with `MISTLIB_BUILD_COMMIT` set to the commit passed as `--commit`.
+
 ## Results and expectations
 
 `--out` is a directory such as `qa/results/compat/<date>/` or a dated directory under `docs/investigation/`. It receives `MATRIX.md`, `matrix.json`, and the individual `connect_eval` reports and client logs. The JSON includes the loaded build identities, artifact hashes, timings, shims used, and failure and skip reasons.

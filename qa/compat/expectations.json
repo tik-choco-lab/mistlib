@@ -3,23 +3,19 @@
   "latest-stable": {
     "native-native": {
       "expect": "measure",
-      "reason": "PROVISIONAL decision (2026-12-18), to be confirmed by the release owner: v0.7.3 passed every step, but after a rejoin it holds ReliableOrdered messages for about 8-9 s (fixed in 0.8.0-beta.7), close to the 10 s delivery deadline, so gating would fail on timing. The delay is recorded per trial in matrix.json (rejoinDelay). Revisit when the latest stable is 0.8.x or later.",
-      "provisional": true
+      "reason": "Decided by the release owner on 2026-12-24: recorded, not guaranteed. v0.7.3 passed every two-peer step, but after a rejoin or restart it holds ReliableOrdered messages for about 8-9 s (fixed in 0.8.0-beta.7), close to the 10 s delivery deadline, so gating would fail on timing. The delay is recorded per trial in matrix.json (rejoinDelay)."
     },
     "wasm-wasm": {
       "expect": "measure",
-      "reason": "PROVISIONAL decision (2026-12-18), to be confirmed by the release owner: v0.7.3 passed every step, but after a rejoin it holds ReliableOrdered messages for about 8-9 s (fixed in 0.8.0-beta.7), close to the 10 s delivery deadline, so gating would fail on timing. The delay is recorded per trial in matrix.json (rejoinDelay). Revisit when the latest stable is 0.8.x or later.",
-      "provisional": true
+      "reason": "Decided by the release owner on 2026-12-24: recorded, not guaranteed. v0.7.3 passed every two-peer step, but after a rejoin or restart it holds ReliableOrdered messages for about 8-9 s (fixed in 0.8.0-beta.7), close to the 10 s delivery deadline, so gating would fail on timing. The delay is recorded per trial in matrix.json (rejoinDelay)."
     },
     "native-wasm": {
       "expect": "measure",
-      "reason": "PROVISIONAL decision (2026-12-18), to be confirmed by the release owner: v0.7.3 passed every step, but after a rejoin it holds ReliableOrdered messages for about 8-9 s (fixed in 0.8.0-beta.7), close to the 10 s delivery deadline, so gating would fail on timing. The delay is recorded per trial in matrix.json (rejoinDelay). Revisit when the latest stable is 0.8.x or later.",
-      "provisional": true
+      "reason": "Decided by the release owner on 2026-12-24: recorded, not guaranteed. v0.7.3 passed every two-peer step, but after a rejoin or restart it holds ReliableOrdered messages for about 8-9 s (fixed in 0.8.0-beta.7), close to the 10 s delivery deadline, so gating would fail on timing. The delay is recorded per trial in matrix.json (rejoinDelay)."
     },
     "wasm-native": {
       "expect": "measure",
-      "reason": "PROVISIONAL decision (2026-12-18), to be confirmed by the release owner: v0.7.3 passed every step, but after a rejoin it holds ReliableOrdered messages for about 8-9 s (fixed in 0.8.0-beta.7), close to the 10 s delivery deadline, so gating would fail on timing. The delay is recorded per trial in matrix.json (rejoinDelay). Revisit when the latest stable is 0.8.x or later.",
-      "provisional": true
+      "reason": "Decided by the release owner on 2026-12-24: recorded, not guaranteed. v0.7.3 passed every two-peer step, but after a rejoin or restart it holds ReliableOrdered messages for about 8-9 s (fixed in 0.8.0-beta.7), close to the 10 s delivery deadline, so gating would fail on timing. The delay is recorded per trial in matrix.json (rejoinDelay)."
     }
   },
   "previous-release": {
@@ -67,6 +63,24 @@
     },
     "native-wasm": {
       "expect": "pass"
+    }
+  },
+  "restart": {
+    "dev-dev": {
+      "expect": "pass",
+      "reason": "Peers of the same build must reconnect directly after a restart."
+    },
+    "previous-release": {
+      "expect": "pass",
+      "reason": "The newest published build must keep reconnecting with develop, whichever side restarts."
+    },
+    "latest-stable": {
+      "expect": "measure",
+      "reason": "Decided by the release owner on 2026-12-24: recorded, not guaranteed. A restarted development build may not get its direct links back in a room with this release; see COMPATIBILITY.md."
+    },
+    "deployed-release": {
+      "expect": "measure",
+      "reason": "Decided by the release owner on 2026-12-24: recorded, not guaranteed. A restarted development build may not get its direct links back in a room with this release; see COMPATIBILITY.md."
     }
   }
 }

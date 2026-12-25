@@ -95,9 +95,9 @@ impl MistEngine {
         let Some(ov) = self.running_context().and_then(|ctx| ctx.overlay.clone()) else {
             return;
         };
-        for (from, contents) in ov.flush_expired_inbound() {
-            for content in contents {
-                self.handle_message_content(from.clone(), content);
+        for (from, messages) in ov.flush_expired_inbound() {
+            for message in messages {
+                self.handle_message_content(from.clone(), message);
             }
         }
     }
@@ -337,6 +337,82 @@ mod tests {
         for event in losses {
             assert_eq!(event.1, local);
             assert_eq!(event.2, ALL_CONNECTIONS_LOST_PAYLOAD);
+        }
+    }
+    /// (event code, claimed sender, neighbour that handed it over, payload)
+    type ReceivedMessage = (u32, NodeId, NodeId, Vec<u8>);
+    #[derive(Default)]
+    struct Messages(Mutex<Vec<ReceivedMessage>>);
+    impl EngineEventHandler for Messages {
+        fn on_event(&self, _: EngineEvent) {
+            panic!("a message must be reported with its neighbour");
+        }
+        fn on_message(&self, event: EngineEvent, via: &NodeId) {
+            let (code, from, data) = event.into_application_event();
+            self.0.lock().unwrap().push((code, from, via.clone(), data));
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_report_the_neighbour_each_of_them_arrived_from() {
+        use crate::overlay::{wire, OverlayEnvelope, OverlayMessage};
+        use crate::transport::NetworkEvent;
+
+        for with_overlay in [true, false] {
+            let engine = MistEngine::new(Arc::new(Runtime));
+            let messages = Arc::new(Messages::default());
+            engine.set_event_handler(messages.clone());
+            let [local, alice, relay] =
+                ["local", "alice", "relay"].map(|id| NodeId(id.to_string()));
+            let overlay = with_overlay.then(|| {
+                Arc::new(OverlayRouter::new(
+                    &engine.config.lock().unwrap().clone(),
+                    engine.node_store.clone(),
+                    local.clone(),
+                ))
+            });
+            *engine.state.lock().unwrap() = EngineState::Running(Arc::new(RunningContext {
+                transport: Arc::new(SnapshotTransport::default()),
+                network_transport: None,
+                signaling_handler: Arc::new(Signaling),
+                p2p_signaling_handler: None,
+                signaling_dispatch: None,
+                websocket_signaler: None,
+                overlay,
+            }));
+            let receive = |hop: &NodeId, seq: u64, content: MessageContent| {
+                let frame = OverlayEnvelope::new(alice.clone(), local.clone(), 0, content);
+                let event = NetworkEvent {
+                    from: hop.clone(),
+                    data: wire::serialize(&frame.with_seq(seq)).unwrap().into(),
+                };
+                engine.process_network_event((event, None))
+            };
+            let raw = |data: &'static [u8]| MessageContent::Raw(Bytes::from_static(data));
+
+            // Without an overlay nothing reorders, so send in order there.
+            if with_overlay {
+                // Held until seq 1 arrives over the other route.
+                receive(&relay, 2, raw(b"second")).await;
+                receive(&alice, 1, raw(b"first")).await;
+            } else {
+                receive(&alice, 1, raw(b"first")).await;
+                receive(&relay, 2, raw(b"second")).await;
+            }
+            let app = MessageContent::Overlay(OverlayMessage {
+                message_type: 1000,
+                payload: b"app".to_vec(),
+            });
+            receive(&relay, 0, app).await;
+
+            assert_eq!(
+                *messages.0.lock().unwrap(),
+                [
+                    (EVENT_RAW, alice.clone(), alice.clone(), b"first".to_vec()),
+                    (EVENT_RAW, alice.clone(), relay.clone(), b"second".to_vec()),
+                    (EVENT_OVERLAY, alice.clone(), relay.clone(), b"app".to_vec()),
+                ]
+            );
         }
     }
 }

@@ -168,6 +168,22 @@ pub fn is_local_relay(relay: &str) -> bool {
     })
 }
 
+/// Why the relays were restricted by [`relays_for_placeholder_invite`].
+pub const PLACEHOLDER_INVITE_HINT: &str = "the built-in placeholder invite is public, so only \
+loopback relays are used with it. Set signaling.nostr.inviteSalt and inviteCode to your own values";
+
+/// Keeps only loopback relays, for use with the built-in placeholder invite.
+/// Anyone could find and join those rooms on a shared relay.
+pub fn relays_for_placeholder_invite(relays: Vec<String>) -> Result<Vec<String>> {
+    let (local, _) = split_local_relays(relays);
+    if local.is_empty() {
+        return Err(MistError::Config(format!(
+            "no usable Nostr relay: {PLACEHOLDER_INVITE_HINT}"
+        )));
+    }
+    Ok(local)
+}
+
 /// Split already-normalized relay URLs into loopback and other relays.
 pub fn split_local_relays(relays: Vec<String>) -> (Vec<String>, Vec<String>) {
     relays.into_iter().partition(|relay| is_local_relay(relay))
@@ -224,9 +240,10 @@ fn host_from_authority(authority: &str) -> Option<&str> {
 mod tests {
     use super::{
         cached_relay_list, is_local_relay, normalize_relays, parse_relay_list_json,
-        remember_relay_list, resolve_relay_sources, split_local_relays, RelayListFailure,
-        DEFAULT_RELAY_LIST_URL, MAX_CACHED_RELAY_LISTS,
+        relays_for_placeholder_invite, remember_relay_list, resolve_relay_sources,
+        split_local_relays, RelayListFailure, DEFAULT_RELAY_LIST_URL, MAX_CACHED_RELAY_LISTS,
     };
+    use crate::error::MistError;
 
     // The cache is process-wide, so every test uses its own URLs.
 
@@ -390,6 +407,21 @@ mod tests {
         let (local, remote) = split_local_relays(relays);
         assert_eq!(local, ["ws://localhost:7777", "ws://127.10.2.3"]);
         assert_eq!(remote, ["wss://remote.example"]);
+    }
+
+    #[test]
+    fn placeholder_invite_never_reaches_a_shared_relay() {
+        let local = relays_for_placeholder_invite(vec![
+            "wss://remote.example".into(),
+            "ws://[::1]:7".into(),
+        ])
+        .unwrap();
+        assert_eq!(local, ["ws://[::1]:7"]);
+        let err = relays_for_placeholder_invite(vec!["wss://remote.example".into()]).unwrap_err();
+        assert!(
+            matches!(&err, MistError::Config(m) if m.contains("inviteCode")),
+            "{err}"
+        );
     }
 
     #[test]

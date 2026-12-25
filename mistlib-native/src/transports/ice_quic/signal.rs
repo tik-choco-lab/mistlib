@@ -1,6 +1,8 @@
 //! Signaling payload of the ICE+QUIC link (camelCase JSON).
 
-use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::IceQuicError;
 
@@ -13,6 +15,36 @@ pub(crate) const PROTOCOL_VERSION: &str = "iq1";
 const MAX_CANDIDATES: usize = super::super::webrtc::MAX_PENDING_CANDIDATES_PER_NODE;
 const MAX_CANDIDATE_LEN: usize = 512;
 const MAX_CREDENTIAL_LEN: usize = 256;
+#[cfg(feature = "qmux")]
+pub(super) const MAX_QMUX_ADDRESSES: usize = 8;
+
+/// Version of QMux over TCP/TLS (SPEC-28).
+pub(crate) const QMUX_VERSION: &str = "qm1";
+
+/// Present when the sender can also use QMux over TCP/TLS in this attempt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct QmuxParams {
+    pub version: String,
+    /// Where the sender accepts connections. Empty if it can only dial.
+    pub addresses: Vec<SocketAddr>,
+}
+
+impl Default for QmuxParams {
+    fn default() -> Self {
+        Self {
+            version: QMUX_VERSION.into(),
+            addresses: Vec::new(),
+        }
+    }
+}
+
+/// A version we do not know must not cost the pair its ICE+QUIC attempt.
+fn known_qmux<'de, D: Deserializer<'de>>(source: D) -> Result<Option<QmuxParams>, D::Error> {
+    let value = serde_json::Value::deserialize(source)?;
+    let params: Option<QmuxParams> = serde_json::from_value(value).ok();
+    Ok(params.filter(|params| params.version == QMUX_VERSION))
+}
 
 /// One side's ICE and QUIC parameters.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +65,13 @@ pub(crate) struct IceQuicParams {
     pub cert_sha256: String,
     /// Largest reliable message the sender accepts.
     pub max_message_bytes: u32,
+    /// Versions before SPEC-28 ignore this field.
+    #[serde(
+        default,
+        deserialize_with = "known_qmux",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub qmux: Option<QmuxParams>,
 }
 
 impl IceQuicParams {

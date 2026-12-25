@@ -10,6 +10,7 @@ async fn engine_stats_json_keeps_the_public_shape() {
     }
     assert!(stats["rttMillis"].is_object());
     assert!(stats["nodes"].is_array());
+    assert!(stats["peerRoutes"].is_array());
 
     // memoryMb is always a number; memoryAvailable says whether it is measured.
     let memory_mb = stats["memoryMb"].as_f64().expect("memoryMb is a number");
@@ -95,23 +96,7 @@ pub(crate) mod session_registry {
     /// A minimal, network-free session: no WebRTC transport, no signaler --
     /// just enough for the registry itself to be exercised.
     pub(crate) fn fake_session(room_id: &str) -> Arc<SessionCtx> {
-        Arc::new(SessionCtx {
-            room_id: room_id.to_string(),
-            transport: Arc::new(NoopTransport),
-            link_selector: None,
-            ws_signaling_handler: Arc::new(NoopSignalingHandler),
-            p2p_signaling_dispatcher: None,
-            signaling_dispatch: None,
-            bootstrap_signaler: None,
-            l1_transport: None,
-            l1_notifier: None,
-            overlay: None,
-            node_store: Arc::new(StdMutex::new(NodeStore::new())),
-            aoi_nodes: Arc::new(StdMutex::new(HashSet::new())),
-            connection_loss: Default::default(),
-            inbound_delivery: Default::default(),
-            cancel: CancellationToken::new(),
-        })
+        Arc::new(session_fields(room_id, None))
     }
 
     #[tokio::test]
@@ -242,11 +227,31 @@ pub(crate) mod session_registry {
         room_id: &str,
         wt: Arc<crate::transports::WebRtcTransport>,
     ) -> Arc<SessionCtx> {
+        let links = Arc::new(crate::transports::LinkSelector::new(wt.clone()));
         Arc::new(SessionCtx {
-            room_id: room_id.to_string(),
             transport: wt.clone(),
-            link_selector: Some(Arc::new(crate::transports::LinkSelector::new(wt.clone()))),
             ws_signaling_handler: wt,
+            ..session_fields(room_id, Some(links))
+        })
+    }
+
+    /// A session around an existing link selector.
+    pub(crate) fn session_with_links(
+        room_id: &str,
+        links: Arc<crate::transports::LinkSelector>,
+    ) -> Arc<SessionCtx> {
+        Arc::new(session_fields(room_id, Some(links)))
+    }
+
+    fn session_fields(
+        room_id: &str,
+        links: Option<Arc<crate::transports::LinkSelector>>,
+    ) -> SessionCtx {
+        SessionCtx {
+            room_id: room_id.to_string(),
+            transport: Arc::new(NoopTransport),
+            link_selector: links,
+            ws_signaling_handler: Arc::new(NoopSignalingHandler),
             p2p_signaling_dispatcher: None,
             signaling_dispatch: None,
             bootstrap_signaler: None,
@@ -258,7 +263,7 @@ pub(crate) mod session_registry {
             connection_loss: Default::default(),
             inbound_delivery: Default::default(),
             cancel: CancellationToken::new(),
-        })
+        }
     }
 }
 

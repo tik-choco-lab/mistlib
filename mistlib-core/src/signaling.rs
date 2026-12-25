@@ -1,12 +1,15 @@
 pub mod capabilities;
 pub mod courtesy;
+mod link_proof;
 pub mod message;
 pub mod nostr;
+mod quota;
 pub mod reconnect;
 pub mod relay;
 pub mod r#trait;
 
 pub use message::*;
+pub use quota::{SignalingPermit, SignalingQuota, MAX_PENDING_SIGNALING_PER_PEER};
 pub use r#trait::{Signaler, SignalingHandler};
 pub use relay::{RoutedSignaler, RoutedSignalingHandler, SignalingRoute};
 

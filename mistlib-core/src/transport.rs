@@ -5,7 +5,9 @@ use bytes::Bytes;
 use std::sync::Arc;
 
 pub mod bulk_pacing;
+pub mod local_link;
 pub mod peer_relay;
+pub mod peer_route;
 pub mod reliable_unordered;
 pub mod send;
 pub mod track_audience;

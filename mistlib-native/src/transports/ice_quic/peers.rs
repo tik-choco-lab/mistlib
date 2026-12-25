@@ -13,6 +13,9 @@
 //!   pins the pair to WebRTC for [`FALLBACK_PIN`] and immediately starts a
 //!   WebRTC connection to it. An established link that later fails is torn
 //!   down normally; the next connect chooses again.
+//! - With `webrtc.qmux`, a setup attempt also tries QMux over TCP/TLS and
+//!   yields one link, over either (SPEC-28). Only when both fail is the pair
+//!   pinned to WebRTC, and then for [`FALLBACK_PIN_WITH_QMUX`].
 //! - The room-wide connection limit counts ICE+QUIC peers together with
 //!   WebRTC peers: WebRTC adds [`IceQuicPeers::active_counter`] to its own
 //!   count, and ICE+QUIC checks the WebRTC count before starting.
@@ -23,10 +26,9 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use mistlib_core::action::OverlayAction;
 use mistlib_core::error::{MistError, Result};
 use mistlib_core::signaling::{MessageContent, Signaler, SignalingData, SignalingType};
-use mistlib_core::transport::send::{closed_send, SendFuture, SendReservation};
+use mistlib_core::transport::send::closed_send;
 use mistlib_core::transport::{NetworkEvent, NetworkEventHandler, Transport};
 use mistlib_core::types::{ConnectionState, DeliveryMethod, NodeId};
 use tokio::sync::{mpsc, oneshot};
@@ -37,25 +39,24 @@ use super::{
     IceQuicOfferer, IceQuicState,
 };
 use crate::transports::media_packet::TrackDescriptor;
-use crate::transports::webrtc::{SendCommit, WebRtcTransport};
+use crate::transports::send_queue::{Queued, RetainedTails, SendQueue, SEND_QUEUE};
+use crate::transports::webrtc::WebRtcTransport;
 
 /// How long a pair whose ICE+QUIC setup failed stays on WebRTC.
 pub(crate) const FALLBACK_PIN: Duration = Duration::from_secs(600);
+/// Shorter, because WebRTC needs UDP too: a pair that only TCP can connect
+/// must not wait long for its next chance.
+const FALLBACK_PIN_WITH_QMUX: Duration = Duration::from_secs(60);
+/// How long a peer last reached over QMux is expected to need it again.
+const QMUX_MEMORY: Duration = Duration::from_secs(600);
 /// How long the offerer waits for the iq1 answer before falling back.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(8);
+/// Messages each lane of [`write_in_lanes`] holds beside [`SEND_QUEUE`].
+const LANE_QUEUE: usize = 256;
 /// When the offerer resends an unanswered offer (same payload), as WebRTC
 /// resends its Offer: a lost offer costs ~1.5 s instead of a fallback.
 const OFFER_RESEND_AFTER: [Duration; 2] =
     [Duration::from_millis(1500), Duration::from_millis(3000)];
-/// Per-peer send queue depth (messages).
-const SEND_QUEUE: usize = 1024;
-
-struct Queued {
-    data: Bytes,
-    method: DeliveryMethod,
-    done: Option<oneshot::Sender<Result<()>>>,
-}
-
 struct Peer {
     attempt: u64,
     state: ConnectionState,
@@ -79,7 +80,9 @@ pub(crate) struct IceQuicPeers {
     peers: RwLock<HashMap<NodeId, Peer>>,
     answers: Mutex<HashMap<NodeId, (u64, oneshot::Sender<IceQuicAnswer>)>>,
     pinned: Mutex<HashMap<NodeId, Instant>>,
-    retained_tails: Mutex<HashMap<NodeId, oneshot::Receiver<()>>>,
+    /// When each peer was last reached over QMux.
+    used_qmux: Mutex<HashMap<NodeId, Instant>>,
+    retained_tails: RetainedTails,
     active: Arc<AtomicUsize>,
     next_attempt: AtomicU64,
 }
@@ -119,6 +122,7 @@ impl IceQuicPeers {
             peers: RwLock::new(HashMap::new()),
             answers: Mutex::new(HashMap::new()),
             pinned: Mutex::new(HashMap::new()),
+            used_qmux: Mutex::new(HashMap::new()),
             retained_tails: Mutex::new(HashMap::new()),
             active: Arc::new(AtomicUsize::new(0)),
             next_attempt: AtomicU64::new(1),
@@ -150,10 +154,41 @@ impl IceQuicPeers {
     }
 
     fn pin(&self, node: &NodeId) {
+        let period = if self.config.has_qmux() {
+            FALLBACK_PIN_WITH_QMUX
+        } else {
+            FALLBACK_PIN
+        };
         self.pinned
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(node.clone(), Instant::now() + FALLBACK_PIN);
+            .insert(node.clone(), Instant::now() + period);
+    }
+
+    /// The configuration for an attempt with `node`.
+    fn config_for(&self, node: &NodeId) -> IceQuicConfig {
+        let used = self.used_qmux.lock().unwrap_or_else(|e| e.into_inner());
+        match used.get(node) {
+            Some(at) if at.elapsed() < QMUX_MEMORY => self.config.clone().expecting_qmux(),
+            _ => self.config.clone(),
+        }
+    }
+
+    fn remember(&self, node: &NodeId, qmux: bool) {
+        let mut used = self.used_qmux.lock().unwrap_or_else(|e| e.into_inner());
+        used.retain(|_, at| at.elapsed() < QMUX_MEMORY);
+        if qmux {
+            used.insert(node.clone(), Instant::now());
+        } else {
+            used.remove(node);
+        }
+    }
+
+    /// Whether `node`'s link runs over QMux.
+    pub(crate) fn uses_qmux(&self, node: &NodeId) -> bool {
+        let peers = self.peers.read().unwrap_or_else(|e| e.into_inner());
+        let link = peers.get(node).and_then(|peer| peer.link.as_ref());
+        link.is_some_and(|link| link.is_qmux())
     }
 
     /// The state of `node`'s ICE+QUIC attempt or link, if there is one.
@@ -280,8 +315,20 @@ impl IceQuicPeers {
     }
 
     async fn run_offer(self: Arc<Self>, node: NodeId, attempt: u64) {
+        match self.offer(&node, attempt).await {
+            Ok(link) => self.install(&node, attempt, link),
+            Err(error) => self.fail(&node, attempt, &error.to_string()),
+        }
+    }
+
+    /// Signal an offer to `node` and connect with its answer.
+    async fn offer(
+        &self,
+        node: &NodeId,
+        attempt: u64,
+    ) -> std::result::Result<IceQuicLink, IceQuicError> {
         let result = async {
-            let offerer = IceQuicOfferer::gather(self.config.clone()).await?;
+            let offerer = IceQuicOfferer::gather(self.config_for(node)).await?;
             let payload = serde_json::to_string(&offerer.offer())
                 .map_err(|e| IceQuicError::Signal(e.to_string()))?;
             let (tx, rx) = oneshot::channel();
@@ -289,7 +336,7 @@ impl IceQuicPeers {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(node.clone(), (attempt, tx));
-            self.send_signal(&node, SignalingType::IceQuicOffer, payload.clone())
+            self.send_signal(node, SignalingType::IceQuicOffer, payload.clone())
                 .await
                 .map_err(|e| IceQuicError::Signal(e.to_string()))?;
             let sent_at = tokio::time::Instant::now();
@@ -307,7 +354,7 @@ impl IceQuicPeers {
                         }
                         tracing::debug!("[LinkSelector] action=resend_offer peer={}", node.0);
                         let _ = self
-                            .send_signal(&node, SignalingType::IceQuicOffer, payload.clone())
+                            .send_signal(node, SignalingType::IceQuicOffer, payload.clone())
                             .await;
                         next_resend = resends.next();
                     }
@@ -319,11 +366,8 @@ impl IceQuicPeers {
         self.answers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&node);
-        match result {
-            Ok(link) => self.install(&node, attempt, link),
-            Err(error) => self.fail(&node, attempt, &error.to_string()),
-        }
+            .remove(node);
+        result
     }
 
     /// An iq1 offer from `from` (we are the higher node ID).
@@ -393,7 +437,7 @@ impl IceQuicPeers {
         let from = from.clone();
         tokio::spawn(async move {
             let result = async {
-                let answerer = IceQuicAnswerer::gather(this.config.clone(), offer).await?;
+                let answerer = IceQuicAnswerer::gather(this.config_for(&from), offer).await?;
                 let payload = serde_json::to_string(&answerer.answer())
                     .map_err(|e| IceQuicError::Signal(e.to_string()))?;
                 if let Some(peer) = this
@@ -467,6 +511,7 @@ impl IceQuicPeers {
 
     fn install(self: &Arc<Self>, node: &NodeId, attempt: u64, link: IceQuicLink) {
         let link = Arc::new(link);
+        let link_name = if link.is_qmux() { "qmux" } else { "ice_quic" };
         let (tx, mut rx) = mpsc::channel::<Queued>(SEND_QUEUE);
         {
             let mut peers = self.peers.write().unwrap_or_else(|e| e.into_inner());
@@ -483,6 +528,7 @@ impl IceQuicPeers {
                 }
             }
         }
+        self.remember(node, link.is_qmux());
         tracing::debug!(
             target: "mistlib::ice_quic::congestion",
             connection_id = link.connection_id(),
@@ -493,11 +539,12 @@ impl IceQuicPeers {
         // Writer: one task per peer keeps per-peer submission order.
         let writer_link = link.clone();
         tokio::spawn(async move {
+            if writer_link.is_qmux() {
+                write_in_lanes(rx, writer_link).await;
+                return;
+            }
             while let Some(item) = rx.recv().await {
-                let result = send_on(&writer_link, item.method, item.data).await;
-                if let Some(done) = item.done {
-                    let _ = done.send(result);
-                }
+                send_item(&*writer_link, item).await;
             }
         });
         // Reader: deliver inbound messages like WebRTC DataChannel messages.
@@ -552,16 +599,48 @@ impl IceQuicPeers {
                     break;
                 }
             }
-            let reason = format!("{:?}", *state.borrow());
-            this.teardown(&watched, attempt, &reason);
+            let end = *state.borrow();
+            if this.teardown(&watched, attempt, &format!("{end:?}")) {
+                this.recover(&watched, end);
+            }
         });
         self.signaler.note_peer_connected(node);
+        if let Some(webrtc) = self.webrtc.upgrade() {
+            let mut backoff = webrtc.recovery_backoff.lock().unwrap();
+            backoff.connected();
+        }
         tracing::info!(
-            "[LinkSelector] action=connected link=ice_quic peer={} total_ice_quic={}",
+            "[LinkSelector] action=connected link={} peer={} total_ice_quic={}",
+            link_name,
             node.0,
             self.connected_nodes().len()
         );
         crate::events::on_connected_internal(self.room_id.clone(), node.clone());
+    }
+
+    /// A link ended without our doing. As after a lost WebRTC link, a node left
+    /// without peers announces itself again. When the path failed and QMux may
+    /// get around that, the offerer also tries again at once.
+    pub(crate) fn recover(self: &Arc<Self>, node: &NodeId, end: IceQuicState) {
+        if let Some(webrtc) = self.webrtc.upgrade() {
+            webrtc.peer_handles().schedule_isolation_recovery();
+        }
+        if end != IceQuicState::Failed || !self.config.has_qmux() || self.local.0 > node.0 {
+            return;
+        }
+        if let Some(attempt) = self.begin(node, false) {
+            let this = self.clone();
+            let node = node.clone();
+            tokio::spawn(async move {
+                match this.offer(&node, attempt).await {
+                    Ok(link) => this.install(&node, attempt, link),
+                    // The peer is probably gone: no reason to avoid ICE+QUIC.
+                    Err(error) => {
+                        this.teardown(&node, attempt, &error.to_string());
+                    }
+                }
+            });
+        }
     }
 
     fn teardown(&self, node: &NodeId, attempt: u64, reason: &str) -> bool {
@@ -607,6 +686,16 @@ impl IceQuicPeers {
         if let Some(webrtc) = self.webrtc.upgrade() {
             let node = node.clone();
             tokio::spawn(async move {
+                let local = webrtc.local_link_peers.get().and_then(Weak::upgrade);
+                let _guard = if let Some(local) = &local {
+                    let guard = local.takeover.read().await;
+                    if local.carries(&node) {
+                        return;
+                    }
+                    Some(guard)
+                } else {
+                    None
+                };
                 let _ = <WebRtcTransport as Transport>::connect(&webrtc, &node).await;
             });
         }
@@ -636,9 +725,9 @@ impl IceQuicPeers {
             self.teardown(&node, attempt, "room_close_all");
         }
     }
+}
 
-    // ---- send admission (mirrors the WebRTC per-peer queue) ----
-
+impl SendQueue for IceQuicPeers {
     fn sender(&self, node: &NodeId) -> Result<(mpsc::Sender<Queued>, u32)> {
         let peers = self.peers.read().unwrap_or_else(|e| e.into_inner());
         let peer = peers
@@ -655,173 +744,8 @@ impl IceQuicPeers {
         Ok((tx, limit))
     }
 
-    fn check(size: usize, limit: u32) -> Result<()> {
-        if size > limit as usize {
-            Err(MistError::MessageTooLarge { size, limit })
-        } else {
-            Ok(())
-        }
-    }
-
-    pub(crate) async fn reserve_overlay_send(
-        &self,
-        node: &NodeId,
-        _bytes: usize,
-    ) -> Result<SendReservation> {
-        let (tx, limit) = self.sender(node)?;
-        let slot = tx.reserve_owned().await.map_err(|_| closed_send())?;
-        let node = node.clone();
-        Ok(Box::new(move |action| {
-            let OverlayAction::SendMessage {
-                to, data, method, ..
-            } = action
-            else {
-                return Err(closed_send());
-            };
-            if to != node {
-                return Err(closed_send());
-            }
-            Self::check(data.len(), limit)?;
-            let (done, receipt) = oneshot::channel();
-            slot.send(Queued {
-                data,
-                method,
-                done: Some(done),
-            });
-            Ok(receipt)
-        }))
-    }
-
-    pub(crate) async fn enqueue(
-        &self,
-        node: &NodeId,
-        data: Bytes,
-        method: DeliveryMethod,
-    ) -> Result<()> {
-        let (tx, limit) = self.sender(node)?;
-        Self::check(data.len(), limit)?;
-        tx.send(Queued {
-            data,
-            method,
-            done: None,
-        })
-        .await
-        .map_err(|_| closed_send())
-    }
-
-    /// Like [`Self::enqueue`] but returns a `'static` future, chained after
-    /// the previous retained send to the same peer so call order is kept.
-    pub(crate) fn retain(
-        &self,
-        node: &NodeId,
-        data: Bytes,
-        method: DeliveryMethod,
-    ) -> SendFuture<'static, Result<()>> {
-        let sender = self.sender(node);
-        let (done, next) = oneshot::channel();
-        let previous = self
-            .retained_tails
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(node.clone(), next);
-        Box::pin(async move {
-            if let Some(previous) = previous {
-                let _ = previous.await;
-            }
-            let result = async {
-                let (tx, limit) = sender?;
-                Self::check(data.len(), limit)?;
-                tx.send(Queued {
-                    data,
-                    method,
-                    done: None,
-                })
-                .await
-                .map_err(|_| closed_send())
-            }
-            .await;
-            let _ = done.send(());
-            result
-        })
-    }
-
-    pub(crate) fn try_enqueue(
-        &self,
-        node: &NodeId,
-        data: Bytes,
-        method: DeliveryMethod,
-    ) -> Result<()> {
-        let (tx, limit) = self.sender(node)?;
-        Self::check(data.len(), limit)?;
-        tx.try_send(Queued {
-            data,
-            method,
-            done: None,
-        })
-        .map_err(|_| MistError::Internal(format!("Send queue full or closed for {node}")))
-    }
-
-    pub(crate) fn try_enqueue_with(
-        &self,
-        node: &NodeId,
-        build: impl FnOnce(&dyn Fn(usize) -> Result<()>, SendCommit<'_>) -> Result<()>,
-    ) -> Result<()> {
-        let (tx, limit) = self.sender(node)?;
-        let permit = tx
-            .try_reserve_owned()
-            .map_err(|_| MistError::Internal(format!("Send queue full or closed for {node}")))?;
-        build(
-            &|size| Self::check(size, limit),
-            Box::new(move |data, method| {
-                permit.send(Queued {
-                    data,
-                    method,
-                    done: None,
-                });
-                Ok(())
-            }),
-        )
-    }
-
-    pub(crate) async fn send_wait_with(
-        &self,
-        node: &NodeId,
-        build: impl FnOnce(&dyn Fn(usize) -> Result<()>, SendCommit<'_>) -> Result<()>,
-    ) -> Result<()> {
-        let (tx, limit) = self.sender(node)?;
-        let permit = tx.reserve_owned().await.map_err(|_| closed_send())?;
-        let (done, receipt) = oneshot::channel();
-        build(
-            &|size| Self::check(size, limit),
-            Box::new(move |data, method| {
-                permit.send(Queued {
-                    data,
-                    method,
-                    done: Some(done),
-                });
-                Ok(())
-            }),
-        )?;
-        receipt.await.map_err(|_| closed_send())?
-    }
-
-    pub(crate) async fn send_wait(
-        &self,
-        node: &NodeId,
-        data: Bytes,
-        method: DeliveryMethod,
-    ) -> Result<()> {
-        let (tx, limit) = self.sender(node)?;
-        Self::check(data.len(), limit)?;
-        let (done, receipt) = oneshot::channel();
-        tx.send(Queued {
-            data,
-            method,
-            done: Some(done),
-        })
-        .await
-        .map_err(|_| closed_send())?;
-        receipt.await.map_err(|_| closed_send())?
+    fn retained_tails(&self) -> &RetainedTails {
+        &self.retained_tails
     }
 }
 
@@ -857,16 +781,128 @@ impl IceQuicPeers {
 
 /// Send one message; unreliable payloads that do not fit a datagram go on a
 /// per-message reliable stream instead (best effort either way).
-async fn send_on(link: &IceQuicLink, method: DeliveryMethod, data: Bytes) -> Result<()> {
-    let method = match method {
-        DeliveryMethod::Unreliable | DeliveryMethod::UnreliableOrdered
-            if link
-                .max_datagram_payload(method)
-                .is_none_or(|max| data.len() > max) =>
-        {
-            DeliveryMethod::ReliableUnordered
-        }
-        other => other,
+/// What the writer of a peer sends on.
+trait Outlet: Send + Sync + 'static {
+    /// How a message of this size is sent.
+    fn method_for(&self, method: DeliveryMethod, size: usize) -> DeliveryMethod;
+    fn write(
+        &self,
+        method: DeliveryMethod,
+        data: Bytes,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+}
+
+async fn send_item(outlet: &impl Outlet, item: Queued) {
+    let method = outlet.method_for(item.method, item.data.len());
+    let result = outlet.write(method, item.data).await;
+    if let Some(done) = item.done {
+        let _ = done.send(result);
+    }
+}
+
+/// QMux accepts data only as fast as TCP does. Sending in one line would leave
+/// a position update waiting behind a storage transfer, so datagrams, ordered
+/// and unordered messages do not wait for each other. QUIC buffers more, and
+/// needs no lanes.
+async fn write_in_lanes(mut rx: mpsc::Receiver<Queued>, outlet: Arc<impl Outlet>) {
+    let lane = || {
+        let (tx, mut rx) = mpsc::channel::<Queued>(LANE_QUEUE);
+        let outlet = outlet.clone();
+        tokio::spawn(async move {
+            while let Some(item) = rx.recv().await {
+                send_item(&*outlet, item).await;
+            }
+        });
+        tx
     };
-    link.send(method, data).await.map_err(link_error)
+    let (ordered, unordered) = (lane(), lane());
+    while let Some(item) = rx.recv().await {
+        let lane = match outlet.method_for(item.method, item.data.len()) {
+            DeliveryMethod::ReliableOrdered => &ordered,
+            DeliveryMethod::ReliableUnordered => &unordered,
+            DeliveryMethod::Unreliable | DeliveryMethod::UnreliableOrdered => {
+                send_item(&*outlet, item).await;
+                continue;
+            }
+        };
+        if lane.send(item).await.is_err() {
+            return;
+        }
+    }
+}
+
+impl Outlet for IceQuicLink {
+    /// A datagram that does not fit goes out as a message of its own.
+    fn method_for(&self, method: DeliveryMethod, size: usize) -> DeliveryMethod {
+        match method {
+            DeliveryMethod::Unreliable | DeliveryMethod::UnreliableOrdered
+                if self
+                    .max_datagram_payload(method)
+                    .is_none_or(|max| size > max) =>
+            {
+                DeliveryMethod::ReliableUnordered
+            }
+            other => other,
+        }
+    }
+
+    async fn write(&self, method: DeliveryMethod, data: Bytes) -> Result<()> {
+        self.send(method, data).await.map_err(link_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Takes what is written, except unordered messages, which never finish.
+    struct Stalled(mpsc::UnboundedSender<Bytes>);
+
+    impl Outlet for Stalled {
+        fn method_for(&self, method: DeliveryMethod, size: usize) -> DeliveryMethod {
+            match method {
+                DeliveryMethod::Unreliable if size > 4 => DeliveryMethod::ReliableUnordered,
+                other => other,
+            }
+        }
+
+        async fn write(&self, method: DeliveryMethod, data: Bytes) -> Result<()> {
+            if method == DeliveryMethod::ReliableUnordered {
+                std::future::pending::<()>().await;
+            }
+            self.0.send(data).map_err(|_| closed_send())
+        }
+    }
+
+    #[tokio::test]
+    async fn lanes_do_not_wait_for_a_stalled_transfer() {
+        let (tx, rx) = mpsc::channel(8);
+        let (written, mut out) = mpsc::unbounded_channel();
+        let writer = tokio::spawn(write_in_lanes(rx, Arc::new(Stalled(written))));
+        for (method, data) in [
+            (DeliveryMethod::ReliableUnordered, "bulk"),
+            (DeliveryMethod::Unreliable, "too long"),
+            (DeliveryMethod::ReliableOrdered, "one"),
+            (DeliveryMethod::Unreliable, "pos"),
+            (DeliveryMethod::ReliableOrdered, "two"),
+        ] {
+            let data = Bytes::from_static(data.as_bytes());
+            let item = Queued {
+                data,
+                method,
+                done: None,
+            };
+            tx.send(item).await.unwrap();
+        }
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let next = tokio::time::timeout(Duration::from_secs(5), out.recv());
+            seen.push(next.await.expect("stuck behind the transfer").unwrap());
+        }
+        let ordered: Vec<_> = seen.iter().filter(|data| *data != "pos").collect();
+        assert_eq!(ordered, ["one", "two"]);
+        assert!(seen.iter().any(|data| data == "pos"));
+        drop(tx);
+        writer.await.unwrap();
+    }
 }

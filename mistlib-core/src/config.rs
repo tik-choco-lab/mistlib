@@ -1,5 +1,6 @@
 mod enums;
 mod flat;
+mod local_link;
 mod nd;
 mod signaling;
 
@@ -9,12 +10,14 @@ mod tests;
 use crate::error::MistError;
 pub use enums::{ConnectionMode, DensityEncoding, NodeListExchangeMode, SpatialPartitionType};
 use flat::FlatConfig;
+pub use local_link::LocalLinkConfig;
 pub use nd::NdRoomConfig;
 use serde::{Deserialize, Serialize};
 pub use signaling::{
     NostrSignalingConfig, SignalingConfig, SignalingMode, DEFAULT_NOSTR_RELAY_LIST_URL,
 };
 use std::f32::consts::PI;
+use std::net::SocketAddr;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -30,6 +33,8 @@ pub struct Config {
     pub storage: StorageConfig,
     #[serde(default)]
     pub peer_relay: PeerRelayConfig,
+    #[serde(default)]
+    pub local_link: LocalLinkConfig,
     /// Explicit opt-in per room. Unlisted rooms keep the DNVE3 wire and geometry.
     #[serde(
         default,
@@ -165,6 +170,18 @@ pub struct WebRtcConfig {
     /// while the app only listens for WebRTC media (see CONFIG.md).
     #[serde(default = "default_ice_quic")]
     pub ice_quic: bool,
+    /// Native only (SPEC-28), off by default: offer QMux over TCP/TLS next to
+    /// ICE+QUIC, for networks that block UDP. Needs `ice_quic`, and is used
+    /// only when both peers enable it.
+    #[serde(default)]
+    pub qmux: bool,
+    /// TCP port the QMux listener binds; `0` lets the system choose.
+    #[serde(default)]
+    pub qmux_port: u16,
+    /// Extra `ip:port` addresses to offer for QMux, for example the public
+    /// side of a forwarded port. Interface addresses are always offered.
+    #[serde(default)]
+    pub qmux_addresses: Vec<SocketAddr>,
     /// Native only: SCTP sender congestion control of the WebRTC
     /// DataChannels (`"reno"` default, `"bbr3"`). Process-wide: webrtc-rs
     /// exposes no per-PeerConnection SCTP hook, so it applies to every
@@ -408,10 +425,14 @@ impl Config {
                     default_defer_connection_watchdog_until_negotiated(),
                 buffer_early_ice_candidates: default_buffer_early_ice_candidates(),
                 ice_quic: default_ice_quic(),
+                qmux: false,
+                qmux_port: 0,
+                qmux_addresses: Vec::new(),
                 sctp_congestion: SctpCongestion::default(),
             },
             storage: StorageConfig::default(),
             peer_relay: PeerRelayConfig::default(),
+            local_link: LocalLinkConfig::default(),
             nd_rooms: Default::default(),
         }
     }
@@ -426,6 +447,7 @@ impl Config {
                     ));
                 }
                 new_config.peer_relay.validate()?;
+                new_config.local_link.validate()?;
                 new_config.validate_nd_rooms()?;
                 *self = new_config;
                 return Ok(());

@@ -2,6 +2,7 @@ use crate::engine::{SessionCtx, ENGINE};
 use crate::signaling::{BootstrapSignaler, NostrSignaler, WebSocketSignaler};
 use crate::transports::{LinkSelector, WebRtcTransport};
 use mistlib_core::config::{Config, SignalingMode};
+use mistlib_core::node_identity::{check_local_identity, NodeIdentity};
 use mistlib_core::overlay::node_store::NodeStore;
 use mistlib_core::overlay::OverlayRouter;
 use mistlib_core::overlay::OverlayTransport;
@@ -48,6 +49,8 @@ pub(super) async fn build_session_context(
     room_id: String,
     local_id: NodeId,
 ) -> mistlib_core::Result<Arc<SessionCtx>> {
+    let node_identity = ENGINE.node_identity.lock().unwrap().clone();
+    check_local_identity(&local_id, node_identity.as_deref())?;
     let config = ENGINE.config.lock().unwrap().clone();
     let node_store = Arc::new(StdMutex::new(NodeStore::new()));
 
@@ -57,11 +60,15 @@ pub(super) async fn build_session_context(
         &config,
         &local_id,
         router.nd().map(|nd| nd.protocol_features()),
+        node_identity.clone(),
     );
-    let routed_signaler = Arc::new(RoutedSignaler::new(
-        signaler.clone() as Arc<dyn Signaler>,
-        overlay_transport.clone(),
-    ));
+    let routed_signaler = Arc::new(
+        RoutedSignaler::new(
+            signaler.clone() as Arc<dyn Signaler>,
+            overlay_transport.clone(),
+        )
+        .with_node_identity(room_id.clone(), local_id.clone(), node_identity),
+    );
     // Read by each new SCTP association; set before this room's PeerConnections.
     sctp::association::set_default_congestion_control(match config.webrtc.sctp_congestion {
         mistlib_core::config::SctpCongestion::Reno => sctp::association::CongestionControl::Reno,
@@ -78,7 +85,8 @@ pub(super) async fn build_session_context(
             routed_signaler.clone() as Arc<dyn Signaler>,
             crate::transports::ice_quic::IceQuicConfig::with_ice_servers(
                 &config.webrtc.ice_servers,
-            ),
+            )
+            .with_qmux(&config.webrtc),
             &webrtc_transport,
         );
         link_selector = link_selector.with_ice_quic(quic);
@@ -145,6 +153,7 @@ fn build_signaler(
     config: &Config,
     local_id: &NodeId,
     nd_features: Option<[String; 2]>,
+    node_identity: Option<Arc<NodeIdentity>>,
 ) -> Arc<BootstrapSignaler> {
     match config.signaling.mode {
         SignalingMode::WebSocket => Arc::new(BootstrapSignaler::WebSocket(Arc::new(
@@ -159,6 +168,7 @@ fn build_signaler(
             Arc::new(BootstrapSignaler::Nostr(Arc::new(
                 NostrSignaler::new(local_id.clone(), nostr_config)
                     .with_nd_features(nd_features)
+                    .with_node_identity(node_identity)
                     .with_local_relay_preference(config.signaling.mode == SignalingMode::NostrAuto)
                     .with_respond_to_all(config.peer_relay.serve),
             )))

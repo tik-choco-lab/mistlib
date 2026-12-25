@@ -4,8 +4,11 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+#[cfg(feature = "qmux")]
+use bytes::Bytes;
+#[cfg(feature = "qmux")]
+use futures::stream::{FuturesUnordered, StreamExt};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::sync::{mpsc, oneshot, watch};
 use util::Conn;
@@ -13,11 +16,14 @@ use webrtc::ice::agent::agent_config::{AgentConfig, IpFilterFn};
 use webrtc::ice::agent::Agent;
 use webrtc::ice::candidate::candidate_base::unmarshal_candidate;
 use webrtc::ice::candidate::Candidate;
+#[cfg(feature = "qmux")]
+use webrtc::ice::candidate::CandidateType;
 use webrtc::ice::mdns::MulticastDnsMode;
 use webrtc::ice::network_type::NetworkType;
 use webrtc::ice::state::ConnectionState as IceConnectionState;
 
-use super::link::{LinkParts, STREAM_ORDERED};
+use super::conn::{Connection, RecvStream, SendStream};
+use super::link::{Ice, LinkParts, STREAM_ORDERED};
 use super::pin::{fingerprint, Pin};
 use super::signal::{IceQuicAnswer, IceQuicOffer, IceQuicParams, PROTOCOL_VERSION};
 use super::socket::IceSocket;
@@ -58,7 +64,9 @@ impl Drop for AgentGuard {
 /// Gathered local side, shared by both roles.
 struct Gathered {
     agent: AgentGuard,
-    cert: rcgen::CertifiedKey,
+    identity: Identity,
+    #[cfg(feature = "qmux")]
+    qmux: Option<super::qmux::Registration>,
     local: IceQuicParams,
     config: IceQuicConfig,
     controlling: bool,
@@ -72,7 +80,7 @@ pub(crate) struct IceQuicOfferer(Gathered);
 impl IceQuicOfferer {
     /// Create the ICE agent and certificate and gather candidates.
     pub(crate) async fn gather(config: IceQuicConfig) -> Result<Self, IceQuicError> {
-        Ok(Self(Gathered::new(config, true).await?))
+        Ok(Self(Gathered::new(config, true, true).await?))
     }
 
     /// The payload to signal to the answerer.
@@ -107,7 +115,7 @@ impl IceQuicAnswerer {
     ) -> Result<Self, IceQuicError> {
         offer.0.validate()?;
         Ok(Self {
-            gathered: Gathered::new(config, false).await?,
+            gathered: Gathered::new(config, false, offer.0.qmux.is_some()).await?,
             remote: offer.0,
         })
     }
@@ -140,7 +148,12 @@ fn network_types(loopback_only: bool) -> Vec<NetworkType> {
 }
 
 impl Gathered {
-    async fn new(config: IceQuicConfig, controlling: bool) -> Result<Self, IceQuicError> {
+    /// `qmux`: whether the peer may use QMux, as far as is known.
+    async fn new(
+        config: IceQuicConfig,
+        controlling: bool,
+        qmux: bool,
+    ) -> Result<Self, IceQuicError> {
         let loopback = config.loopback_only;
         let ip_filter: Option<IpFilterFn> = if loopback {
             Some(Box::new(|ip: IpAddr| ip.is_loopback()))
@@ -197,30 +210,51 @@ impl Gathered {
         }
 
         let (ice_ufrag, ice_pwd) = agent.agent().get_local_user_credentials().await;
-        let candidates: Vec<String> = agent
-            .agent()
-            .get_local_candidates()
-            .await?
+        let gathered = agent.agent().get_local_candidates().await?;
+        let candidates: Vec<String> = gathered
             .iter()
             .map(|candidate| candidate.marshal())
             .collect();
         if candidates.is_empty() {
             return Err(IceQuicError::Setup("no local ICE candidates".into()));
         }
-        let cert = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()])
-            .map_err(|error| IceQuicError::Setup(format!("certificate: {error}")))?;
+        let identity = Identity::generate()?;
+        #[cfg(feature = "qmux")]
+        let qmux = match config.qmux.as_ref().filter(|_| qmux) {
+            Some(endpoint) => {
+                let of_type = |wanted: CandidateType| {
+                    gathered
+                        .iter()
+                        .filter(|candidate| candidate.candidate_type() == wanted)
+                        .filter_map(|candidate| candidate.address().parse().ok())
+                        .collect()
+                };
+                let hosts = of_type(CandidateType::Host);
+                let mapped = of_type(CandidateType::ServerReflexive);
+                Some(endpoint.register(&identity, hosts, mapped).await)
+            }
+            None => None,
+        };
+        #[cfg(not(feature = "qmux"))]
+        let _ = qmux;
         let local = IceQuicParams {
             version: PROTOCOL_VERSION.to_string(),
             media_v2: config.media_v2,
             ice_ufrag,
             ice_pwd,
             candidates,
-            cert_sha256: fingerprint(cert.cert.der()),
+            cert_sha256: identity.fingerprint(),
             max_message_bytes: config.max_message_bytes,
+            #[cfg(feature = "qmux")]
+            qmux: qmux.as_ref().map(|qmux| qmux.params.clone()),
+            #[cfg(not(feature = "qmux"))]
+            qmux: None,
         };
         Ok(Self {
             agent,
-            cert,
+            identity,
+            #[cfg(feature = "qmux")]
+            qmux,
             local,
             config,
             controlling,
@@ -232,7 +266,7 @@ impl Gathered {
     async fn connect(self, remote: IceQuicParams) -> Result<IceQuicLink, IceQuicError> {
         let state = self.state.clone();
         let timeout = self.config.connect_timeout;
-        let result = match tokio::time::timeout(timeout, self.establish(remote)).await {
+        let result = match tokio::time::timeout(timeout, self.race(remote)).await {
             Ok(result) => result,
             Err(_) => Err(IceQuicError::Timeout(timeout)),
         };
@@ -242,16 +276,98 @@ impl Gathered {
         result
     }
 
-    async fn establish(self, remote: IceQuicParams) -> Result<IceQuicLink, IceQuicError> {
+    #[cfg(not(feature = "qmux"))]
+    async fn race(self, remote: IceQuicParams) -> Result<IceQuicLink, IceQuicError> {
+        self.establish(&remote).await
+    }
+
+    /// ICE+QUIC, and QMux beside it when both peers support it. The offerer
+    /// opens the ordered stream on one connection only, and the answerer uses
+    /// the one it was opened on, so both end up with the same single link.
+    #[cfg(feature = "qmux")]
+    async fn race(mut self, remote: IceQuicParams) -> Result<IceQuicLink, IceQuicError> {
+        remote.validate()?;
+        let (registration, params) = match (self.qmux.take(), &remote.qmux) {
+            (Some(registration), Some(params)) => (registration, params),
+            _ => return self.establish(&remote).await,
+        };
+        let start = tokio::time::Instant::now();
+        let choose_at = start + self.config.qmux_head_start;
+        let give_up_at = start + super::QMUX_GIVE_UP;
+        let dial_delay = super::QMUX_DIAL_DELAY.min(self.config.qmux_head_start);
+        let mut candidates =
+            registration.start(&self.identity, &remote.cert_sha256, params, dial_delay)?;
+        let state = self.state.clone();
+        let controlling = self.controlling;
+        let media_v2 = self.local.media_v2 && remote.media_v2;
+        let max_message_bytes = self.local.max_message_bytes.min(remote.max_message_bytes);
+
+        let mut quic = std::pin::pin!(self.establish(&remote));
+        let mut quic_error = None;
+        // Offerer: a usable connection held back while QUIC has its head start.
+        let mut ready = None;
+        // Answerer: connections the offerer has not chosen yet.
+        let mut offered = FuturesUnordered::new();
+        let (conn, mut ordered_send, ordered_recv) = loop {
+            let choose = quic_error.is_some() || tokio::time::Instant::now() >= choose_at;
+            if let Some(connection) = ready.take_if(|_| choose) {
+                match open_ordered(connection).await {
+                    Ok(chosen) => break chosen,
+                    Err(error) => tracing::debug!(%error, "QMux: lost before use"),
+                }
+            }
+            tokio::select! {
+                biased;
+                link = &mut quic, if quic_error.is_none() => match link {
+                    Ok(link) => return Ok(link),
+                    Err(error) => quic_error = Some(error),
+                },
+                Some(chosen) = offered.next(), if !offered.is_empty() => match chosen {
+                    Ok(chosen) => break chosen,
+                    Err(error) => tracing::debug!(%error, "QMux: not chosen"),
+                },
+                connection = candidates.next(), if ready.is_none() => {
+                    if controlling {
+                        ready = Some(connection);
+                    } else {
+                        offered.push(accept_ordered(connection));
+                    }
+                }
+                () = tokio::time::sleep_until(choose_at), if ready.is_some() => {}
+                () = tokio::time::sleep_until(give_up_at), if quic_error.is_some() => {
+                    return Err(quic_error.expect("checked by the branch"));
+                }
+            }
+        };
+        tracing::debug!(
+            controlling,
+            elapsed = ?start.elapsed(),
+            quic_error = quic_error.map(|error| error.to_string()),
+            "QMux: connected"
+        );
+        ordered_send.set_priority(CONTROL_STREAM_PRIORITY)?;
+        Ok(IceQuicLink::start(LinkParts {
+            ice: None,
+            conn,
+            ordered_send,
+            ordered_recv,
+            media_v2,
+            max_message_bytes: max_message_bytes as usize,
+            state,
+        }))
+    }
+
+    async fn establish(self, remote: &IceQuicParams) -> Result<IceQuicLink, IceQuicError> {
         remote.validate()?;
         let Self {
             agent,
-            cert,
+            identity,
             local,
             config,
             controlling,
             state,
             mut ice_state,
+            ..
         } = self;
 
         let mut added = 0;
@@ -308,24 +424,20 @@ impl Gathered {
         let heard = socket.heard_from_peer();
         let silence_timeout = config.quic_silence_timeout;
 
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let pin = Pin::new(remote.cert_sha256.clone(), provider.clone());
-        let chain = vec![cert.cert.der().clone()];
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
         let transport = transport_config(&config)?;
         let runtime = Arc::new(quinn::TokioRuntime);
         let setup = |error: &dyn std::fmt::Display| IceQuicError::Setup(error.to_string());
-        let handshake = |error: quinn::ConnectionError| {
+        let handshake = |pin: &Pin, error: quinn::ConnectionError| {
             if pin.mismatched() {
                 IceQuicError::FingerprintMismatch
             } else {
-                IceQuicError::Connection(error)
+                IceQuicError::Connection(error.into())
             }
         };
 
         let quic = async {
             if controlling {
-                let tls = client_tls(provider, pin.clone(), chain, key)?;
+                let (tls, pin) = identity.client_tls(&remote.cert_sha256, ALPN)?;
                 let mut client = quinn::ClientConfig::new(Arc::new(
                     QuicClientConfig::try_from(tls).map_err(|e| setup(&e))?,
                 ));
@@ -342,14 +454,14 @@ impl Gathered {
                     .connect(peer, SERVER_NAME)
                     .map_err(|e| setup(&e))?
                     .await
-                    .map_err(handshake)?;
+                    .map_err(|error| handshake(&pin, error))?;
                 // A QUIC stream exists for the peer only once it carries data:
                 // the tag byte opens it.
                 let (mut send, recv) = conn.open_bi().await?;
                 send.write_all(&[STREAM_ORDERED]).await?;
-                Ok::<_, IceQuicError>((endpoint, conn, send, recv))
+                Ok::<_, IceQuicError>((endpoint, conn, send, RecvStream::Quic(recv)))
             } else {
-                let tls = server_tls(provider, pin.clone(), chain, key)?;
+                let (tls, pin) = identity.server_tls(&remote.cert_sha256, ALPN)?;
                 let mut server = quinn::ServerConfig::with_crypto(Arc::new(
                     QuicServerConfig::try_from(tls).map_err(|e| setup(&e))?,
                 ));
@@ -362,18 +474,14 @@ impl Gathered {
                 )
                 .map_err(|e| setup(&e))?;
                 let incoming = endpoint.accept().await.ok_or(IceQuicError::Closed)?;
-                let conn = incoming.await.map_err(handshake)?;
+                let conn = incoming.await.map_err(|error| handshake(&pin, error))?;
                 // One connection per link: refuse anything else.
                 endpoint.set_server_config(None);
-                let (send, mut recv) = conn.accept_bi().await?;
-                let mut tag = [0];
-                recv.read_exact(&mut tag)
-                    .await
-                    .map_err(|e| IceQuicError::Setup(format!("ordered stream: {e}")))?;
-                if tag[0] != STREAM_ORDERED {
+                let (send, recv) = conn.accept_bi().await?;
+                let mut recv = RecvStream::Quic(recv);
+                read_ordered_tag(&mut recv).await.inspect_err(|_| {
                     conn.close(super::close_code::PROTOCOL_VIOLATION.into(), b"stream tag");
-                    return Err(IceQuicError::Setup("unexpected ordered stream tag".into()));
-                }
+                })?;
                 Ok((endpoint, conn, send, recv))
             }
         };
@@ -403,52 +511,124 @@ impl Gathered {
 
         let max_message_bytes = local.max_message_bytes.min(remote.max_message_bytes) as usize;
         Ok(IceQuicLink::start(LinkParts {
-            agent: agent.take(),
-            endpoint,
-            conn,
-            ordered_send,
+            ice: Some(Ice {
+                agent: agent.take(),
+                endpoint,
+                state: ice_state,
+            }),
+            conn: Connection::Quic(conn),
+            ordered_send: SendStream::Quic(ordered_send),
             ordered_recv,
             media_v2: local.media_v2 && remote.media_v2,
             max_message_bytes,
             state,
-            ice_state,
         }))
     }
 }
 
-fn client_tls(
-    provider: Arc<CryptoProvider>,
-    pin: Arc<Pin>,
-    chain: Vec<CertificateDer<'static>>,
-    key: PrivateKeyDer<'static>,
-) -> Result<rustls::ClientConfig, IceQuicError> {
-    let setup = |error: rustls::Error| IceQuicError::Setup(format!("TLS: {error}"));
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(setup)?
-        .dangerous()
-        .with_custom_certificate_verifier(pin)
-        .with_client_auth_cert(chain, key)
-        .map_err(setup)?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
-    Ok(tls)
+/// This side's certificate for one attempt.
+pub(super) struct Identity(rcgen::CertifiedKey);
+
+impl Identity {
+    fn generate() -> Result<Self, IceQuicError> {
+        rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()])
+            .map(Self)
+            .map_err(|error| IceQuicError::Setup(format!("certificate: {error}")))
+    }
+
+    pub(super) fn fingerprint(&self) -> String {
+        fingerprint(self.0.cert.der())
+    }
+
+    fn chain_and_key(&self) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+        let key = PrivatePkcs8KeyDer::from(self.0.key_pair.serialize_der());
+        (vec![self.0.cert.der().clone()], PrivateKeyDer::Pkcs8(key))
+    }
+
+    /// TLS 1.3 that accepts only a server with the certificate `expected`.
+    pub(super) fn client_tls(
+        &self,
+        expected: &str,
+        alpn: &[u8],
+    ) -> Result<(rustls::ClientConfig, Arc<Pin>), IceQuicError> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let pin = Pin::new(expected.to_string(), provider.clone());
+        let (chain, key) = self.chain_and_key();
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(tls_setup)?
+            .dangerous()
+            .with_custom_certificate_verifier(pin.clone())
+            .with_client_auth_cert(chain, key)
+            .map_err(tls_setup)?;
+        tls.alpn_protocols = vec![alpn.to_vec()];
+        Ok((tls, pin))
+    }
+
+    /// TLS 1.3 that requires a client with the certificate `expected`.
+    pub(super) fn server_tls(
+        &self,
+        expected: &str,
+        alpn: &[u8],
+    ) -> Result<(rustls::ServerConfig, Arc<Pin>), IceQuicError> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let pin = Pin::new(expected.to_string(), provider.clone());
+        let (chain, key) = self.chain_and_key();
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(tls_setup)?
+            .with_client_cert_verifier(pin.clone())
+            .with_single_cert(chain, key)
+            .map_err(tls_setup)?;
+        tls.alpn_protocols = vec![alpn.to_vec()];
+        Ok((tls, pin))
+    }
 }
 
-fn server_tls(
-    provider: Arc<CryptoProvider>,
-    pin: Arc<Pin>,
-    chain: Vec<CertificateDer<'static>>,
-    key: PrivateKeyDer<'static>,
-) -> Result<rustls::ServerConfig, IceQuicError> {
-    let setup = |error: rustls::Error| IceQuicError::Setup(format!("TLS: {error}"));
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(setup)?
-        .with_client_cert_verifier(pin)
-        .with_single_cert(chain, key)
-        .map_err(setup)?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
-    Ok(tls)
+#[cfg(feature = "qmux")]
+type Chosen = (Connection, SendStream, RecvStream);
+
+/// Offerer: choose `connection` for the link.
+#[cfg(feature = "qmux")]
+async fn open_ordered(connection: super::qmux::QmuxConnection) -> Result<Chosen, IceQuicError> {
+    use web_transport_trait::Session as _;
+    let streams = connection.session.open_bi().await;
+    let (send, recv) = streams.map_err(super::conn::CloseReason::from)?;
+    let mut send = SendStream::Qmux(send, connection.io.clone());
+    send.write_all([Bytes::from_static(&[STREAM_ORDERED])])
+        .await?;
+    Ok((
+        Connection::Qmux(Arc::new(connection)),
+        send,
+        RecvStream::Qmux(recv),
+    ))
+}
+
+/// Answerer: resolves when the offerer chose `connection`.
+#[cfg(feature = "qmux")]
+async fn accept_ordered(connection: super::qmux::QmuxConnection) -> Result<Chosen, IceQuicError> {
+    use web_transport_trait::Session as _;
+    let streams = connection.session.accept_bi().await;
+    let (send, recv) = streams.map_err(super::conn::CloseReason::from)?;
+    let mut recv = RecvStream::Qmux(recv);
+    read_ordered_tag(&mut recv).await?;
+    let send = SendStream::Qmux(send, connection.io.clone());
+    Ok((Connection::Qmux(Arc::new(connection)), send, recv))
+}
+
+async fn read_ordered_tag(recv: &mut RecvStream) -> Result<(), IceQuicError> {
+    let mut tag = [0];
+    recv.read_exact(&mut tag)
+        .await
+        .map_err(|error| IceQuicError::Setup(format!("ordered stream: {error}")))?;
+    if tag[0] != STREAM_ORDERED {
+        return Err(IceQuicError::Setup("unexpected ordered stream tag".into()));
+    }
+    Ok(())
+}
+
+fn tls_setup(error: rustls::Error) -> IceQuicError {
+    IceQuicError::Setup(format!("TLS: {error}"))
 }
 
 #[cfg(test)]

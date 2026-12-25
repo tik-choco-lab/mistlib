@@ -58,7 +58,7 @@ async function runTrial(index) {
   const nonce = randomUUID(), room = `room-order-${nonce}`, directory = join(logs, `trial-${index}`);
   await mkdir(directory, { recursive: true });
   const ids = Object.fromEntries(PEERS.map((peer, i) => [peer, `${(order + 'p')[i]}-${nonce}`]));
-  const trial = { index, order, streams: {} };
+  const trial = { index, order, builds: {}, streams: {} };
   report.trials.push(trial);
   const relay = await startRelay(), clients = {}, starts = {}, epoch = performance.now();
   const opened = new Set();
@@ -67,7 +67,7 @@ async function runTrial(index) {
     const client = kind === 'native' ? await nativeClient(path, directory, name)
       : await browserClient((await import('playwright'))[kind], host.url, directory, name, { trace: false });
     opened.add(client);
-    await client.info();
+    trial.builds[name] = await client.info();
     await client.command({ op: 'init', node: ids[peer], config: { iceServers: [], aoiRange: 100,
       signaling: { mode: 'nostr', nostr: { relays: [`${relay.url}/${peer}`], inviteSalt: 'room-order', inviteCode: nonce } } } });
     starts[peer] = performance.now();

@@ -1,6 +1,7 @@
 use super::signature::{generate_secret_key_bytes, xonly_public_key_hex};
 use super::util::{hex_encode, now_unix_seconds};
 use crate::error::{MistError, Result};
+use crate::node_identity::{signaling_key_statement, NodeIdentity, NodeProof};
 use crate::types::NodeId;
 use std::collections::HashMap;
 use std::fmt;
@@ -32,6 +33,9 @@ impl fmt::Debug for SignalingSecretKey {
 pub struct TemporarySignalingIdentity {
     pub public_key: String,
     secret_key: SignalingSecretKey,
+    /// The node key's statement that `public_key` speaks for this node. Sent
+    /// with every message.
+    node_proof: Option<NodeProof>,
 }
 
 impl TemporarySignalingIdentity {
@@ -45,7 +49,28 @@ impl TemporarySignalingIdentity {
         Self {
             public_key,
             secret_key,
+            node_proof: None,
         }
+    }
+
+    /// Has the node key vouch for this signaling key. Without a node key the
+    /// identity stays as it is.
+    pub async fn vouched_by(mut self, node: Option<&NodeIdentity>) -> Result<Self> {
+        if let Some(node) = node {
+            let statement = signaling_key_statement(&node.node_id(), &self.public_key);
+            self.node_proof = Some(node.prove(&statement).await?);
+        }
+        Ok(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_node_proof_for_tests(mut self, proof: Option<NodeProof>) -> Self {
+        self.node_proof = proof;
+        self
+    }
+
+    pub fn node_proof(&self) -> Option<&NodeProof> {
+        self.node_proof.as_ref()
     }
 
     pub fn secret_key(&self) -> &SignalingSecretKey {
@@ -311,6 +336,10 @@ impl DiscoveryTable {
     /// stored value to win a rebind; a tie is rejected (unless
     /// `allow_rebind` is set), so a replayed/duplicate `joined_at` cannot
     /// steal a binding.
+    ///
+    /// Key-bound node ids (`NodeId::is_key_bound`) do not have this weakness:
+    /// `decode_message_event` refuses their messages unless the node key vouches
+    /// for the sending pubkey, so only the same key ever gets here.
     pub fn bind_node_with_epoch(
         &mut self,
         node_id: NodeId,

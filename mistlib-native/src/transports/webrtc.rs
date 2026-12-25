@@ -45,6 +45,8 @@ use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 /// single bad entry would otherwise fail *every* `create_pc` call -- and with
 /// it every connection attempt -- for the rest of the session.
 pub(crate) fn map_ice_servers(configured: &[mistlib_core::config::IceServer]) -> Vec<RTCIceServer> {
+    // Every ICE agent takes its servers from here.
+    super::turn_stream::install();
     configured
         .iter()
         .filter(|server| {
@@ -1012,6 +1014,8 @@ pub struct WebRtcTransport {
     /// see `mistlib-wasm/src/transport/webrtc.rs`.
     pub(crate) published_tracks: Arc<StdRwLock<HashMap<String, Arc<TrackLocalStaticRTP>>>>,
     pub(crate) registered_tracks: StdRwLock<HashMap<String, RegisteredTrack>>,
+    pub(crate) local_link_peers:
+        std::sync::OnceLock<std::sync::Weak<super::local_link::LocalLinkPeers>>,
     pub(crate) ice_quic_peers: std::sync::OnceLock<std::sync::Weak<super::ice_quic::IceQuicPeers>>,
     pub(crate) media_changes: tokio::sync::Mutex<()>,
     /// Per-peer RTP senders created for published tracks, so
@@ -1229,6 +1233,7 @@ impl WebRtcTransport {
             sweeper_cancel: Mutex::new(None),
             published_tracks: Arc::new(StdRwLock::new(HashMap::new())),
             registered_tracks: StdRwLock::new(HashMap::new()),
+            local_link_peers: Default::default(),
             ice_quic_peers: Default::default(),
             media_changes: tokio::sync::Mutex::new(()),
             published_senders: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -1313,6 +1318,7 @@ impl WebRtcTransport {
         PeerSharedHandles {
             connection_states: self.connection_states.clone(),
             external_active: self.external_active.read().unwrap().clone(),
+            local_link_peers: self.local_link_peers.get().cloned().unwrap_or_default(),
             peers: self.peers.clone(),
             send_queues: self.send_queues.clone(),
             pending_candidates: self.pending_candidates.clone(),

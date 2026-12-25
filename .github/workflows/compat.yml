@@ -30,7 +30,8 @@ jobs:
       ${{ !inputs.candidate &&
       (github.event_name == 'pull_request' ||
        (github.event_name == 'push' && !startsWith(github.event.head_commit.message, 'release: v'))) }}
-    runs-on: ubuntu-24.04
+    # v0.7.3's Linux library needs glibc 2.43, which ubuntu-24.04 does not have.
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -44,7 +45,7 @@ jobs:
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
         with:
-          key: compat-ubuntu-24.04
+          key: compat-ubuntu-26.04
       - run: npm ci --prefix qa --ignore-scripts --no-audit --no-fund
       - run: python qa/compat_fetch.py --baselines qa/compat/baselines.json --out target/compat/artifacts
         env:
@@ -68,6 +69,62 @@ jobs:
             target/compat/results/quick/matrix.json
             target/compat/results/quick/MATRIX.md
             target/compat/results/api/
+          if-no-files-found: warn
+
+  # Three native peers, one of which restarts. A regression here does not show in two-peer pairs.
+  # Rooms with develop only and with the newest published build must pass; older releases are
+  # recorded (`restart` in qa/compat/expectations.json).
+  restart:
+    if: >-
+      ${{ inputs.candidate || github.event_name != 'push' ||
+      !startsWith(github.event.head_commit.message, 'release: v') }}
+    # v0.7.3's Linux library needs glibc 2.43, which ubuntu-24.04 does not have.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 'lts/*'
+          check-latest: true
+      - run: npm ci --prefix qa --ignore-scripts --no-audit --no-fund
+      - run: python qa/compat_fetch.py --baselines qa/compat/baselines.json --out target/compat/artifacts
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - uses: actions/download-artifact@v8
+        if: inputs.candidate
+        with:
+          name: candidate-native-linux-x86_64
+          path: dist
+      - name: Unpack the candidate library
+        if: inputs.candidate
+        run: |
+          python -m zipfile -e "dist/mistlib-native-linux-x86_64-v$(python qa/package.py version).zip" work/compat
+          echo "NATIVE=work/compat/libmistlib.so" >> "$GITHUB_ENV"
+      - run: rustup show
+        if: ${{ !inputs.candidate }}
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ !inputs.candidate }}
+        with:
+          key: compat-ubuntu-26.04
+      - name: Build the native library
+        if: ${{ !inputs.candidate }}
+        run: |
+          cargo build --release --locked -p mistlib-native
+          echo "NATIVE=target/release/libmistlib.so" >> "$GITHUB_ENV"
+      - name: Restart one of three peers
+        run: >-
+          node qa/compat_restart.mjs --baselines qa/compat/baselines.json
+          --artifacts target/compat/artifacts --dev-native "$NATIVE" --commit "$GITHUB_SHA"
+          --out target/compat/results/restart
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: compat-restart-attempt-${{ github.run_attempt }}
+          path: target/compat/results/restart/
           if-no-files-found: warn
 
   # Rust API differences are reported, never gated, before 1.0. The baseline inventories are
@@ -105,7 +162,8 @@ jobs:
 
   full:
     if: inputs.candidate || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
+    # v0.7.3's Linux library needs glibc 2.43, which ubuntu-24.04 does not have.
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -121,7 +179,7 @@ jobs:
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
         with:
-          key: compat-ubuntu-24.04
+          key: compat-ubuntu-26.04
       - run: npm ci --prefix qa --ignore-scripts --no-audit --no-fund
       - run: node qa/node_modules/playwright/cli.js install --with-deps chromium
       - run: python qa/compat_fetch.py --baselines qa/compat/baselines.json --out target/compat/artifacts

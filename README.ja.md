@@ -15,7 +15,7 @@
 
 MistLib は、メッセージング、共有ストレージ、メディアを使った P2P アプリを開発するための Rust ライブラリです。ブラウザ向けには WebAssembly、ゲームエンジンやデスクトップアプリ向けにはネイティブライブラリを提供します。ピアの発見には Nostr リレーを使うため、専用のシグナリングサーバーを運用する必要はありません。
 
-この README の対象は **mistlib v0.8.0-beta.9**。
+この README の対象は **mistlib v0.8.0-beta.10**。
 
 ## すぐ試す
 
@@ -64,7 +64,7 @@ P2P ゲームでプレイヤー同士がつながる仕組みや、サーバー�
 import init, {
   init_with_config, join_room_async, register_event_callback,
   send_message_in_room, Delivery, MistEvent,
-} from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.9/mistlib_wasm.js";
+} from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.10/mistlib_wasm.js";
 
 const id = prompt("Your player ID")?.trim();
 const inviteCode = prompt("Shared invite code")?.trim();
@@ -132,7 +132,7 @@ try {
   const {
     default: init, init_with_config, join_room_async, send_message_in_room,
     register_event_callback, MistEvent, Delivery,
-  } = await import("https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.9/mistlib_wasm.js");
+  } = await import("https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.10/mistlib_wasm.js");
   await init();
   const ready = init_with_config(nodeId, JSON.stringify({
     signaling: { mode: "nostr", nostr: { inviteSalt: "mistlib-quickstart", inviteCode } },
@@ -168,7 +168,7 @@ try {
 例を試すときは対象バージョンを指定する。npm の dist-tag は各チャネルの最新版を指す。
 
 ```sh
-npm install --save-exact @tik-choco/mistlib@0.8.0-beta.9  # この README が対象とする版
+npm install --save-exact @tik-choco/mistlib@0.8.0-beta.10  # この README が対象とする版
 npm install @tik-choco/mistlib@beta                       # 最新の beta。beta のリリースごとに変わる
 npm install @tik-choco/mistlib                            # 最新の stable（`latest`）。この README と版が違うことがある
 ```
@@ -176,11 +176,11 @@ npm install @tik-choco/mistlib                            # 最新の stable（`
 ビルド工程を挟まないなら、同じ版を固定して CDN から直接 import してもよい。
 
 ```js
-import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.9/mistlib_wasm.js";
+import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.10/mistlib_wasm.js";
 ```
 
 ゲームエンジンやデスクトップアプリ向けには、同じ版のネイティブビルドを
-[対象バージョンのリリース](https://github.com/tik-choco-lab/mistlib/releases/tag/v0.8.0-beta.9)
+[対象バージョンのリリース](https://github.com/tik-choco-lab/mistlib/releases/tag/v0.8.0-beta.10)
 から取得する。プレリリースはタグから開く。`releases/latest` には stable のみが表示される。
 
 | 環境 | アセット | ライブラリ |
@@ -296,7 +296,9 @@ C ABI の全体は [ネイティブの公開関数](mistlib-native/src/ffi.rs) �
 | `send_message_in_room(room_id: string, target_id: string, data: Uint8Array, method: number): void` | 指定ルーム経由で送信する。未参加なら例外を投げる |
 | `get_neighbors(): string` / `get_all_nodes(): string` | 現在の見え方を JSON で取得 |
 | `get_neighbors_in_room(room_id: string): string` / `get_all_nodes_in_room(room_id: string): string` | 指定ルームの近傍・ノード情報を JSON で取得。未参加なら例外を投げる |
-| `register_event_callback(callback: Function): void` | ピア・AOI・ルームのイベントを `callback(eventType, fromId, payload, roomId)` で受け取る |
+| `set_node_identity(publicKey: Uint8Array, sign: Function): string` / `clear_node_identity(): void` | 参加前に呼び、返り値のノード ID に対応する Ed25519 の鍵を設定する。`sign(message)` は署名かその `Promise` を返す。ほかの参加者はこの ID を名乗れず、直接届いたメッセージは相手側で `senderAuth` が `1` になる |
+| `node_id_for_public_key(publicKey: Uint8Array): string` | Ed25519 の公開鍵に対応するノード ID を返す |
+| `register_event_callback(callback: Function): void` | ピア・AOI・ルームのイベントを `callback(eventType, fromId, payload, roomId, via, senderAuth)` で受け取る。`senderAuth` が `1` でない限り、`fromId` を許可の根拠に使わない |
 | `storage_add(name: string, data: Uint8Array): Promise<string>` | blob を保存し、コンテンツ ID（CID）で resolve する |
 | `storage_get(root_cid: string): Promise<Uint8Array>` | CID で blob を取得する |
 | `get_version(): string` / `get_build_info(): string` | リリース版と、ロードしたビルドを表す JSON |
@@ -339,11 +341,15 @@ WASM で非推奨だが、この版でも動くもの:
 `get_build_info()` は `version`、`commit`、`dirty`、`profile`、`target` を含む JSON 文字列を返す。
 同じリリース版でも、基準になったコミットとローカル変更の有無を確認できる。
 
-**配送モード** — `Delivery.Reliable`（`0`）は到達し順序も保つ。
+**配送モード** — 正常に継続している接続での、再送と順序の特性を表す。
+`Delivery.Reliable`（`0`）は失われたデータを再送し、順序も保つ。
 `Delivery.UnreliableOrdered`（`1`）は欠落しうるが順序は乱れない。
 `Delivery.Unreliable`（`2`）は欠落・順序入れ替わりを許す代わりに遅延が最小。
-`Delivery.ReliableUnordered`（`3`）は完全 reliable・順序保証なし。対応 channel が利用できない場合は reliable ordered に fallback する。
+`Delivery.ReliableUnordered`（`3`）は失われたデータを再送するが、順序は保証しない。対応 channel が利用できない場合は reliable ordered に fallback する。
 イベント ID も同様に `MistEvent` から取れる。
+
+どのモードも、切断や再接続をまたぐ到達は保証せず、相手アプリが処理を終えたことも示さない。
+必要なら、メッセージ ID、ACK（受領確認）、再送、重複排除をアプリ層で設計する。
 
 ## 設定
 
@@ -355,7 +361,7 @@ WASM で非推奨だが、この版でも動くもの:
 | --- | --- | --- |
 | `signaling.mode` | `"nostr_auto"` | `"nostr_auto"` はループバックのリレーを先に試し、接続できなければ他のリレーを使う、`"nostr"` は全 relay に接続、`"websocket"` は WebSocket シグナリングを使用 |
 | `signaling.nostr.relays` | *(空)* | ピア発見に使うリレー。空のままだと起動時にネットワーク越しにリレー一覧を取得しに行くので、経路を自分で握りたければ明示すること |
-| `signaling.nostr.inviteSalt` / `inviteCode` | プレースホルダ | 発見範囲をアプリ単位に区切る共有秘密 |
+| `signaling.nostr.inviteSalt` / `inviteCode` | プレースホルダ | 発見範囲をアプリ単位に区切る共有秘密。プレースホルダは公開値なので、そのままではループバックのリレーにしか接続しません。自前の値を設定し、`inviteCode` には長いランダム値を使ってください |
 | `aoiRange` | `10.0` | 「近い」とみなす半径（ワールド単位） |
 | `maxConnectionCount` | `30` | 同時接続数の上限 |
 | `hopCount` | `2` | メッセージ中継の最大ホップ数 |
@@ -368,7 +374,7 @@ WASM で非推奨だが、この版でも動くもの:
 既定の `iceServers` には公開 STUN サーバーが 3 台含まれ、TURN サーバーは含まれません。STUN はピアの直接接続を支援します。モバイル回線、キャリアグレード NAT（CGNAT）、ファイアウォールなどで直接接続できない場合は、TURN サーバーが通信を中継します。
 
 1. 両方のピアが同じ招待コードで同じルームに参加していることを確認します。同じピアを別のネットワークで試し、そこで接続できてもテザリングや社内ネットワークでは待機が続く場合は、TURN を試します。
-2. 両方のピアで、`init_with_config` に渡す JSON に例の `iceServers` 配列を追加します。既定の一覧を置き換えるため、引き続き使う STUN サーバーも含めます。TURN の URL、`username`、`credential` は、両方のピアから到達できる TURN サーバーの値に置き換えます。UDP が遮断されている場合、ブラウザーのピアは、サーバーが対応していれば `turn:turn.example.com:3478?transport=tcp` のような TCP の TURN 接続先を使えます。ネイティブのピアが TURN サーバーに接続するには、現在 UDP が必要です。TCP や `turns:` の URL を指定しても中継されません。詳しくは [TURN from native peers](CONNECTIVITY.md#turn-from-native-peers) を参照してください。
+2. 両方のピアで、`init_with_config` に渡す JSON に例の `iceServers` 配列を追加します。既定の一覧を置き換えるため、引き続き使う STUN サーバーも含めます。TURN の URL、`username`、`credential` は、両方のピアから到達できる TURN サーバーの値に置き換えます。UDP が遮断されている場合は、`turns:turn.example.com:443` のように、サーバーが提供する TCP または TLS の接続先を使います。プロキシが必須のネットワークでは、ネイティブのピアに `HTTPS_PROXY` も設定します。ネイティブのピアでこの 2 つを使うには、0.8.0-beta.10 以降が必要です。詳しくは [Networks that block UDP or require a proxy](CONNECTIVITY.md#networks-that-block-udp-or-require-a-proxy) を参照してください。
 3. 両方のピアを再起動してルームに入り直し、一方から送ったメッセージがもう一方に届くことを確認します。
 
 ```json

@@ -1,6 +1,7 @@
 use self::dedupe::{OverlaySeenCache, OVERLAY_SEEN_MAX_ENTRIES, OVERLAY_SEEN_TTL};
 use self::reorder::ReorderBuffer;
 use crate::config::Config;
+use crate::overlay::message::ReceivedMessage;
 use crate::overlay::node_store::NodeStore;
 use crate::overlay::routing_table::RoutingTable;
 use crate::overlay::TopologyStrategy;
@@ -46,7 +47,7 @@ pub struct OverlayRouter {
     /// Per-destination monotonic sequence counters (sender side).
     seq_counters: Mutex<HashMap<NodeId, SeqCounter>>,
     /// Per-source reorder buffer (receiver side).
-    reorder_buffer: Mutex<ReorderBuffer>,
+    reorder_buffer: Mutex<ReorderBuffer<ReceivedMessage>>,
     /// Room this router serves; scopes cross-session stream continuations
     /// (`continuation.rs`). `None` disables them.
     room_id: Option<String>,
@@ -207,31 +208,40 @@ impl OverlayRouter {
         seq: u64,
         content: MessageContent,
     ) -> Vec<MessageContent> {
-        self.reorder_inbound_impl(from, seq, content, None)
+        // Without a neighbour to report, the source stands in for it.
+        let message = ReceivedMessage {
+            via: from.clone(),
+            content,
+        };
+        self.reorder_inbound_impl(from, seq, message, None)
+            .into_iter()
+            .map(|message| message.content)
+            .collect()
     }
 
     /// Like [`Self::reorder_inbound`], but on the first sequenced frame of a
     /// source with no state it may continue an unbroken legacy stream recorded by
     /// the previous session of this room (see `continuation.rs` for the safety
     /// argument). Any condition not met falls back to `reorder_inbound`'s
-    /// behaviour exactly.
+    /// behaviour exactly. Each released message keeps the neighbour it arrived
+    /// from, which need not be the one whose frame released it.
     pub fn reorder_inbound_with_identity(
         &self,
         from: &NodeId,
         seq: u64,
-        content: MessageContent,
+        message: ReceivedMessage,
         identity: IdentityLookup<'_>,
-    ) -> Vec<MessageContent> {
-        self.reorder_inbound_impl(from, seq, content, Some(identity))
+    ) -> Vec<ReceivedMessage> {
+        self.reorder_inbound_impl(from, seq, message, Some(identity))
     }
 
     fn reorder_inbound_impl(
         &self,
         from: &NodeId,
         seq: u64,
-        content: MessageContent,
+        message: ReceivedMessage,
         identity: Option<IdentityLookup<'_>>,
-    ) -> Vec<MessageContent> {
+    ) -> Vec<ReceivedMessage> {
         let (restarted, delivered) = {
             let mut buffer = self
                 .reorder_buffer
@@ -273,7 +283,7 @@ impl OverlayRouter {
             }
             (
                 buffer.is_sender_restart(from, seq),
-                buffer.accept(from, seq, content),
+                buffer.accept(from, seq, message),
             )
         };
         if seq == 0 {
@@ -312,7 +322,7 @@ impl OverlayRouter {
     /// Intended to be polled from an engine's periodic background tick so a
     /// stalled gap cannot wait forever for a message that will never arrive.
     /// Returns `(source, messages)` pairs, messages in seq order.
-    pub fn flush_expired_inbound(&self) -> Vec<(NodeId, Vec<MessageContent>)> {
+    pub fn flush_expired_inbound(&self) -> Vec<(NodeId, Vec<ReceivedMessage>)> {
         self.reorder_buffer
             .lock()
             .expect("reorder_buffer lock poisoned")
@@ -857,24 +867,136 @@ mod tests {
         assert!(second.actions.is_empty());
     }
 
+    /// An id of 0 skips duplicate suppression, so relaying it would let one
+    /// frame circulate and multiply until its hop count runs out.
     #[test]
-    fn handle_envelope_zero_msg_id_is_not_deduped() {
+    fn handle_envelope_zero_msg_id_is_only_accepted_without_hops() {
         let router = router();
         let peer = NodeId("peer-a".to_string());
-        let other = NodeId("peer-b".to_string());
         router.sync_connection_states(&[
             (peer.clone(), ConnectionState::Connected),
-            (other.clone(), ConnectionState::Connected),
+            (NodeId("peer-b".to_string()), ConnectionState::Connected),
         ]);
-        let envelope = envelope("peer-a", NodeId::broadcast(), 0, 2);
 
-        let first = router.handle_envelope(envelope.clone(), peer.clone());
-        let second = router.handle_envelope(envelope, peer);
+        for hops in [1, 2, u32::MAX] {
+            let relayed = envelope("peer-a", NodeId::broadcast(), 0, hops);
+            let result = router.handle_envelope(relayed, peer.clone());
+            assert!(!result.should_deliver);
+            assert!(result.actions.is_empty());
+        }
+        let hop_local = envelope("peer-a", NodeId::broadcast(), 0, 0);
+        let result = router.handle_envelope(hop_local, peer);
+        assert!(result.should_deliver);
+        assert!(result.actions.is_empty());
+    }
 
-        assert!(first.should_deliver);
-        assert!(second.should_deliver);
-        assert_eq!(first.actions.len(), 1);
-        assert_eq!(second.actions.len(), 1);
+    #[test]
+    fn received_hop_count_is_capped() {
+        use super::envelope::MAX_RECEIVED_HOP_COUNT;
+        let peer = NodeId("peer-a".to_string());
+        let mut config = Config::new_default();
+        for (local, received, forwarded) in [
+            (2, 5, 4), // a node configured with more hops is still relayed for
+            (2, u32::MAX, MAX_RECEIVED_HOP_COUNT - 1),
+            (20, u32::MAX, 19),
+        ] {
+            config.limits.hop_count = local;
+            let router = OverlayRouter::new(
+                &config,
+                Arc::new(Mutex::new(NodeStore::new())),
+                NodeId("local".to_string()),
+            );
+            router.sync_connection_states(&[
+                (peer.clone(), ConnectionState::Connected),
+                (NodeId("peer-b".to_string()), ConnectionState::Connected),
+            ]);
+            let result = router.handle_envelope(
+                envelope("peer-a", NodeId::broadcast(), 7, received),
+                peer.clone(),
+            );
+            let [crate::action::OverlayAction::SendMessage { data, .. }] = &result.actions[..]
+            else {
+                panic!("expected one forward, got {:?}", result.actions);
+            };
+            let sent: crate::overlay::OverlayEnvelope =
+                crate::overlay::wire::deserialize(data).unwrap();
+            assert_eq!(sent.hop_count, forwarded);
+        }
+    }
+
+    /// `x` is an authenticated neighbour that claims to be `peer-a`.
+    #[test]
+    fn signaling_and_control_must_come_from_the_neighbour_they_name() {
+        use crate::overlay::message::*;
+        use crate::signaling::{MessageContent, SignalingData, SignalingType};
+        let router = router();
+        let (a, x) = (NodeId("peer-a".to_string()), NodeId("x".to_string()));
+        let local = NodeId("local".to_string());
+        router.sync_connection_states(&[
+            (a.clone(), ConnectionState::Connected),
+            (x.clone(), ConnectionState::Connected),
+        ]);
+        let signal = |from: &str, sender: &str, to: &NodeId, signaling_type| {
+            let mut e = envelope(from, to.clone(), rand::random::<u64>() | 1, 2);
+            e.content = MessageContent::Data(SignalingData {
+                sender_id: NodeId(sender.to_string()),
+                receiver_id: to.clone(),
+                room_id: "room".to_string(),
+                data: String::new(),
+                signaling_type,
+            });
+            e
+        };
+        let accepted = |e, hop: &NodeId| router.handle_envelope(e, hop.clone()).should_deliver;
+
+        for to in [&local, &NodeId::broadcast()] {
+            for (from, sender) in [("peer-a", "peer-a"), ("x", "peer-a"), ("peer-a", "x")] {
+                assert!(!accepted(
+                    signal(from, sender, to, SignalingType::Offer),
+                    &x
+                ));
+            }
+        }
+        assert!(accepted(
+            signal("peer-a", "peer-a", &local, SignalingType::Offer),
+            &a
+        ));
+        // `Rejoin` never comes from the wire, whoever sends it and wherever it goes.
+        assert!(!accepted(
+            signal("peer-a", "peer-a", &local, SignalingType::Rejoin),
+            &a
+        ));
+        let far = NodeId("far".to_string());
+        let relayed = signal("peer-a", "peer-a", &far, SignalingType::Rejoin);
+        assert!(router
+            .handle_envelope(relayed, a.clone())
+            .actions
+            .is_empty());
+        // Other signaling is still relayed for older nodes.
+        let relayed = signal("peer-a", "peer-a", &far, SignalingType::Offer);
+        assert_eq!(router.handle_envelope(relayed, a.clone()).actions.len(), 1);
+
+        for message_type in [
+            OVERLAY_MSG_HEARTBEAT,
+            OVERLAY_MSG_REQUEST_NODE_LIST,
+            OVERLAY_MSG_NODE_LIST,
+            OVERLAY_MSG_PING,
+            OVERLAY_MSG_PONG,
+            OVERLAY_MSG_POSITION,
+        ] {
+            let control = || {
+                let mut e = envelope("peer-a", local.clone(), rand::random::<u64>() | 1, 2);
+                e.content = MessageContent::Overlay(OverlayMessage {
+                    message_type,
+                    payload: Vec::new(),
+                });
+                e
+            };
+            assert!(!accepted(control(), &x), "type {message_type}");
+            assert!(accepted(control(), &a), "type {message_type}");
+        }
+        // Application messages may still arrive through a relay.
+        assert!(accepted(envelope("peer-a", local.clone(), 99, 2), &x));
     }
 
     #[test]
@@ -1266,7 +1388,15 @@ mod continuation_tests {
 
     fn feed(router: &OverlayRouter, p: &PeerProtocols, seq: u64) -> usize {
         router
-            .reorder_inbound_with_identity(&peer(), seq, raw(), &|n| p.identity(n))
+            .reorder_inbound_with_identity(
+                &peer(),
+                seq,
+                ReceivedMessage {
+                    via: peer(),
+                    content: raw(),
+                },
+                &|n| p.identity(n),
+            )
             .len()
     }
 

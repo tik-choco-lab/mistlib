@@ -20,7 +20,7 @@ BROWSERS = POLICY["browsers"] + POLICY.get("advisoryBrowsers", [])
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["native", "browser", "peer-relay"])
+    parser.add_argument("mode", choices=["native", "browser", "peer-relay", "local-link"])
     parser.add_argument("--browser", choices=BROWSERS, default="chromium")
     parser.add_argument("--soak-seconds", type=int, default=15)
     args = parser.parse_args()
@@ -49,10 +49,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="mistlib-qa-unpack-") as temp:
         with zipfile.ZipFile(dist / f"mistlib-native-{target}-v{version()}.zip") as archive:
             archive.extractall(temp)
-        if args.mode == "peer-relay":
-            run("node", "qa/peer_relay.mjs", "--native", Path(temp) / BINARIES[target], "--browser", args.browser,
+        if args.mode in ("peer-relay", "local-link"):
+            run("node", f"qa/{args.mode.replace('-', '_')}.mjs", "--native", Path(temp) / BINARIES[target], "--browser", args.browser,
                 "--package", dist / f"tik-choco-mistlib-{version()}.tgz",
-                "--out", ROOT / "qa" / "results" / f"peer-relay-{args.browser}.json")
+                "--out", ROOT / "qa" / "results" / f"{args.mode}-{args.browser}.json")
             return
         command = ["node", "qa/suite.mjs", "--native", Path(temp) / BINARIES[target], "--target", target,
                    "--commit", env["MISTLIB_BUILD_COMMIT"], "--version", version(), "--soak-seconds", args.soak_seconds,

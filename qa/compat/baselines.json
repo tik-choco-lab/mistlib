@@ -72,5 +72,30 @@
       },
       "sourceTree": "9ce26e79240c52003db55545676252a1916790e1"
     }
+  },
+  "restartSlotsRules": "Published releases pinned only for the three-peer restart check (qa/compat_restart.mjs), in addition to `slots`. deployed-release is the release that downstream applications still load; remove it once they have moved on.",
+  "restartSlots": {
+    "deployed-release": {
+      "tag": "v0.8.0-beta.6",
+      "commit": "fdf974c4898eba069327ea3bbf28a63972477ecf",
+      "reason": "Still loaded by the hosted tutorial and demos and by mistlib-examples.",
+      "assets": {
+        "native": {
+          "linux-x86_64": {
+            "name": "mistlib-native-linux-x86_64-v0.8.0-beta.6.zip",
+            "sha256": "3e4ecb06b6b021bb32717f98cbf59d03c829ea2c7a0b8ce644b3061fd672e4b6",
+            "binarySha256": "e697373b40c9bdde19eecefb1c8af37cb4ac47b6f247ed6881d69e979a7fd197"
+          }
+        },
+        "package": {
+          "name": "tik-choco-mistlib-0.8.0-beta.6.tgz",
+          "sha256": "439708e912454b1bc7d1c0383caa768360a5ffbf67ffb7009fb346eaa9e0245c"
+        },
+        "wasm": {
+          "name": "mistlib-wasm-v0.8.0-beta.6.zip",
+          "sha256": "2adde7edda5c34a39d003ee9954f963ec24f16a793444fd34e00d3f36dace8b9"
+        }
+      }
+    }
   }
 }

@@ -105,6 +105,55 @@ fn discovery_transports_round_trip_and_old_readers_still_decode() {
     assert!(decode_discovery_event(&codec, &crypto, &wire_event, "room").is_ok());
 }
 
+/// A far-future session epoch would keep the owner of a node id locked out.
+#[test]
+fn joined_at_beyond_the_clock_tolerance_is_rejected() {
+    let (_raw, codec, crypto) = config();
+    let key = |byte| {
+        TemporarySignalingIdentity::from_secret_key(SignalingSecretKey::from_bytes_for_tests(
+            [byte; 32],
+        ))
+    };
+    let (alice, bob) = (key(1u8), key(2u8));
+    let data = SignalingData {
+        sender_id: NodeId("alice".to_string()),
+        receiver_id: NodeId("bob".to_string()),
+        room_id: "room".to_string(),
+        data: String::new(),
+        signaling_type: SignalingType::Offer,
+    };
+    let now = crate::signaling::nostr::util::now_unix_seconds();
+    let tolerance = codec.max_clock_skew_seconds;
+    for (joined_at, accepted) in [
+        ((now + tolerance) * 1000, true),
+        ((now + tolerance + 60) * 1000, false),
+        (u64::MAX, false),
+    ] {
+        let discovery =
+            build_discovery_event_with_joined_at(&codec, &crypto, &alice, "room", Some(joined_at))
+                .unwrap();
+        assert_eq!(
+            decode_discovery_event(&codec, &crypto, &discovery, "room").is_ok(),
+            accepted
+        );
+        let message = build_message_event_with_sequence_and_joined_at(
+            &codec,
+            &crypto,
+            &alice,
+            &bob.public_key,
+            &data,
+            1,
+            Some(joined_at),
+        )
+        .unwrap();
+        assert_eq!(
+            decode_message_event(&codec, &crypto, &bob, &data.receiver_id, &message, "room")
+                .is_ok(),
+            accepted
+        );
+    }
+}
+
 #[test]
 fn message_event_round_trips_and_hides_plaintext() {
     let (_raw, codec, crypto) = config();
@@ -288,4 +337,54 @@ fn protocol_discovery_uses_the_unmodified_legacy_reader() {
         wire.refresh_id();
         assert!(decode_discovery_event(&codec, &crypto, &wire, "room").is_err());
     }
+}
+
+/// A key-bound node id is usable only with its key's statement for the sending
+/// pubkey, whatever `joined_at` claims.
+#[tokio::test]
+async fn key_bound_senders_need_their_keys_proof() {
+    use crate::node_identity::tests::test_identity;
+    let (_raw, codec, crypto) = config();
+    let identity = |seed| {
+        TemporarySignalingIdentity::from_secret_key(SignalingSecretKey::from_bytes_for_tests(
+            [seed; 32],
+        ))
+    };
+    let (alice, mallory) = (test_identity(1), test_identity(2));
+    let bob = identity(3);
+    let decode = |sender: &TemporarySignalingIdentity| {
+        let data = SignalingData {
+            sender_id: alice.node_id(),
+            receiver_id: NodeId("bob".into()),
+            room_id: "room".into(),
+            data: String::new(),
+            signaling_type: SignalingType::Request,
+        };
+        let joined = Some(now_unix_seconds() * 1000);
+        let event = build_message_event_with_sequence_and_joined_at(
+            &codec,
+            &crypto,
+            sender,
+            &bob.public_key,
+            &data,
+            1,
+            joined,
+        )
+        .unwrap();
+        decode_message_event(&codec, &crypto, &bob, &NodeId("bob".into()), &event, "room")
+    };
+
+    let genuine = identity(1).vouched_by(Some(&alice)).await.unwrap();
+    assert_eq!(decode(&genuine).unwrap().data.sender_id, alice.node_id());
+    // The same node after a restart, with a new signaling key.
+    let restarted = identity(4).vouched_by(Some(&alice)).await.unwrap();
+    assert!(decode(&restarted).is_ok());
+
+    let unvouched = identity(5);
+    assert!(decode(&unvouched).is_err());
+    let own_key = identity(5).vouched_by(Some(&mallory)).await.unwrap();
+    assert!(decode(&own_key).is_err());
+    // Alice's statement is about her signaling key, not the one that copied it.
+    let copied = identity(5).with_node_proof_for_tests(genuine.node_proof().cloned());
+    assert!(decode(&copied).is_err());
 }

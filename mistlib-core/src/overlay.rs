@@ -11,7 +11,7 @@ pub mod transport;
 pub mod wire;
 
 pub use message::{
-    OverlayEnvelope, OverlayMessage, OVERLAY_MSG_HEARTBEAT, OVERLAY_MSG_NODE_LIST,
+    OverlayEnvelope, OverlayMessage, ReceivedMessage, OVERLAY_MSG_HEARTBEAT, OVERLAY_MSG_NODE_LIST,
     OVERLAY_MSG_PING, OVERLAY_MSG_PONG, OVERLAY_MSG_POSITION, OVERLAY_MSG_REQUEST_NODE_LIST,
 };
 pub use node_store::{NodeInfo, NodeStore};

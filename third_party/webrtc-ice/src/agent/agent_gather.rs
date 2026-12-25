@@ -1,6 +1,6 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use util::vnet::net::*;
 use util::Conn;
@@ -19,6 +19,32 @@ use crate::url::{ProtoType, SchemeType, Url};
 use crate::util::*;
 
 const STUN_GATHER_TIMEOUT: Duration = Duration::from_secs(5);
+/// For a `transport=tcp` URL. Such a server often does not answer over UDP at
+/// all, and gathering must not wait the full time for it.
+const STUN_GATHER_TIMEOUT_TCP_URL: Duration = Duration::from_secs(1);
+
+/// Connects to a TURN server given by a `transport=tcp` URL (`turn:` or `turns:`).
+/// The returned `Conn` carries one STUN or ChannelData message per call, and its
+/// `remote_addr` stands for the server.
+pub type TurnStreamDialer = fn(Url) -> TurnStreamFuture;
+
+/// See [`TurnStreamDialer`].
+pub type TurnStreamFuture = Pin<
+    Box<
+        dyn Future<Output = std::result::Result<Arc<dyn Conn + Send + Sync>, ::util::Error>> + Send,
+    >,
+>;
+
+static TURN_STREAM_DIALER: OnceLock<TurnStreamDialer> = OnceLock::new();
+
+/// Retransmission is left to the stream, so TURN requests are repeated rarely.
+const TURN_STREAM_RTO_MS: u16 = 1600;
+
+/// Sets the process-wide dialer. Only the first call has an effect. Without a
+/// dialer, `transport=tcp` TURN URLs give no relay candidate.
+pub fn set_turn_stream_dialer(dialer: TurnStreamDialer) {
+    let _ = TURN_STREAM_DIALER.set(dialer);
+}
 
 pub(crate) struct GatherCandidatesInternalParams {
     pub(crate) udp_network: UDPNetwork,
@@ -665,20 +691,24 @@ impl Agent {
                         }
                     };
 
-                    let xoraddr =
-                        match get_xormapped_addr(&conn, server_addr, STUN_GATHER_TIMEOUT).await {
-                            Ok(xoraddr) => xoraddr,
-                            Err(err) => {
-                                log::warn!(
-                                    "[{}]: could not get server reflexive address {} {}: {}",
-                                    agent_internal2.get_name(),
-                                    network,
-                                    url,
-                                    err
-                                );
-                                return Ok(());
-                            }
-                        };
+                    let timeout = if url.proto == ProtoType::Tcp {
+                        STUN_GATHER_TIMEOUT_TCP_URL
+                    } else {
+                        STUN_GATHER_TIMEOUT
+                    };
+                    let xoraddr = match get_xormapped_addr(&conn, server_addr, timeout).await {
+                        Ok(xoraddr) => xoraddr,
+                        Err(err) => {
+                            log::warn!(
+                                "[{}]: could not get server reflexive address {} {}: {}",
+                                agent_internal2.get_name(),
+                                network,
+                                url,
+                                err
+                            );
+                            return Ok(());
+                        }
+                    };
 
                     let (ip, port) = (xoraddr.ip, xoraddr.port);
 
@@ -773,38 +803,58 @@ impl Agent {
             tokio::spawn(async move {
                 let _d = w;
 
-                let turn_server_addr = format!("{}:{}", url.host, url.port);
+                let mut turn_server_addr = format!("{}:{}", url.host, url.port);
+                let mut rto_in_ms = 0;
 
-                let (loc_conn, rel_addr, rel_port) =
-                    if url.proto == ProtoType::Udp && url.scheme == SchemeType::Turn {
-                        let loc_conn = match net2.bind(SocketAddr::from_str("0.0.0.0:0")?).await {
-                            Ok(c) => c,
-                            Err(err) => {
-                                log::warn!(
-                                    "[{}]: Failed to listen due to error: {}",
-                                    agent_internal2.get_name(),
-                                    err
-                                );
-                                return Ok(());
-                            }
-                        };
+                let (loc_conn, rel_addr, rel_port) = if url.proto == ProtoType::Udp
+                    && url.scheme == SchemeType::Turn
+                {
+                    let loc_conn = match net2.bind(SocketAddr::from_str("0.0.0.0:0")?).await {
+                        Ok(c) => c,
+                        Err(err) => {
+                            log::warn!(
+                                "[{}]: Failed to listen due to error: {}",
+                                agent_internal2.get_name(),
+                                err
+                            );
+                            return Ok(());
+                        }
+                    };
 
-                        let local_addr = loc_conn.local_addr()?;
-                        let rel_addr = local_addr.ip().to_string();
-                        let rel_port = local_addr.port();
-                        (loc_conn, rel_addr, rel_port)
-                    /*TODO: case url.proto == ProtoType::UDP && url.scheme == SchemeType::TURNS{
-                    case a.proxyDialer != nil && url.Proto == ProtoTypeTCP && (url.Scheme == SchemeTypeTURN || url.Scheme == SchemeTypeTURNS):
-                    case url.Proto == ProtoTypeTCP && url.Scheme == SchemeTypeTURN:
-                    case url.Proto == ProtoTypeTCP && url.Scheme == SchemeTypeTURNS:*/
-                    } else {
-                        log::warn!(
-                            "[{}]: Unable to handle URL in gather_candidates_relay {}",
-                            agent_internal2.get_name(),
-                            url
-                        );
+                    let local_addr = loc_conn.local_addr()?;
+                    let rel_addr = local_addr.ip().to_string();
+                    let rel_port = local_addr.port();
+                    (loc_conn, rel_addr, rel_port)
+                } else if let (ProtoType::Tcp, Some(dial)) = (url.proto, TURN_STREAM_DIALER.get()) {
+                    let loc_conn = match dial(url.clone()).await {
+                        Ok(c) => c,
+                        Err(err) => {
+                            log::warn!(
+                                "[{}]: Failed to connect to {}: {}",
+                                agent_internal2.get_name(),
+                                url,
+                                err
+                            );
+                            return Ok(());
+                        }
+                    };
+                    let Some(server) = loc_conn.remote_addr() else {
                         return Ok(());
                     };
+                    // Already connected: do not resolve the host name again.
+                    turn_server_addr = server.to_string();
+                    rto_in_ms = TURN_STREAM_RTO_MS;
+                    let rel_port = loc_conn.local_addr()?.port();
+                    (loc_conn, "0.0.0.0".to_owned(), rel_port)
+                // TODO: TURN over DTLS (`turns:` with `transport=udp`)
+                } else {
+                    log::warn!(
+                        "[{}]: Unable to handle URL in gather_candidates_relay {}",
+                        agent_internal2.get_name(),
+                        url
+                    );
+                    return Ok(());
+                };
 
                 let cfg = turn::client::ClientConfig {
                     stun_serv_addr: String::new(),
@@ -813,7 +863,7 @@ impl Agent {
                     password: url.password,
                     realm: String::new(),
                     software: String::new(),
-                    rto_in_ms: 0,
+                    rto_in_ms,
                     conn: loc_conn,
                     vnet: Some(Arc::clone(&net2)),
                 };

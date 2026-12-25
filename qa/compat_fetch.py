@@ -92,7 +92,7 @@ def fetch_baselines(manifest, out, *, opener=urlopen, token=None, native_platfor
     owner, repo_name = manifest["repo"].split("/")
     repo = f"{component(owner)}/{component(repo_name)}"
     native_platform = native_platform or f"{sys.platform}-{platform.machine()}"
-    for slot, baseline in manifest["slots"].items():
+    for slot, baseline in {**manifest["slots"], **manifest.get("restartSlots", {})}.items():
         tag = baseline["tag"]
         if tag is None:
             print(f"{slot}: skipped ({baseline['reason']})")

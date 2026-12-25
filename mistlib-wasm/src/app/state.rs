@@ -3,6 +3,7 @@ use crate::session_registry::SessionRegistry;
 use crate::transport::webrtc::WasmWebRtcTransport;
 use mistlib_core::config::Config;
 use mistlib_core::engine::MistEngine;
+use mistlib_core::node_identity::NodeIdentity;
 use mistlib_core::types::NodeId;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -13,6 +14,8 @@ thread_local! {
     // contract point 1). `init`/`init_with_config`/`set_config` write here;
     // `join_room` reads it when building a new session's engine.
     static SELF_ID: RefCell<NodeId> = RefCell::new(NodeId("local".to_string()));
+    // The key behind a key-bound SELF_ID, shared by every session built later.
+    static NODE_IDENTITY: RefCell<Option<Arc<NodeIdentity>>> = const { RefCell::new(None) };
     static BASE_CONFIG: RefCell<Config> = RefCell::new(Config::new_default());
     pub(crate) static EVENT_CALLBACK: RefCell<Option<js_sys::Function>> = RefCell::new(None);
     pub(crate) static MEDIA_EVENT_CALLBACK: RefCell<Option<js_sys::Function>> = RefCell::new(None);
@@ -49,6 +52,14 @@ pub(crate) fn self_id() -> NodeId {
 
 pub(crate) fn set_self_id(id: NodeId) {
     SELF_ID.with(|cell| *cell.borrow_mut() = id);
+}
+
+pub(crate) fn node_identity() -> Option<Arc<NodeIdentity>> {
+    NODE_IDENTITY.with(|cell| cell.borrow().clone())
+}
+
+pub(crate) fn store_node_identity(identity: Option<Arc<NodeIdentity>>) {
+    NODE_IDENTITY.with(|cell| *cell.borrow_mut() = identity);
 }
 
 pub(crate) fn base_config() -> Config {

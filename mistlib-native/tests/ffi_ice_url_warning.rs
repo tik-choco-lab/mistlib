@@ -36,17 +36,17 @@ fn unsupported_turn_urls_reach_the_log_callback_when_configured() {
     std::env::remove_var("RUST_LOG");
     register_log_callback(Some(on_log));
 
-    let warnings = init(&ice_servers("turns:user:dummy@turn.example.com:5349"));
+    let warnings = init(&ice_servers(
+        "turns:user:dummy@turn.example.com:5349?transport=udp",
+    ));
     assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(warnings[0].starts_with("iceServers: turn.example.com:5349: "));
-    assert!(warnings[0].contains("UDP only"));
+    assert!(warnings[0].starts_with("iceServers: turn.example.com:5349?transport=udp: "));
+    assert!(warnings[0].contains("DTLS"));
 
     // Other settings do not repeat it; changed servers are checked again.
     assert!(set(r#"{"aoiRange":20.0}"#).is_empty());
-    assert_eq!(
-        set(&ice_servers("turn:turn.example.com:3478?transport=tcp")).len(),
-        1
-    );
+    assert_eq!(set(&ice_servers("turn:[2001:db8::1]:3478")).len(), 1);
+    assert!(set(&ice_servers("turns:turn.example.com:5349")).is_empty());
     assert!(set(&ice_servers("turn:turn.example.com:3478")).is_empty());
 
     register_log_callback(None);

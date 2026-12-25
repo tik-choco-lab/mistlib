@@ -1,6 +1,7 @@
 use super::super::event::{random_subscription_id, NostrEvent};
 use super::super::limits::MAX_NOSTR_SIGNALING_PLAINTEXT_BYTES;
 use crate::error::{MistError, Result};
+use crate::node_identity::NodeProof;
 use crate::signaling::SignalingData;
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +15,8 @@ struct NostrMessageEnvelope {
     sender_joined_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     discovery: Option<NostrEvent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node_proof: Option<String>,
     data: SignalingData,
 }
 
@@ -24,6 +27,7 @@ pub(super) struct DecodedMessageEnvelope {
     pub(super) sequence: Option<u64>,
     pub(super) sender_joined_at: Option<u64>,
     pub(super) discovery: Option<NostrEvent>,
+    pub(super) node_proof: Option<NodeProof>,
 }
 
 pub(super) fn encode_message_envelope_with_joined_at(
@@ -31,6 +35,7 @@ pub(super) fn encode_message_envelope_with_joined_at(
     sequence: u64,
     sender_joined_at: Option<u64>,
     discovery: Option<NostrEvent>,
+    node_proof: Option<&NodeProof>,
 ) -> Result<Vec<u8>> {
     if sequence == 0 {
         return Err(MistError::Signaling(
@@ -43,6 +48,7 @@ pub(super) fn encode_message_envelope_with_joined_at(
         sequence,
         sender_joined_at,
         discovery,
+        node_proof: node_proof.map(NodeProof::encode),
         data: data.clone(),
     };
     let encoded = serde_json::to_vec(&envelope)?;
@@ -72,6 +78,7 @@ pub(super) fn decode_message_envelope(plaintext: &[u8]) -> Result<DecodedMessage
             sequence: None,
             sender_joined_at: None,
             discovery: None,
+            node_proof: None,
         });
     }
 
@@ -97,5 +104,6 @@ pub(super) fn decode_message_envelope(plaintext: &[u8]) -> Result<DecodedMessage
         sequence: Some(envelope.sequence),
         sender_joined_at: envelope.sender_joined_at,
         discovery: envelope.discovery,
+        node_proof: envelope.node_proof.as_deref().and_then(NodeProof::decode),
     })
 }

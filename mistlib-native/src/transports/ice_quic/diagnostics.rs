@@ -6,6 +6,7 @@ use quinn::congestion::{Bbr, Controller, Cubic};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use super::bbr3;
+use super::conn::{CloseReason, Connection};
 
 const TARGET: &str = "mistlib::ice_quic::congestion";
 const SAMPLE_PERIOD: Duration = Duration::from_secs(1);
@@ -16,10 +17,11 @@ fn sampling_enabled() -> bool {
 
 /// Reuse the existing close watcher. With debug tracing disabled there is no
 /// timer or controller cloning; sampling stops before connection teardown.
-pub(super) async fn watch_close(conn: &quinn::Connection) -> quinn::ConnectionError {
-    if !sampling_enabled() {
-        return conn.closed().await;
-    }
+pub(super) async fn watch_close(link: &Connection) -> CloseReason {
+    let conn = match link {
+        Connection::Quic(conn) if sampling_enabled() => conn,
+        _ => return link.closed().await,
+    };
 
     sample_while_open(conn.closed(), |elapsed| {
         if sampling_enabled() {
@@ -27,6 +29,7 @@ pub(super) async fn watch_close(conn: &quinn::Connection) -> quinn::ConnectionEr
         }
     })
     .await
+    .into()
 }
 
 async fn sample_while_open<T>(

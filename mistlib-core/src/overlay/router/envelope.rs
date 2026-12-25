@@ -5,6 +5,11 @@ use crate::signaling::MessageContent;
 use crate::types::{DeliveryMethod, NodeId};
 use bytes::Bytes;
 
+/// Upper bound applied to a received `hop_count`. Fixed rather than taken from
+/// the local `hopCount`, so nodes configured differently still relay for each
+/// other; a larger local setting raises it.
+pub const MAX_RECEIVED_HOP_COUNT: u32 = 8;
+
 #[derive(Debug, Clone)]
 pub struct HandleEnvelopeResult {
     pub actions: Vec<OverlayAction>,
@@ -31,7 +36,7 @@ impl OverlayRouter {
     /// Queued transport events retain their original link generation.
     pub fn handle_received_envelope(
         &self,
-        envelope: OverlayEnvelope,
+        mut envelope: OverlayEnvelope,
         from: NodeId,
         arrival: Option<crate::overlay::nd::Arrival>,
     ) -> HandleEnvelopeResult {
@@ -71,6 +76,21 @@ impl OverlayRouter {
         if clear {
             actions.push(OverlayAction::ClearSuspect { to: from.clone() });
         }
+        if !self.admits(&envelope, &from) {
+            tracing::debug!(
+                "[Overlay] dropping inadmissible envelope: hop={} from={} msg_id={}",
+                from,
+                envelope.from,
+                envelope.msg_id
+            );
+            return HandleEnvelopeResult {
+                actions,
+                should_deliver: false,
+            };
+        }
+        envelope.hop_count = envelope
+            .hop_count
+            .min(self.hop_count.max(MAX_RECEIVED_HOP_COUNT));
         if !self.mark_seen(&envelope) {
             return HandleEnvelopeResult {
                 actions,
@@ -90,6 +110,24 @@ impl OverlayRouter {
             actions,
             should_deliver: true,
         }
+    }
+
+    /// Whether an envelope received from the transport neighbour `hop` may be
+    /// processed at all. Callers must also check this before learning a route
+    /// or refreshing a node from `envelope.from`.
+    pub fn admits(&self, envelope: &OverlayEnvelope, hop: &NodeId) -> bool {
+        // An id of 0 is exempt from duplicate suppression, so it must not be
+        // forwardable. The only sender using it (peer relay) sets no hops.
+        if envelope.msg_id == 0 && envelope.hop_count > 0 {
+            return false;
+        }
+        // `Rejoin` is synthesized locally and never travels, not even through us.
+        if matches!(&envelope.content, MessageContent::Data(d) if d.signaling_type.is_local_only())
+        {
+            return false;
+        }
+        let for_self = envelope.to == self.local_node_id || envelope.to.is_broadcast();
+        !for_self || envelope.origin_matches_hop(hop)
     }
 
     fn mark_seen(&self, envelope: &OverlayEnvelope) -> bool {

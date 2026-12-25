@@ -91,6 +91,14 @@ pub fn get_build_info() -> String {
     crate::build_info::get_build_info()
 }
 
+/// Calls `callback(event, fromId, payload, roomId, via, senderAuth)`.
+///
+/// For messages (`MistEvent.Raw`, `MistEvent.Overlay`), `fromId` is what the
+/// sender wrote: use it for addressing, not to authorize anything. `via` is the
+/// neighbour that handed the message over, and is empty for other events.
+/// `senderAuth` is `1` if `fromId` is verified: a key-bound ID (see
+/// `set_node_identity`) that sent the message directly. Treat every other value
+/// as unverified.
 #[wasm_bindgen]
 pub fn register_event_callback(callback: &js_sys::Function) {
     crate::app::register_event_callback(callback);
@@ -99,6 +107,33 @@ pub fn register_event_callback(callback: &js_sys::Function) {
 #[wasm_bindgen]
 pub fn register_media_event_callback(callback: &js_sys::Function) {
     crate::app::register_media_event_callback(callback);
+}
+
+/// The node ID that is bound to a 32-byte Ed25519 public key. Pass it to `init`
+/// after calling `set_node_identity` with the same key.
+#[wasm_bindgen]
+pub fn node_id_for_public_key(
+    #[wasm_bindgen(js_name = publicKey)] public_key: &[u8],
+) -> Result<String, JsValue> {
+    crate::app::node_id_for_public_key(public_key)
+}
+
+/// Sets the key behind a node ID from `node_id_for_public_key`, and returns
+/// that ID. `sign(message: Uint8Array)` returns the 64-byte Ed25519 signature of
+/// the exact bytes, as a `Uint8Array` or `ArrayBuffer` or a `Promise` of one, so a
+/// non-extractable WebCrypto key works. Applies to rooms joined afterwards.
+#[wasm_bindgen]
+pub fn set_node_identity(
+    #[wasm_bindgen(js_name = publicKey)] public_key: &[u8],
+    sign: &js_sys::Function,
+) -> Result<String, JsValue> {
+    crate::app::set_node_identity(public_key, sign)
+}
+
+/// Forgets the key set by `set_node_identity`, for rooms joined afterwards.
+#[wasm_bindgen]
+pub fn clear_node_identity() {
+    crate::app::clear_node_identity();
 }
 
 #[wasm_bindgen]

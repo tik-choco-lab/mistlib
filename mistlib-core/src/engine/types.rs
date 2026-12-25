@@ -92,4 +92,12 @@ impl EngineEvent {
 
 pub trait EngineEventHandler: Send + Sync {
     fn on_event(&self, event: EngineEvent);
+
+    /// A message (`RawMessage` / `OverlayMessage`) handed over by the transport
+    /// neighbour `via`. The sender in the event is a claim by whoever wrote the
+    /// frame; it need not equal `via`, and a match does not authenticate it.
+    /// Handlers that do not need `via` get the event through `on_event`.
+    fn on_message(&self, event: EngineEvent, _via: &NodeId) {
+        self.on_event(event);
+    }
 }

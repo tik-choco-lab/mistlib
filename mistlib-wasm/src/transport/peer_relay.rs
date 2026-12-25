@@ -1,13 +1,13 @@
 //! Browser side of the peer relay (SPEC-26): the room's `Transport`, which
-//! sends over WebRTC when a direct link is up and through a native node's
-//! sealed circuit otherwise. Browsers only use relays; they never serve.
-use crate::transport::webrtc::WasmWebRtcTransport;
+//! sends over a direct link when one is up and through a native node's sealed
+//! circuit otherwise. Browsers only use relays; they never serve.
+use crate::transport::direct_links::DirectLinks;
 use async_trait::async_trait;
 use bytes::Bytes;
 use mistlib_core::action::SendLane;
 use mistlib_core::config::Config;
 use mistlib_core::error::Result;
-use mistlib_core::signaling::Signaler;
+use mistlib_core::signaling::{MessageContent, Signaler, SignalingHandler, SignalingType};
 use mistlib_core::transport::peer_relay::{PeerRelay, PeerRelayHost};
 use mistlib_core::transport::send::ByteBudget;
 use mistlib_core::transport::{NetworkEvent, NetworkEventHandler, Transport};
@@ -20,14 +20,14 @@ use std::sync::Arc;
 mod tests;
 
 struct Host {
-    webrtc: Arc<WasmWebRtcTransport>,
+    links: Arc<DirectLinks>,
     room_id: String,
     signaler: Arc<dyn Signaler>,
     handler: RefCell<Option<Arc<dyn NetworkEventHandler>>>,
 }
 
 pub struct RelayedTransport {
-    webrtc: Arc<WasmWebRtcTransport>,
+    links: Arc<DirectLinks>,
     relay: PeerRelay,
     host: Arc<Host>,
     /// WebRTC generations that took over from a circuit. They keep the
@@ -38,14 +38,14 @@ pub struct RelayedTransport {
 
 impl RelayedTransport {
     pub fn new(
-        webrtc: Arc<WasmWebRtcTransport>,
+        links: Arc<DirectLinks>,
         signaler: Arc<dyn Signaler>,
         config: &Config,
         local: NodeId,
         room_id: String,
     ) -> Self {
         let host = Arc::new(Host {
-            webrtc: webrtc.clone(),
+            links: links.clone(),
             room_id,
             signaler,
             handler: RefCell::new(None),
@@ -62,11 +62,15 @@ impl RelayedTransport {
             weak,
         );
         Self {
-            webrtc,
+            links,
             relay,
             host,
             upgraded: RefCell::new(HashMap::new()),
         }
+    }
+
+    pub fn links(&self) -> &DirectLinks {
+        &self.links
     }
 
     pub fn relay(&self) -> &PeerRelay {
@@ -76,7 +80,7 @@ impl RelayedTransport {
     /// Returns whether the application should see a connect event.
     pub fn note_direct_connected(&self, node: &NodeId) -> bool {
         let announce = self.relay.note_direct_connected(node);
-        let generation = self.webrtc.send_generation(node);
+        let generation = self.links.send_generation(node);
         let mut upgraded = self.upgraded.borrow_mut();
         match generation.filter(|_| !announce) {
             Some(generation) => upgraded.insert(node.clone(), generation),
@@ -92,7 +96,7 @@ impl RelayedTransport {
     }
 
     fn relayed(&self, node: &NodeId) -> bool {
-        self.webrtc.get_connection_state(node) != ConnectionState::Connected
+        self.links.get_connection_state(node) != ConnectionState::Connected
             && self.relay.carries(node)
     }
 
@@ -102,7 +106,7 @@ impl RelayedTransport {
     ) -> Vec<(NodeId, ConnectionState)> {
         // Match get_connection_state: a live circuit keeps the peer connected
         // during direct retries and must only occupy one logical slot.
-        let mut states = self.webrtc.get_active_connection_states();
+        let mut states = self.links.get_active_connection_states();
         states.retain(|(id, _)| !relayed.iter().any(|(peer, _)| peer == id));
         states.extend(relayed);
         states
@@ -126,15 +130,15 @@ impl NetworkEventHandler for RelayFilter {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl PeerRelayHost for Host {
     fn direct_states(&self) -> Vec<(NodeId, ConnectionState)> {
-        self.webrtc.get_active_connection_states()
+        self.links.get_active_connection_states()
     }
 
     fn direct_state(&self, node: &NodeId) -> ConnectionState {
-        self.webrtc.get_connection_state(node)
+        self.links.get_connection_state(node)
     }
 
     async fn send_direct(&self, node: &NodeId, data: Bytes, method: DeliveryMethod) -> Result<()> {
-        self.webrtc.send(node, data, method).await
+        self.links.send(node, data, method).await
     }
 
     async fn link_secret(&self, node: &NodeId) -> Option<[u8; 32]> {
@@ -165,9 +169,9 @@ impl PeerRelayHost for Host {
     }
 
     fn retry_direct(&self, node: NodeId) {
-        let webrtc = self.webrtc.clone();
+        let links = self.links.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            if let Err(error) = webrtc.connect(&node).await {
+            if let Err(error) = links.connect(&node).await {
                 tracing::debug!(%node, %error, "peer relay: direct retry failed");
             }
         });
@@ -180,7 +184,7 @@ impl Transport for RelayedTransport {
     async fn start(&self, handler: Arc<dyn NetworkEventHandler>) -> Result<()> {
         *self.host.handler.borrow_mut() = Some(handler.clone());
         self.relay.start();
-        self.webrtc
+        self.links
             .start(Arc::new(RelayFilter {
                 relay: self.relay.clone(),
                 handler,
@@ -192,14 +196,14 @@ impl Transport for RelayedTransport {
         if self.relayed(node) {
             return self.relay.enqueue(node, data, method).await;
         }
-        self.webrtc.send(node, data, method).await
+        self.links.send(node, data, method).await
     }
 
     async fn send_wait(&self, node: &NodeId, data: Bytes, method: DeliveryMethod) -> Result<()> {
         if self.relayed(node) {
             return self.relay.send_wait(node, data, method).await;
         }
-        self.webrtc.send_wait(node, data, method).await
+        self.links.send_wait(node, data, method).await
     }
 
     async fn send_in_lane(
@@ -217,7 +221,7 @@ impl Transport for RelayedTransport {
                 self.relay.enqueue(node, data, method).await
             };
         }
-        self.webrtc
+        self.links
             .send_in_lane(node, data, method, lane, written)
             .await
     }
@@ -229,37 +233,37 @@ impl Transport for RelayedTransport {
                 tracing::debug!(%node, %error, "peer relay: broadcast not queued");
             }
         }
-        self.webrtc.broadcast(data, method).await
+        self.links.broadcast(data, method).await
     }
 
     fn get_connection_state(&self, node: &NodeId) -> ConnectionState {
         self.relay
             .state(node)
-            .unwrap_or_else(|| self.webrtc.get_connection_state(node))
+            .unwrap_or_else(|| self.links.get_connection_state(node))
     }
 
     fn is_reachable(&self, node: &NodeId) -> bool {
-        self.relayed(node) || self.webrtc.is_reachable(node)
+        self.relayed(node) || self.links.is_reachable(node)
     }
 
     async fn connect(&self, node: &NodeId) -> Result<()> {
-        if !self.webrtc.signaler.peer_protocol(node).can_connect() {
+        if !self.links.webrtc.signaler.peer_protocol(node).can_connect() {
             return Ok(());
         }
         self.relay.note_connect(node);
-        self.webrtc.connect(node).await
+        self.links.connect(node).await
     }
 
     async fn disconnect(&self, node: &NodeId) -> Result<()> {
         self.relay.disconnect(node);
-        self.webrtc.disconnect(node).await
+        self.links.disconnect(node).await
     }
 
     fn message_size_limit(&self, node: &NodeId) -> Option<u32> {
         if self.relayed(node) {
             self.relay.message_size_limit(node)
         } else {
-            self.webrtc.message_size_limit(node)
+            self.links.message_size_limit(node)
         }
     }
 
@@ -267,7 +271,7 @@ impl Transport for RelayedTransport {
         if self.relayed(node) {
             None
         } else {
-            self.webrtc.bulk_admission_budget(node)
+            self.links.bulk_admission_budget(node)
         }
     }
 
@@ -275,7 +279,7 @@ impl Transport for RelayedTransport {
         if self.relayed(node) {
             return None;
         }
-        self.webrtc
+        self.links
             .send_generation(node)
             .filter(|generation| self.upgraded.borrow().get(node) != Some(generation))
     }
@@ -285,23 +289,48 @@ impl Transport for RelayedTransport {
             self.relay.suspect(node);
             return Ok(());
         }
-        self.webrtc.suspect_disconnected(node).await
+        self.links.suspect_disconnected(node).await
     }
 
     async fn clear_suspect(&self, node: &NodeId) -> Result<()> {
         if self.relayed(node) {
             return Ok(());
         }
-        self.webrtc.clear_suspect(node).await
+        self.links.clear_suspect(node).await
     }
 
     fn get_connected_nodes(&self) -> Vec<NodeId> {
-        let mut nodes = self.webrtc.get_connected_nodes();
+        let mut nodes = self.links.get_connected_nodes();
         nodes.extend(self.relay.states().into_iter().map(|(node, _)| node));
         nodes
     }
 
     fn get_active_connection_states(&self) -> Vec<(NodeId, ConnectionState)> {
         self.active_states_with_relays(self.relay.states())
+    }
+}
+
+#[async_trait(?Send)]
+impl SignalingHandler for RelayedTransport {
+    async fn handle_message(&self, msg: MessageContent) -> Result<()> {
+        // A peer asks to connect. Without WebRTC no attempt remains for the
+        // relay to notice, and a page that reports no position never gets an
+        // overlay `connect` either. With WebRTC only the smaller id answers a
+        // `Request`, but the other one may be the only one to receive it; the
+        // relay itself lets the smaller id open first.
+        if let MessageContent::Data(data) = &msg {
+            let asks = matches!(
+                data.signaling_type,
+                SignalingType::Request | SignalingType::Offer
+            );
+            let node = &data.sender_id;
+            if asks
+                && (data.room_id.is_empty() || data.room_id == self.host.room_id)
+                && self.links.webrtc.signaler.peer_protocol(node).can_connect()
+            {
+                self.relay.note_connect(node);
+            }
+        }
+        self.links.handle_message(msg).await
     }
 }

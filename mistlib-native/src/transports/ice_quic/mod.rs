@@ -7,9 +7,10 @@
 //! with the same congestion controller. This module is the production
 //! version of the research implementation in `tests/quicprobe`.
 //!
-//! **Not wired yet.** Nothing outside the tests constructs it. The next step
-//! (SPEC-25 O2) adds a `LinkKind::IceQuic` to [`super::selector`]; see
-//! "Planned wiring" at the end.
+//! [`peers`] owns the links of a room, and [`super::selector`] chooses them.
+//! With `webrtc.qmux`, the same attempt also tries [`qmux`] over TCP/TLS, for
+//! networks that block UDP. What follows describes QUIC; [`conn`] lists where
+//! QMux differs (SPEC-28).
 //!
 //! # Setup
 //!
@@ -92,30 +93,17 @@
 //! `third_party/quinn-proto`. quinn's CUBIC and BBRv1 remain selectable.
 //! For storage/WAN debugging, `RUST_LOG=mistlib::ice_quic::congestion=debug`
 //! enables a roughly one-second connection sample via the native log callback.
-//!
-//! # Planned wiring (SPEC-25 O2, not done here)
-//!
-//! - Capabilities: add `LinkKind::IceQuic` to `LOCAL_CAPS`, announce it in
-//!   the capability exchange, select it in `select_link` only when both sides
-//!   announce it (browsers never do).
-//! - Signaling: carry [`IceQuicOffer`] / [`IceQuicAnswer`] as new
-//!   `MessageContent` types over the existing signaler (Nostr). The offerer
-//!   must be decided symmetrically (e.g. the WebRTC initial-offerer rule).
-//! - Fallback: a gather/connect error or timeout pins the pair to WebRTC
-//!   (the selector's planned per-peer fallback row).
-//! - Connection limit / handshake concurrency: count ICE+QUIC links in the
-//!   same peer budget as WebRTC peers.
-//! - Events: map [`IceQuicState`] to `ConnectionState` / network events, and
-//!   [`IceQuicLink::message_size_limit`] to `Transport::message_size_limit`
-//!   (the datagram limit is per method, smaller than the reliable one).
 
 mod bbr3;
+mod conn;
 mod connect;
 mod diagnostics;
 mod link;
 mod media;
 pub(crate) mod peers;
 mod pin;
+#[cfg(feature = "qmux")]
+pub(crate) mod qmux;
 mod signal;
 mod socket;
 
@@ -152,6 +140,23 @@ pub(crate) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_millis(7_500);
 pub(crate) const DEFAULT_QUIC_SILENCE_TIMEOUT: Duration = Duration::from_secs(2);
 /// RTT estimate before the first sample (see `transport_config`).
 const INITIAL_RTT: Duration = Duration::from_millis(100);
+/// QMux dials start this long after ICE+QUIC, which is usually up by then.
+#[cfg(feature = "qmux")]
+const QMUX_DIAL_DELAY: Duration = Duration::from_millis(300);
+/// How long the offerer prefers ICE+QUIC over a usable QMux connection.
+#[cfg(feature = "qmux")]
+const QMUX_HEAD_START: Duration = Duration::from_secs(2);
+/// The same for a peer whose last link was QMux.
+#[cfg(feature = "qmux")]
+const QMUX_HEAD_START_AFTER_USE: Duration = Duration::from_millis(500);
+/// From the start of the attempt, how long QMux may still save one whose
+/// ICE+QUIC failed. Then the pair falls back to WebRTC.
+#[cfg(feature = "qmux")]
+const QMUX_GIVE_UP: Duration = Duration::from_secs(5);
+/// Upper bound for gathering when QMux runs as well: a network that blocks UDP
+/// answers no STUN request, and QMux should not wait for that.
+#[cfg(feature = "qmux")]
+const QMUX_GATHER_TIMEOUT: Duration = Duration::from_millis(2_500);
 /// Default limit for one reliable message; matches the default of
 /// `Config::limits.max_message_bytes`.
 pub(crate) const DEFAULT_MAX_MESSAGE_BYTES: u32 = 65_536;
@@ -204,6 +209,11 @@ pub(crate) struct IceQuicConfig {
     /// Initials within this window; a slow handshake that has heard from the
     /// peer is left to `connect_timeout`.
     pub quic_silence_timeout: Duration,
+    /// QMux over TCP/TLS beside ICE+QUIC; `None` without `webrtc.qmux`.
+    #[cfg(feature = "qmux")]
+    pub qmux: Option<Arc<qmux::Endpoint>>,
+    #[cfg(feature = "qmux")]
+    pub qmux_head_start: Duration,
     /// Tests only: discard every outgoing QUIC datagram.
     pub drop_outgoing_quic: bool,
     /// Gather only IPv4 loopback host candidates. For in-process tests and
@@ -223,6 +233,10 @@ impl Default for IceQuicConfig {
             gather_timeout: Duration::from_secs(5),
             connect_timeout: Duration::from_secs(10),
             quic_silence_timeout: DEFAULT_QUIC_SILENCE_TIMEOUT,
+            #[cfg(feature = "qmux")]
+            qmux: None,
+            #[cfg(feature = "qmux")]
+            qmux_head_start: QMUX_HEAD_START,
             drop_outgoing_quic: false,
             loopback_only: false,
         }
@@ -238,6 +252,37 @@ impl IceQuicConfig {
             ice_servers: super::webrtc::map_ice_servers(configured),
             ..Self::default()
         }
+    }
+
+    /// Adds QMux when `webrtc.qmux` asks for it. A build without QMux leaves
+    /// it out; the host was warned when it set the configuration.
+    #[cfg_attr(not(feature = "qmux"), allow(unused_mut))]
+    pub(crate) fn with_qmux(mut self, config: &mistlib_core::config::WebRtcConfig) -> Self {
+        #[cfg(feature = "qmux")]
+        if config.qmux {
+            self.qmux = Some(qmux::Endpoint::new(config));
+            self.gather_timeout = self.gather_timeout.min(QMUX_GATHER_TIMEOUT);
+        }
+        #[cfg(not(feature = "qmux"))]
+        let _ = config;
+        self
+    }
+
+    pub(crate) fn has_qmux(&self) -> bool {
+        #[cfg(feature = "qmux")]
+        return self.qmux.is_some();
+        #[cfg(not(feature = "qmux"))]
+        false
+    }
+
+    /// For a peer that UDP recently did not reach: wait less for it.
+    #[cfg_attr(not(feature = "qmux"), allow(unused_mut))]
+    fn expecting_qmux(mut self) -> Self {
+        #[cfg(feature = "qmux")]
+        {
+            self.qmux_head_start = self.qmux_head_start.min(QMUX_HEAD_START_AFTER_USE);
+        }
+        self
     }
 
     /// The webrtc-ice URLs for [`Self::ice_servers`]. An unparseable URL is
@@ -295,8 +340,8 @@ pub(crate) enum IceQuicError {
     Timeout(Duration),
     #[error("no QUIC datagram from the peer within {0:?} of ICE connecting (QUIC blocked?)")]
     QuicSilent(Duration),
-    #[error("QUIC connection: {0}")]
-    Connection(#[from] quinn::ConnectionError),
+    #[error("connection: {0}")]
+    Connection(#[from] conn::CloseReason),
     #[error("{method:?} message of {size} bytes exceeds the {limit}-byte limit")]
     TooLarge {
         method: DeliveryMethod,
@@ -311,10 +356,16 @@ pub(crate) enum IceQuicError {
     Closed,
 }
 
+impl From<quinn::ConnectionError> for IceQuicError {
+    fn from(error: quinn::ConnectionError) -> Self {
+        Self::Connection(error.into())
+    }
+}
+
 impl From<quinn::WriteError> for IceQuicError {
     fn from(error: quinn::WriteError) -> Self {
         match error {
-            quinn::WriteError::ConnectionLost(error) => Self::Connection(error),
+            quinn::WriteError::ConnectionLost(error) => error.into(),
             _ => Self::Closed,
         }
     }

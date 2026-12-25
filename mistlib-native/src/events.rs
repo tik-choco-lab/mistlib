@@ -1,6 +1,54 @@
 use crate::engine::{SessionCtx, ENGINE};
 use mistlib_core::types::NodeId;
-use std::sync::Arc;
+use std::collections::{hash_map::Entry, HashMap, VecDeque};
+use std::sync::{Arc, LazyLock, Mutex};
+
+type DirectEventQueues = HashMap<(String, NodeId), VecDeque<bool>>;
+static DIRECT_EVENTS: LazyLock<Mutex<DirectEventQueues>> = LazyLock::new(Mutex::default);
+
+fn queue_direct_event(room: String, node: NodeId, connected: bool) {
+    let key = (room, node);
+    match DIRECT_EVENTS.lock().unwrap().entry(key.clone()) {
+        Entry::Occupied(mut queue) => {
+            queue.get_mut().push_back(connected);
+            return;
+        }
+        Entry::Vacant(queue) => {
+            queue.insert(VecDeque::from([connected]));
+        }
+    }
+    ENGINE.runtime.spawn(async move {
+        loop {
+            // A transport takeover must deliver the old down event before the new up.
+            let connected = {
+                let mut queues = DIRECT_EVENTS.lock().unwrap();
+                match queues.get_mut(&key).and_then(VecDeque::pop_front) {
+                    Some(connected) => connected,
+                    None => {
+                        queues.remove(&key);
+                        return;
+                    }
+                }
+            };
+            let (room, node) = &key;
+            let ctx = ENGINE.get_session(room).await;
+            if connected {
+                if let Some(ctx) = ctx {
+                    let announce = peer_relay(Some(&ctx))
+                        .is_none_or(|relay| relay.note_direct_connected(node));
+                    mark_connected(&ctx, node.clone(), announce).await;
+                }
+            } else if peer_relay(ctx.as_ref())
+                .is_some_and(|relay| !relay.note_direct_disconnected(node))
+            {
+                crate::storage::WANT_REGISTRY.sender_reset(node, room);
+            } else {
+                mark_disconnected(ctx.as_ref(), room, node).await;
+                request_immediate_rebalance(ctx);
+            }
+        }
+    });
+}
 
 pub type EventCallback = unsafe extern "C" fn(u32, *const u8, usize, *const u8, usize);
 /// Same shape as `EventCallback`, with a room_id (ptr, len) pair inserted
@@ -9,19 +57,67 @@ pub type EventCallback = unsafe extern "C" fn(u32, *const u8, usize, *const u8, 
 /// SPEC-15).
 pub type EventCallbackV2 =
     unsafe extern "C" fn(u32, *const u8, usize, *const u8, usize, *const u8, usize);
+/// `EventCallbackV2` plus what is known about the sender: a `via` (ptr, len)
+/// pair after `from`, then a `SENDER_*` value. See [`HostEvent`].
+pub type EventCallbackV3 = unsafe extern "C" fn(
+    u32,
+    *const u8,
+    usize,
+    *const u8,
+    usize,
+    *const u8,
+    usize,
+    u32,
+    *const u8,
+    usize,
+);
 pub type RustEventCallback = Arc<dyn Fn(u32, String, Vec<u8>) + Send + Sync + 'static>;
+pub type RustHostEventCallback = Arc<dyn Fn(&HostEvent) + Send + Sync + 'static>;
 
 pub use mistlib_core::events::*;
 
+/// An application event with everything the library knows about its origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HostEvent {
+    pub event_type: u32,
+    pub room_id: String,
+    /// The node the event is about. For `EVENT_RAW` and `EVENT_OVERLAY` this is
+    /// the sender as written in the frame: use it for addressing, never as
+    /// proof of who sent the message.
+    pub from: NodeId,
+    /// For `EVENT_RAW` and `EVENT_OVERLAY`, the neighbour that handed the
+    /// message over: the sender itself or a node that forwarded it. Empty for
+    /// every other event.
+    pub via: NodeId,
+    /// `SENDER_AUTHENTICATED` if `from` is verified (see [`sender_auth`]),
+    /// otherwise `SENDER_UNVERIFIED`. `from == via` alone does not verify it.
+    pub sender_auth: u32,
+    pub data: Vec<u8>,
+}
+
 pub fn dispatch_event(message_type: u32, room_id: &str, from: &NodeId, data: &[u8]) {
+    dispatch_message_event(message_type, room_id, from, &NodeId(String::new()), data);
+}
+
+/// [`dispatch_event`] for a message handed over by the neighbour `via`.
+pub(crate) fn dispatch_message_event(
+    message_type: u32,
+    room_id: &str,
+    from: &NodeId,
+    via: &NodeId,
+    data: &[u8],
+) {
     if ENGINE
         .event_dispatch_tx
-        .send((
-            message_type,
-            room_id.to_string(),
-            from.clone(),
-            data.to_vec(),
-        ))
+        .send(HostEvent {
+            event_type: message_type,
+            room_id: room_id.to_string(),
+            from: from.clone(),
+            via: via.clone(),
+            sender_auth: sender_auth(from, via),
+            data: data.to_vec(),
+        })
         .is_err()
     {
         tracing::debug!("dropping FFI event for {from}: dispatch thread stopped");
@@ -44,14 +140,7 @@ async fn mark_connected(ctx: &Arc<SessionCtx>, node_id: NodeId, announce: bool) 
 /// path used by `WebRtcTransport`'s own ICE/data-channel handlers (see
 /// `transports/webrtc/peer.rs`), which always know their own room.
 pub fn on_connected_internal(room_id: String, node_id: NodeId) {
-    ENGINE.runtime.spawn(async move {
-        if let Some(ctx) = ENGINE.get_session(&room_id).await {
-            // Already connected to the application through the peer relay.
-            let announce =
-                peer_relay(Some(&ctx)).is_none_or(|relay| relay.note_direct_connected(&node_id));
-            mark_connected(&ctx, node_id, announce).await;
-        }
-    });
+    queue_direct_event(room_id, node_id, true);
 }
 
 fn peer_relay(
@@ -143,23 +232,7 @@ pub(crate) async fn reset_storage_after_teardown(room_id: &str, node_id: &NodeId
 /// Session-scoped counterpart to `on_connected_internal` (see there for why
 /// the WebRTC-internal path always knows its room_id).
 pub fn on_disconnected_internal(room_id: String, node_id: NodeId) {
-    ENGINE.runtime.spawn(async move {
-        let ctx = ENGINE.get_session(&room_id).await;
-        if peer_relay(ctx.as_ref()).is_some_and(|relay| !relay.note_direct_disconnected(&node_id)) {
-            // Still connected through the peer relay; only storage frames in
-            // flight on the direct link may be lost.
-            crate::storage::WANT_REGISTRY.sender_reset(&node_id, &room_id);
-            return;
-        }
-        mark_disconnected(ctx.as_ref(), &room_id, &node_id).await;
-
-        // Trigger an immediate re-selection instead of waiting for the next
-        // periodic balancer tick (up to ~2.4s), so recovery from a confirmed
-        // disconnect isn't gated by tick cadence. The transport's own
-        // reconnect cooldown (RECONNECT_COOLDOWN_MS) still rate-limits the
-        // actual retry.
-        request_immediate_rebalance(ctx);
-    });
+    queue_direct_event(room_id, node_id, false);
 }
 
 /// Roomless counterpart to `on_connected_primary`.

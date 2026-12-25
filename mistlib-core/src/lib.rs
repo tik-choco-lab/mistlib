@@ -4,6 +4,7 @@ pub mod engine;
 pub mod error;
 pub mod events;
 pub mod layers;
+pub mod node_identity;
 pub mod overlay;
 pub mod protocol;
 pub mod runtime;

@@ -28,6 +28,23 @@ Regressions in `src/util/util_test.rs`: a server that drops the first two
 requests and sends a stray response is answered on the third transmission; with
 no server, two requests are sent within a 1.2 s deadline and the call fails at it.
 
+## TURN over TCP and TLS (2026-12-24)
+
+Upstream `gather_candidates_relay` handles `turn:` over UDP only, so a peer on a
+network that blocks UDP gets no relay candidate. `agent_gather::set_turn_stream_dialer`
+sets a process-wide function that connects to the server of a `transport=tcp` URL and
+returns a message-oriented `Conn`. The rest of the gathering code is shared with UDP.
+TLS, framing and proxies live in `mistlib-native/src/transports/turn_stream.rs` and
+`mistlib-native/src/proxy.rs`, which keeps new dependencies out of this crate. Without
+a dialer the upstream behavior is unchanged. TURN over DTLS is still not supported.
+The regressions are in `mistlib-native/src/transports/webrtc/tests/turn_transports.rs`.
+
+Upstream also asks every server for the server-reflexive address over UDP, including
+`transport=tcp` ones. A server that only listens on TCP never answers, so gathering ended
+5 s late on each side (`docs/investigation/QMUX_EVAL_2026-12-24.md`). These URLs now wait
+1 s, which still finds the address when the server does answer. The regression is
+`test_gathering_does_not_wait_for_udp_from_a_tcp_server` in `src/agent/agent_gather_test.rs`.
+
 ## Readdressed upstream test vectors
 
 The repository's commit scan and the public-sync scan reject RFC 1918 literals in
@@ -45,5 +62,6 @@ The crate is excluded from the root workspace. Run
 `cargo test --manifest-path third_party/webrtc-ice/Cargo.toml -p webrtc-ice --locked`
 (`just test` and the quality workflow run it). Drop this directory and the
 crates.io patch once a webrtc-ice release selected by MistLib's webrtc version
-retransmits STUN Binding requests during gathering; keep an equivalent
-regression when validating that upgrade.
+retransmits STUN Binding requests during gathering and reaches TURN servers over TCP
+and TLS, including through a proxy; keep equivalent regressions when validating that
+upgrade.

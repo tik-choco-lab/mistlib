@@ -183,7 +183,9 @@ impl NostrSignalingConfig {
                 .is_some_and(|url| !is_local_http_url(url))
     }
 
-    fn uses_default_invite(&self) -> bool {
+    /// Whether this is the built-in placeholder invite. Its values are public,
+    /// so signalers must restrict it to loopback relays.
+    pub fn uses_default_invite(&self) -> bool {
         self.invite_salt == DEFAULT_NOSTR_INVITE_SALT
             && self.invite_code == DEFAULT_NOSTR_INVITE_CODE
     }

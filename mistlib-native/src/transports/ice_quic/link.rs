@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use webrtc::ice::agent::Agent;
 use webrtc::ice::state::ConnectionState as IceConnectionState;
 
+use super::conn::{CloseReason, Connection, ReadError, RecvStream, SendStream};
 use super::media::{Control, Reassembly, CHUNK, MAX_RTP};
 use super::{close_code, IceQuicError, IceQuicState, CONTROL_STREAM_PRIORITY};
 use crate::transports::media_packet::TrackDescriptor;
@@ -101,23 +102,29 @@ pub(crate) struct IceQuicStats {
 /// What [`super::connect`] hands over once QUIC and the ordered stream are
 /// up.
 pub(super) struct LinkParts {
-    pub agent: Arc<Agent>,
-    pub endpoint: quinn::Endpoint,
-    pub conn: quinn::Connection,
-    pub ordered_send: quinn::SendStream,
-    pub ordered_recv: quinn::RecvStream,
+    /// `None` over QMux.
+    pub ice: Option<Ice>,
+    pub conn: Connection,
+    pub ordered_send: SendStream,
+    pub ordered_recv: RecvStream,
     pub max_message_bytes: usize,
     pub media_v2: bool,
     pub state: watch::Sender<IceQuicState>,
-    pub ice_state: watch::Receiver<IceConnectionState>,
+}
+
+/// What a QUIC connection runs on.
+pub(super) struct Ice {
+    pub agent: Arc<Agent>,
+    pub endpoint: quinn::Endpoint,
+    pub state: watch::Receiver<IceConnectionState>,
 }
 
 /// Shared between the handle and the background tasks.
 struct Shared {
     media_v2: bool,
     control_received: AtomicBool,
-    conn: quinn::Connection,
-    endpoint: quinn::Endpoint,
+    conn: Connection,
+    endpoint: Option<quinn::Endpoint>,
     /// Taken by whichever teardown runs first.
     agent: StdMutex<Option<Arc<Agent>>>,
     state: watch::Sender<IceQuicState>,
@@ -128,7 +135,7 @@ impl Shared {
     /// already recorded.
     fn close(&self, code: u32, state: IceQuicState, reason: &'static [u8]) {
         record_end(&self.state, state);
-        self.conn.close(code.into(), reason);
+        self.conn.close(code, reason);
     }
 
     fn protocol_violation(&self, what: &str) {
@@ -142,8 +149,9 @@ impl Shared {
 
     /// Let CONNECTION_CLOSE drain through ICE, then close the ICE agent.
     async fn teardown(&self) {
-        let drained = self.endpoint.wait_idle();
-        let _ = tokio::time::timeout(DRAIN_TIMEOUT, drained).await;
+        if let Some(endpoint) = &self.endpoint {
+            let _ = tokio::time::timeout(DRAIN_TIMEOUT, endpoint.wait_idle()).await;
+        }
         let agent = self.agent.lock().expect("agent mutex poisoned").take();
         if let Some(agent) = agent {
             if let Err(error) = agent.close().await {
@@ -166,15 +174,11 @@ fn record_end(state: &watch::Sender<IceQuicState>, end: IceQuicState) {
 }
 
 /// The state a connection end maps to, for an end we did not initiate.
-fn terminal_state(error: &quinn::ConnectionError) -> IceQuicState {
-    match error {
-        quinn::ConnectionError::ApplicationClosed(close)
-            if close.error_code == close_code::NORMAL.into() =>
-        {
-            IceQuicState::Disconnected
-        }
-        quinn::ConnectionError::LocallyClosed => IceQuicState::Disconnected,
-        _ => IceQuicState::Failed,
+fn terminal_state(reason: &CloseReason) -> IceQuicState {
+    if reason.is_local() || reason.application_code() == Some(close_code::NORMAL.into()) {
+        IceQuicState::Disconnected
+    } else {
+        IceQuicState::Failed
     }
 }
 
@@ -197,23 +201,25 @@ pub(crate) struct IceQuicLink {
 impl IceQuicLink {
     pub(super) fn start(parts: LinkParts) -> Self {
         let LinkParts {
-            agent,
-            endpoint,
+            ice,
             conn,
             ordered_send,
             ordered_recv,
             max_message_bytes,
             media_v2,
             state,
-            mut ice_state,
         } = parts;
         state.send_replace(IceQuicState::Connected);
+        let (agent, endpoint, ice_state) = match ice {
+            Some(ice) => (Some(ice.agent), Some(ice.endpoint), Some(ice.state)),
+            None => (None, None, None),
+        };
         let shared = Arc::new(Shared {
             media_v2,
             control_received: AtomicBool::new(false),
-            conn: conn.clone(),
+            conn,
             endpoint,
-            agent: StdMutex::new(Some(agent)),
+            agent: StdMutex::new(agent),
             state,
         });
         let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_CAPACITY);
@@ -232,6 +238,9 @@ impl IceQuicLink {
         // normally fires first).
         let ice_watch = shared.clone();
         tokio::spawn(async move {
+            let Some(mut ice_state) = ice_state else {
+                return;
+            };
             loop {
                 tokio::select! {
                     changed = ice_state.changed() => {
@@ -423,9 +432,9 @@ impl IceQuicLink {
                 tokio::spawn(async move {
                     let mut stream = conn.open_uni().await?;
                     stream
-                        .write_all_chunks(&mut [Bytes::from_static(&[STREAM_MESSAGE]), data])
+                        .write_all([Bytes::from_static(&[STREAM_MESSAGE]), data])
                         .await?;
-                    stream.finish().map_err(|_| IceQuicError::Closed)
+                    stream.finish()
                 })
                 .await
                 .map_err(|_| IceQuicError::Closed)?
@@ -479,18 +488,7 @@ impl IceQuicLink {
         let mut datagram = BytesMut::with_capacity(header.len() + data.len());
         datagram.put_slice(header);
         datagram.put_slice(&data);
-        self.shared
-            .conn
-            .send_datagram(datagram.freeze())
-            .map_err(|error| match error {
-                quinn::SendDatagramError::ConnectionLost(error) => IceQuicError::Connection(error),
-                quinn::SendDatagramError::TooLarge => IceQuicError::TooLarge {
-                    method,
-                    size: data.len(),
-                    limit,
-                },
-                _ => IceQuicError::DatagramUnsupported,
-            })
+        self.shared.conn.send_datagram(datagram.freeze())
     }
 
     /// Largest payload [`Self::send`] accepts for `method`. Reliable methods:
@@ -531,28 +529,23 @@ impl IceQuicLink {
 
     /// Process-local identifier for correlating congestion samples with peers.
     pub(super) fn connection_id(&self) -> usize {
-        self.shared.conn.stable_id()
+        self.shared.conn.id()
     }
 
     /// Why the connection ended, once it has.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn close_reason(&self) -> Option<quinn::ConnectionError> {
+    pub(crate) fn close_reason(&self) -> Option<CloseReason> {
         self.shared.conn.close_reason()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn stats(&self) -> IceQuicStats {
-        let stats = self.shared.conn.stats();
-        IceQuicStats {
-            rtt: stats.path.rtt,
-            cwnd: stats.path.cwnd,
-            sent_packets: stats.path.sent_packets,
-            lost_packets: stats.path.lost_packets,
-            lost_bytes: stats.path.lost_bytes,
-            congestion_events: stats.path.congestion_events,
-            bytes_sent: stats.udp_tx.bytes,
-            bytes_received: stats.udp_rx.bytes,
-        }
+        self.shared.conn.stats()
+    }
+
+    /// Whether the link runs over TCP instead of ICE and QUIC.
+    pub(crate) fn is_qmux(&self) -> bool {
+        self.shared.endpoint.is_none()
     }
 
     /// Close normally and wait (bounded) for the close to reach the peer and
@@ -574,13 +567,13 @@ impl Drop for IceQuicLink {
 
 /// Writes ordered frames in queue order. A failed write ends the stream;
 /// later jobs see the channel closed.
-async fn write_ordered(mut stream: quinn::SendStream, mut jobs: mpsc::Receiver<OrderedJob>) {
+async fn write_ordered(mut stream: SendStream, mut jobs: mpsc::Receiver<OrderedJob>) {
     while let Some((data, reply)) = jobs.recv().await {
         // check_reliable bounds the size by a u32 limit.
         let header = Bytes::copy_from_slice(&(data.len() as u32).to_be_bytes());
-        let result = stream.write_all_chunks(&mut [header, data]).await;
+        let result = stream.write_all([header, data]).await;
         let failed = result.is_err();
-        let _ = reply.send(result.map_err(IceQuicError::from));
+        let _ = reply.send(result);
         if failed {
             return;
         }
@@ -595,27 +588,21 @@ async fn write_media_controls(shared: Arc<Shared>, mut jobs: mpsc::Receiver<Byte
             if shared.media_v2 {
                 if ordered.is_none() {
                     let mut stream = shared.conn.open_uni().await?;
+                    stream.set_priority(CONTROL_STREAM_PRIORITY)?;
                     stream
-                        .set_priority(CONTROL_STREAM_PRIORITY)
-                        .map_err(|_| IceQuicError::Closed)?;
-                    stream.write_all(&[STREAM_MEDIA_CONTROL]).await?;
+                        .write_all([Bytes::from_static(&[STREAM_MEDIA_CONTROL])])
+                        .await?;
                     ordered = Some(stream);
                 }
                 let len = Bytes::copy_from_slice(&(data.len() as u16).to_be_bytes());
-                ordered
-                    .as_mut()
-                    .unwrap()
-                    .write_all_chunks(&mut [len, data])
-                    .await?;
+                ordered.as_mut().unwrap().write_all([len, data]).await?;
             } else {
                 let mut stream = shared.conn.open_uni().await?;
+                stream.set_priority(CONTROL_STREAM_PRIORITY)?;
                 stream
-                    .set_priority(CONTROL_STREAM_PRIORITY)
-                    .map_err(|_| IceQuicError::Closed)?;
-                stream
-                    .write_all_chunks(&mut [Bytes::from_static(&[STREAM_MEDIA_ANNOUNCE]), data])
+                    .write_all([Bytes::from_static(&[STREAM_MEDIA_ANNOUNCE]), data])
                     .await?;
-                stream.finish().map_err(|_| IceQuicError::Closed)?;
+                stream.finish()?;
             }
         }
         Ok::<(), IceQuicError>(())
@@ -634,7 +621,7 @@ async fn write_media_controls(shared: Arc<Shared>, mut jobs: mpsc::Receiver<Byte
 
 async fn read_ordered(
     shared: Arc<Shared>,
-    mut stream: quinn::RecvStream,
+    mut stream: RecvStream,
     max: usize,
     tx: mpsc::Sender<Incoming>,
 ) {
@@ -657,9 +644,9 @@ async fn read_ordered(
     }
 }
 
-fn ordered_read_failed(shared: &Shared, error: quinn::ReadExactError) {
+fn ordered_read_failed(shared: &Shared, error: ReadError) {
     match error {
-        quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(_)) => {}
+        ReadError::ConnectionLost => {}
         other => {
             tracing::debug!(error = %other, "ICE+QUIC: ordered stream ended");
             shared.protocol_violation("ordered stream ended or was reset");
@@ -689,7 +676,7 @@ async fn accept_messages(
 /// Streams are read concurrently; a message never waits for another's FIN.
 async fn read_message(
     shared: Arc<Shared>,
-    mut stream: quinn::RecvStream,
+    mut stream: RecvStream,
     max: usize,
     tx: mpsc::Sender<Incoming>,
     media: mpsc::Sender<MediaIncoming>,
@@ -729,9 +716,9 @@ async fn read_message(
         Ok(()) if tag[0] == STREAM_MEDIA_ANNOUNCE && !shared.media_v2 => {
             match stream.read_to_end(MAX_MEDIA_ANNOUNCE).await {
                 Ok(data) => {
-                    let _ = media.send(MediaIncoming::Announce(Bytes::from(data))).await;
+                    let _ = media.send(MediaIncoming::Announce(data)).await;
                 }
-                Err(quinn::ReadToEndError::TooLong) => {
+                Err(ReadError::TooLong) => {
                     shared.protocol_violation("media announcement too long");
                 }
                 Err(error) => tracing::debug!(%error, "ICE+QUIC: media announcement failed"),
@@ -739,7 +726,7 @@ async fn read_message(
             return;
         }
         Ok(()) => return shared.protocol_violation("unknown stream tag"),
-        Err(quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(_))) => return,
+        Err(ReadError::ConnectionLost) => return,
         Err(error) => {
             tracing::debug!(%error, "ICE+QUIC: message stream ended before its tag");
             return;
@@ -747,10 +734,10 @@ async fn read_message(
     }
     match stream.read_to_end(max).await {
         Ok(data) => {
-            let message = (DeliveryMethod::ReliableUnordered, Bytes::from(data));
+            let message = (DeliveryMethod::ReliableUnordered, data);
             let _ = tx.send(message).await;
         }
-        Err(quinn::ReadToEndError::TooLong) => {
+        Err(ReadError::TooLong) => {
             shared.protocol_violation("message stream above maxMessageBytes");
         }
         Err(error) => {

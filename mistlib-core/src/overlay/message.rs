@@ -55,9 +55,36 @@ pub struct OverlayEnvelope {
     pub content: MessageContent,
 }
 
+/// Content on its way to the application, with the neighbour that handed it over.
+#[derive(Debug, Clone)]
+pub struct ReceivedMessage {
+    /// The transport neighbour the frame arrived from. Kept per message: a
+    /// source's frames can arrive over different neighbours and be released
+    /// from the reorder buffer together.
+    pub via: NodeId,
+    pub content: MessageContent,
+}
+
 impl OverlayEnvelope {
     pub fn is_nd_control(&self) -> bool {
         matches!(&self.content, MessageContent::Overlay(msg) if msg.is_nd_control())
+    }
+
+    /// Whether the content may be accepted from the transport neighbour `hop`.
+    ///
+    /// `from` and `SignalingData::sender_id` are written by the sender and are
+    /// not authenticated end to end. Topology control and signaling are only
+    /// ever meant for a direct neighbour, so they must name the authenticated
+    /// link they arrived on. Application content may be relayed and is not
+    /// covered: its `from` stays a claim.
+    pub fn origin_matches_hop(&self, hop: &NodeId) -> bool {
+        match &self.content {
+            MessageContent::Data(data) => {
+                !data.signaling_type.is_local_only() && self.from == *hop && data.sender_id == *hop
+            }
+            MessageContent::Overlay(msg) if msg.is_internal_control() => self.from == *hop,
+            MessageContent::Overlay(_) | MessageContent::Raw(_) => true,
+        }
     }
 
     pub fn new(from: NodeId, to: NodeId, hop_count: u32, content: MessageContent) -> Self {

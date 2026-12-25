@@ -26,6 +26,9 @@ pub struct StorageManager {
     // Pinned blocks still count toward `current_usage` (they occupy real
     // space); they just never appear as victims.
     pinned: HashSet<String>,
+    // Blocks of an `add_pinned` still being written, protected like `pinned`. Counted, because
+    // concurrent adds can share a block. Separate from `pinned`, which is replaced wholesale.
+    being_pinned: HashMap<String, usize>,
 }
 
 struct BlockMeta {
@@ -93,6 +96,7 @@ impl StorageManager {
             lru_index: BTreeMap::new(),
             clock: 0,
             pinned: HashSet::new(),
+            being_pinned: HashMap::new(),
         }
     }
 
@@ -102,6 +106,25 @@ impl StorageManager {
     /// the source of truth and recomputing its full CID union is cheap.
     pub fn set_pinned(&mut self, pinned: HashSet<String>) {
         self.pinned = pinned;
+    }
+
+    /// Protects `cid` until the matching `end_pinning`, before it is tracked or even written.
+    pub fn begin_pinning(&mut self, cid: &str) {
+        *self.being_pinned.entry(cid.to_string()).or_insert(0) += 1;
+    }
+
+    pub fn end_pinning(&mut self, cid: &str) {
+        if let Some(count) = self.being_pinned.get_mut(cid) {
+            *count -= 1;
+            if *count == 0 {
+                self.being_pinned.remove(cid);
+            }
+        }
+    }
+
+    /// Whether `cid` must not be evicted now.
+    pub fn is_protected(&self, cid: &str) -> bool {
+        self.pinned.contains(cid) || self.being_pinned.contains_key(cid)
     }
 
     pub fn track_block(&mut self, cid: &str, size: u64, position: Option<Vector3>) -> bool {
@@ -160,7 +183,7 @@ impl StorageManager {
             // Pinned blocks (SPEC-18) are never victims; skip past them
             // rather than breaking, so a pinned entry doesn't block older
             // unpinned entries behind it in LRU order from being considered.
-            if self.pinned.contains(cid) {
+            if self.is_protected(cid) {
                 continue;
             }
             if let Some(meta) = self.blocks_meta.get(cid) {
@@ -207,7 +230,7 @@ impl StorageManager {
             // not just skipped when popped -- they must never occupy a slot
             // in the victim heap regardless of how "evictable" their score
             // would otherwise look.
-            .filter(|(cid, _)| !self.pinned.contains(*cid))
+            .filter(|(cid, _)| !self.is_protected(cid))
             .map(|(cid, meta)| {
                 let age = (self.clock - meta.last_accessed + 1) as f64;
                 let coeff = match meta.position {
@@ -263,7 +286,7 @@ impl StorageManager {
         let mut victims = Vec::new();
         for (cid, meta) in self.blocks_meta.iter() {
             // Pinned blocks (SPEC-18) are never decay-eligible, tagged or not.
-            if self.pinned.contains(cid) {
+            if self.is_protected(cid) {
                 continue;
             }
             let Some(position) = meta.position else {

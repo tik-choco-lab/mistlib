@@ -1,6 +1,7 @@
 //! SPEC-26 peer relay: two endpoints that cannot connect directly exchange
 //! end-to-end sealed frames through a native room member both are directly
-//! connected to. One [`PeerRelay`] per room session covers both roles: the
+//! connected to, or through two such members that are directly connected to
+//! each other. One [`PeerRelay`] per room session covers both roles: the
 //! endpoint (`peerRelay.use`) and the relay (`peerRelay.serve`).
 //!
 //! Ownership: the relay holds its host and every task holds the relay only
@@ -12,6 +13,7 @@ use crate::config::PeerRelayConfig;
 use crate::error::{MistError, Result};
 use crate::overlay::routing_table::SealedPeers;
 use crate::runtime::AsyncRuntime;
+use crate::transport::peer_route::RelayedRoute;
 use crate::transport::send::{closed_send, SendFuture, SendReceipt};
 use crate::transport::NetworkEvent;
 use crate::types::{ConnectionState, DeliveryMethod, HostSendSync, NodeId};
@@ -363,6 +365,25 @@ impl PeerRelay {
             .unwrap_or_default()
     }
 
+    /// The peers of [`Self::states`] with the relay in use, for diagnostics.
+    /// Unlike `stats().relayed_peers`, this leaves out circuits that only
+    /// drain behind a connected direct link.
+    pub fn routes(&self) -> Vec<RelayedRoute> {
+        self.inner
+            .with(|st, ctx, _| {
+                st.links
+                    .iter()
+                    .filter(|(p, _)| endpoint::logical_state(st, ctx, p).is_some())
+                    .map(|(p, link)| RelayedRoute {
+                        id: p.clone(),
+                        via: link.circuit.as_ref().map(|c| c.relay.clone()),
+                        direct_state: ctx.direct(p),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn message_size_limit(&self, _peer: &NodeId) -> Option<u32> {
         u32::try_from(self.inner.max_message_bytes).ok()
     }
@@ -452,6 +473,12 @@ impl PeerRelay {
             .with(|st, ctx, _| endpoint::note_connect(st, ctx, peer));
     }
 
+    /// Whether a connection to `peer` has been asked for and is still missing.
+    pub fn wants(&self, peer: &NodeId) -> bool {
+        let state = self.inner.lock();
+        state.links.get(peer).is_some_and(|l| l.wanted.is_some())
+    }
+
     /// The overlay dropped `peer`: close its circuit and forget the want.
     pub fn disconnect(&self, peer: &NodeId) {
         self.inner
@@ -532,10 +559,15 @@ impl Drop for RelayPermit {
 fn dispatch(st: &mut State, ctx: &Ctx, from: &NodeId, frame: wire::Frame, fx: &mut Vec<Effect>) {
     use wire::Frame;
     match frame {
-        Frame::Register | Frame::Open { .. } => serve::on_frame(st, ctx, from, frame, fx),
-        Frame::Advert { .. } | Frame::RelayedOpen { .. } => {
+        Frame::Register
+        | Frame::Open { .. }
+        | Frame::RelayPeers { .. }
+        | Frame::TransitOpen { .. } => serve::on_frame(st, ctx, from, frame, fx),
+        Frame::Advert { .. } => {
+            serve::note_relay(st, ctx, from);
             endpoint::on_frame(st, ctx, from, frame, fx)
         }
+        Frame::RelayedOpen { .. } => endpoint::on_frame(st, ctx, from, frame, fx),
         Frame::Accept { circuit, .. }
         | Frame::Data { circuit, .. }
         | Frame::Close { circuit, .. } => {

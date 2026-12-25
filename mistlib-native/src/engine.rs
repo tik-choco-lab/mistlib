@@ -13,10 +13,13 @@ use crate::host_callback::HostCallback;
 pub use crate::logging::*;
 use crate::signaling::BootstrapSignaler;
 use crate::transports::LinkSelector;
-pub use mistlib_core::layers::L1Transport;
+use mistlib_core::layers::L1Transport;
+pub use mistlib_core::node_identity::NodeIdentity;
 use mistlib_core::overlay::node_store::NodeStore;
 use mistlib_core::overlay::OverlayRouter;
-use mistlib_core::signaling::{Signaler, SignalingHandler};
+use mistlib_core::signaling::{
+    MessageContent, Signaler, SignalingData, SignalingHandler, SignalingPermit, SignalingQuota,
+};
 use mistlib_core::transport::Transport;
 use mistlib_core::types::NodeId;
 
@@ -59,7 +62,7 @@ pub struct SessionCtx {
 }
 
 struct P2pSignalingDispatchState {
-    queue: VecDeque<mistlib_core::signaling::MessageContent>,
+    queue: VecDeque<(MessageContent, SignalingPermit)>,
     draining: bool,
 }
 
@@ -71,6 +74,7 @@ struct P2pSignalingDispatchState {
 pub(crate) struct P2pSignalingDispatcher {
     handler: Arc<dyn SignalingHandler>,
     state: StdMutex<P2pSignalingDispatchState>,
+    quota: SignalingQuota,
 }
 
 impl P2pSignalingDispatcher {
@@ -81,17 +85,25 @@ impl P2pSignalingDispatcher {
                 queue: VecDeque::new(),
                 draining: false,
             }),
+            quota: SignalingQuota::default(),
         }
     }
 
     pub(crate) fn dispatch(
         self: &Arc<Self>,
         runtime: &tokio::runtime::Handle,
-        message: mistlib_core::signaling::MessageContent,
+        data: SignalingData,
     ) {
+        let Some(permit) = self.quota.try_acquire(&data.sender_id) else {
+            tracing::warn!(
+                "NativeEngine: dropping p2p signaling from {}: too many unfinished messages",
+                data.sender_id
+            );
+            return;
+        };
         let should_start = {
             let mut state = self.state.lock().unwrap();
-            state.queue.push_back(message);
+            state.queue.push_back((MessageContent::Data(data), permit));
             if state.draining {
                 false
             } else {
@@ -108,7 +120,7 @@ impl P2pSignalingDispatcher {
 
     async fn drain(&self) {
         loop {
-            let message = {
+            let (message, _permit) = {
                 let mut state = self.state.lock().unwrap();
                 match state.queue.pop_front() {
                     Some(message) => message,
@@ -186,8 +198,10 @@ impl SessionCtx {
 pub struct MistEngine {
     pub(crate) global_callback: Arc<HostCallback<EventCallback>>,
     pub(crate) global_callback_v2: Arc<HostCallback<EventCallbackV2>>,
+    pub(crate) global_callback_v3: Arc<HostCallback<EventCallbackV3>>,
     pub(crate) rust_event_callback: Arc<StdMutex<Option<RustEventCallback>>>,
-    pub(crate) event_dispatch_tx: mpsc::UnboundedSender<(u32, String, NodeId, Vec<u8>)>,
+    pub(crate) rust_host_event_callback: Arc<StdMutex<Option<RustHostEventCallback>>>,
+    pub(crate) event_dispatch_tx: mpsc::UnboundedSender<HostEvent>,
     pub(crate) log_callback: HostCallback<LogCallback>,
     /// Insertion-ordered registry of active per-room sessions. Join order is
     /// what the roomless legacy FFI surface (send_message/update_position/
@@ -207,6 +221,8 @@ pub struct MistEngine {
     pub(crate) config: StdMutex<Config>,
     pub(crate) runtime: Runtime,
     pub(crate) self_id: StdMutex<NodeId>,
+    /// The key behind a key-bound `self_id`, for sessions built from now on.
+    pub(crate) node_identity: StdMutex<Option<Arc<NodeIdentity>>>,
     pub(crate) l0: Arc<crate::layers::native_l0::NativeL0>,
     /// Set once `init`/`init_with_config` has run. `join_room` before that is
     /// rejected with ROOM_JOIN_FAILED (there is no configured identity yet).
@@ -223,25 +239,32 @@ impl MistEngine {
     pub fn new() -> Self {
         let global_callback = Arc::new(HostCallback::new());
         let global_callback_v2 = Arc::new(HostCallback::new());
+        let global_callback_v3 = Arc::new(HostCallback::new());
         let rust_event_callback = Arc::new(StdMutex::new(None));
+        let rust_host_event_callback = Arc::new(StdMutex::new(None));
         let (event_dispatch_tx, event_dispatch_rx) = mpsc::unbounded_channel();
         spawn_event_dispatch_thread(
             global_callback.clone(),
             global_callback_v2.clone(),
+            global_callback_v3.clone(),
             rust_event_callback.clone(),
+            rust_host_event_callback.clone(),
             event_dispatch_rx,
         );
 
         Self {
             global_callback,
             global_callback_v2,
+            global_callback_v3,
             rust_event_callback,
+            rust_host_event_callback,
             event_dispatch_tx,
             log_callback: HostCallback::new(),
             sessions: StdRwLock::new(Vec::new()),
             config: StdMutex::new(Config::new_default()),
             runtime: Runtime::new().expect("Failed to create Tokio runtime"),
             self_id: StdMutex::new(NodeId("local".to_string())),
+            node_identity: StdMutex::new(None),
             l0: Arc::new(crate::layers::native_l0::NativeL0::new()),
             initialized: AtomicBool::new(false),
         }
@@ -342,14 +365,29 @@ impl MistEngine {
 fn spawn_event_dispatch_thread(
     global_callback: Arc<HostCallback<EventCallback>>,
     global_callback_v2: Arc<HostCallback<EventCallbackV2>>,
+    global_callback_v3: Arc<HostCallback<EventCallbackV3>>,
     rust_event_callback: Arc<StdMutex<Option<RustEventCallback>>>,
-    mut rx: mpsc::UnboundedReceiver<(u32, String, NodeId, Vec<u8>)>,
+    rust_host_event_callback: Arc<StdMutex<Option<RustHostEventCallback>>>,
+    mut rx: mpsc::UnboundedReceiver<HostEvent>,
 ) {
     std::thread::spawn(move || {
-        while let Some((message_type, room_id, from, data)) = rx.blocking_recv() {
+        while let Some(event) = rx.blocking_recv() {
             if let Some(cb) = rust_event_callback.lock().unwrap().clone() {
-                cb(message_type, from.0.clone(), data.clone());
+                cb(event.event_type, event.from.0.clone(), event.data.clone());
             }
+            let rust_host_event = rust_host_event_callback.lock().unwrap().clone();
+            if let Some(cb) = &rust_host_event {
+                cb(&event);
+            }
+
+            let HostEvent {
+                event_type: message_type,
+                room_id,
+                from,
+                via,
+                sender_auth,
+                data,
+            } = event;
 
             // Each slot is read at call time, so a callback replaced or
             // cleared by the host is never invoked after the replacement
@@ -382,8 +420,26 @@ fn spawn_event_dispatch_thread(
                     );
                 }
             });
+            let v3 = global_callback_v3.call(|cb| {
+                // SAFETY: same as above, plus via is owned by this dispatch thread and
+                // remains alive for the duration of the call.
+                unsafe {
+                    cb(
+                        message_type,
+                        room_id.as_ptr(),
+                        room_id.len(),
+                        from.0.as_ptr(),
+                        from.0.len(),
+                        via.0.as_ptr(),
+                        via.0.len(),
+                        sender_auth,
+                        data.as_ptr(),
+                        data.len(),
+                    );
+                }
+            });
 
-            if !v1 && !v2 {
+            if !v1 && !v2 && !v3 && rust_host_event.is_none() {
                 if matches!(message_type, EVENT_PEER_CONNECTED | EVENT_PEER_DISCONNECTED) {
                     tracing::debug!(
                         "dropping FFI join/leave event for {from}: no callback registered"

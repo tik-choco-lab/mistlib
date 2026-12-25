@@ -1944,3 +1944,68 @@ fn incompatible_discovery_blocks_the_identifying_request() {
         .active_pubkeys()
         .is_empty());
 }
+
+/// A page reload keeps the host's key and gets a new Nostr key: it takes its
+/// binding back. Another member's key cannot, however large its `joined_at`.
+#[wasm_bindgen_test(async)]
+async fn nostr_key_bound_node_survives_a_reload_but_not_a_takeover() {
+    use crate::app::tests::node_identity_tests::set_dummy_identity;
+    let config = NostrSignalingConfig::default();
+    let alice_id = NodeId("wasm-alice".to_string());
+    let key = set_dummy_identity().await;
+    crate::app::clear_node_identity();
+    let bob_id = key.node_id();
+    let alice = WasmNostrSignaler::new(alice_id.clone(), config.clone());
+    alice.set_room_id("room-a").unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let page = |key| WasmNostrSignaler::new(bob_id.clone(), config.clone()).with_node_identity(key);
+    let first = page(Some(key.clone()));
+    let reloaded = page(Some(key));
+    let thief = page(None);
+    first.vouch_for_identity().await.unwrap();
+    reloaded.vouch_for_identity().await.unwrap();
+
+    let now = js_sys::Date::now() as u64;
+    for (sender, joined_at, accepted) in [
+        (&first, now - 2_000, true),
+        (&thief, now, false),
+        (&reloaded, now - 1_000, true),
+        (&thief, now + 1_000, false),
+    ] {
+        let identity = sender.current_identity();
+        let event = build_message_event_with_sequence_and_joined_at(
+            &sender.codec_config,
+            &sender.crypto,
+            &identity,
+            &alice.identity.public_key,
+            &SignalingData {
+                sender_id: bob_id.clone(),
+                receiver_id: alice_id.clone(),
+                room_id: "room-a".to_string(),
+                data: "v=0\r\n".to_string(),
+                signaling_type: SignalingType::Offer,
+            },
+            1,
+            Some(joined_at),
+        )
+        .unwrap();
+        // Requested, so only the proof decides.
+        alice
+            .requested_pubkeys
+            .lock()
+            .unwrap()
+            .insert(identity.public_key.clone());
+        let _ = alice.process_event(event, &tx);
+        let mut offers = 0;
+        while let Ok(MessageContent::Data(data)) = rx.try_recv() {
+            offers += usize::from(data.signaling_type == SignalingType::Offer);
+        }
+        assert_eq!(offers, usize::from(accepted));
+        let bound = alice
+            .discovery_table
+            .lock()
+            .unwrap()
+            .pubkey_for_node(&bob_id);
+        assert_eq!(bound == Some(identity.public_key), accepted);
+    }
+}

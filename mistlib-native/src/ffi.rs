@@ -1,4 +1,6 @@
-use crate::engine::{EventCallback, EventCallbackV2, LogCallback};
+use crate::engine::{EventCallback, EventCallbackV2, EventCallbackV3, LogCallback};
+use crate::host_callback::HostCallback;
+use mistlib_core::node_identity::{node_id_for_public_key as derive_node_id, SIGNATURE_LEN};
 use mistlib_core::types::NodeId;
 
 pub const DELIVERY_RELIABLE: u32 = crate::app::DELIVERY_RELIABLE;
@@ -54,6 +56,75 @@ pub unsafe extern "C" fn join_room(room_ptr: *const u8, room_len: usize) {
     crate::app::join_room(room_id);
 }
 
+/// Signs `message` (ptr, len) with the host's Ed25519 key and writes the 64-byte
+/// signature to the last argument. Returns `false` if it could not sign.
+pub type NodeSignCallback = unsafe extern "C" fn(*const u8, usize, *mut u8) -> bool;
+
+static NODE_SIGN_CALLBACK: HostCallback<NodeSignCallback> = HostCallback::new();
+
+fn sign_with_host(message: &[u8]) -> Option<[u8; SIGNATURE_LEN]> {
+    let mut signature = [0; SIGNATURE_LEN];
+    let mut signed = false;
+    // SAFETY: both buffers outlive the call and have the documented lengths.
+    NODE_SIGN_CALLBACK.call(|cb| {
+        signed = unsafe { cb(message.as_ptr(), message.len(), signature.as_mut_ptr()) };
+    });
+    signed.then_some(signature)
+}
+
+#[no_mangle]
+/// Writes the node ID (UTF-8) that is bound to a 32-byte Ed25519 public key.
+///
+/// Returns its byte length (34) without copying when `buffer` is too small, or 0
+/// if `key_len` is not 32.
+///
+/// # Safety
+/// `key_ptr` must be valid for `key_len` bytes and `buffer` for `buffer_len` bytes.
+pub unsafe extern "C" fn node_id_for_public_key(
+    key_ptr: *const u8,
+    key_len: usize,
+    buffer: *mut u8,
+    buffer_len: usize,
+) -> u32 {
+    let key = unsafe { std::slice::from_raw_parts(key_ptr, key_len) };
+    let Ok(key) = key.try_into() else {
+        return 0;
+    };
+    unsafe { copy_build_string(&derive_node_id(key).0, buffer, buffer_len) }
+}
+
+#[no_mangle]
+/// Sets the Ed25519 key behind a node ID from `node_id_for_public_key`. Call it
+/// before joining a room under that ID; it applies to rooms joined afterwards.
+///
+/// `sign` must sign the exact bytes it is given. It runs on library threads,
+/// possibly several at once, and should return quickly. Returns `false`, and
+/// changes nothing, if the public key is not usable.
+///
+/// Passing NULL for `sign` forgets the key and returns `true`. Leave the rooms
+/// that use it first: they can no longer connect to new peers. When this call
+/// returns, the previous callback is not running and will not be called again.
+///
+/// # Safety
+/// `key_ptr` must be valid for `key_len` bytes unless `sign` is NULL.
+pub unsafe extern "C" fn set_node_identity(
+    key_ptr: *const u8,
+    key_len: usize,
+    sign: Option<NodeSignCallback>,
+) -> bool {
+    if sign.is_none() {
+        crate::app::clear_node_identity();
+    } else {
+        let key = unsafe { std::slice::from_raw_parts(key_ptr, key_len) };
+        if let Err(err) = crate::app::set_node_identity(key, sign_with_host) {
+            tracing::error!("set_node_identity failed: {err}");
+            return false;
+        }
+    }
+    NODE_SIGN_CALLBACK.set(sign);
+    true
+}
+
 #[no_mangle]
 /// Registers the log callback. Passing NULL unregisters it.
 ///
@@ -87,6 +158,26 @@ pub extern "C" fn register_event_callback_v2(cb: Option<EventCallbackV2>) {
     match cb {
         Some(cb) => crate::app::register_event_callback_v2(cb),
         None => crate::app::clear_event_callback_v2(),
+    }
+}
+
+#[no_mangle]
+/// v3: same events as `register_event_callback_v2`, with two more arguments
+/// after `from`:
+///
+/// - `via` (ptr, len): for messages (`EVENT_RAW`, `EVENT_OVERLAY`), the
+///   neighbour that handed the message over. Empty for every other event.
+/// - `sender_auth`: `1` if `from` is verified: a key-bound ID (see
+///   `set_node_identity`) that sent the message directly. Treat every other
+///   value as unverified.
+///
+/// `from` is what the sender wrote. Use it for addressing, not to authorize
+/// anything, even when it equals `via`. All registered versions fire. Passing
+/// NULL unregisters it, with the same guarantee as `register_log_callback`.
+pub extern "C" fn register_event_callback_v3(cb: Option<EventCallbackV3>) {
+    match cb {
+        Some(cb) => crate::app::register_event_callback_v3(cb),
+        None => crate::app::clear_event_callback_v3(),
     }
 }
 

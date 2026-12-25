@@ -1,9 +1,9 @@
 use super::NostrSignaler;
 use crate::error::{MistError, Result};
 use mistlib_core::signaling::nostr::{
-    normalize_relays, resolve_relay_sources, split_local_relays, RelayListFailure,
+    normalize_relays, relays_for_placeholder_invite, resolve_relay_sources, split_local_relays,
+    RelayListFailure,
 };
-use tokio::net::TcpStream;
 use tokio::time::{timeout, Duration};
 use tokio_native_tls::{native_tls, TlsConnector};
 use url::Url;
@@ -23,7 +23,11 @@ impl NostrSignaler {
             let fetched = fetch_relay_list(url).await.map_err(|err| err.to_string());
             relays = resolve_listed_relays(relays, url, fetched)?;
         }
-        normalize_relays(relays).map_err(Into::into)
+        let mut relays = normalize_relays(relays)?;
+        if self.local_relays_only {
+            relays = relays_for_placeholder_invite(relays)?;
+        }
+        Ok(relays)
     }
 }
 
@@ -59,7 +63,7 @@ async fn fetch_relay_list_inner(url: &str) -> Result<String> {
     let port = url
         .port_or_known_default()
         .ok_or_else(|| MistError::Config("unsupported Nostr relay list URL scheme".to_string()))?;
-    let stream = TcpStream::connect((host, port)).await?;
+    let stream = crate::proxy::connect(url.scheme() == "https", host, port).await?;
 
     match url.scheme() {
         "http" => http::get(stream, &url).await,
@@ -153,6 +157,20 @@ mod tests {
         assert!(fetched.is_err());
         let relays = resolve_listed_relays(vec![], &url, fetched).unwrap();
         assert_eq!(relays, ["ws://127.0.0.1:7779"]);
+    }
+
+    #[tokio::test]
+    async fn invalid_chunk_length_falls_back_to_inline_relays() {
+        let (url, server) = serve_once(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nffffffffffffffff\r\n[]\r\n",
+        )
+        .await;
+        let fetched = fetch_relay_list(&url).await.map_err(|err| err.to_string());
+        server.await.unwrap();
+        assert!(fetched.is_err());
+        let inline = vec!["ws://127.0.0.1:7780".to_string()];
+        let relays = resolve_listed_relays(inline.clone(), &url, fetched).unwrap();
+        assert_eq!(relays, inline);
     }
 
     #[tokio::test]

@@ -10,8 +10,62 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
 
+use super::conn::CloseReason;
 use super::link::{Incoming, MediaIncoming};
 use super::*;
+
+#[cfg(feature = "qmux")]
+mod qmux;
+
+/// One message of every kind in both directions, and nothing else.
+async fn assert_exchange(a: &IceQuicLink, b: &IceQuicLink) {
+    let mut to_a = a.take_receiver().unwrap();
+    let mut to_b = b.take_receiver().unwrap();
+    for (sender, receiver) in [(a, &mut to_b), (b, &mut to_a)] {
+        for method in [
+            DeliveryMethod::ReliableOrdered,
+            DeliveryMethod::ReliableUnordered,
+            DeliveryMethod::Unreliable,
+            DeliveryMethod::UnreliableOrdered,
+        ] {
+            let data = Bytes::from(format!("{method:?}"));
+            sender.send(method, data.clone()).await.unwrap();
+            assert_eq!(recv(receiver).await, (method, data));
+        }
+        assert!(receiver.try_recv().is_err());
+    }
+}
+
+/// Built without QMux: `webrtc.qmux` changes nothing, and a peer that offers
+/// QMux gets the same ICE+QUIC link and an answer that does not mention it.
+#[cfg(not(feature = "qmux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_without_qmux_connects_over_ice_quic() {
+    let mut settings = mistlib_core::config::Config::new_default().webrtc;
+    settings.qmux = true;
+    let wanted = config().with_qmux(&settings);
+    assert!(!wanted.has_qmux());
+    assert_eq!(wanted.gather_timeout, config().gather_timeout);
+
+    let offerer = step("offerer gather", IceQuicOfferer::gather(wanted.clone()))
+        .await
+        .unwrap();
+    let mut offer = serde_json::to_value(offerer.offer()).unwrap();
+    assert!(offer.get("qmux").is_none());
+    offer["qmux"] = serde_json::json!({"version": "qm1", "addresses": ["192.0.2.1:1"]});
+    let offer: IceQuicOffer = serde_json::from_value(offer).unwrap();
+    assert!(offer.0.qmux.is_some());
+    let answerer = step("answerer gather", IceQuicAnswerer::gather(wanted, offer))
+        .await
+        .unwrap();
+    let answer = answerer.answer();
+    assert_eq!(answer.0.qmux, None);
+    let (a, b) = step("connect", async {
+        tokio::join!(offerer.connect(signal(&answer)), answerer.connect())
+    })
+    .await;
+    assert_exchange(&a.unwrap(), &b.unwrap()).await;
+}
 
 /// Generous: CI machines can be slow, and nothing here waits on a timer.
 const STEP: Duration = Duration::from_secs(30);
@@ -95,6 +149,7 @@ fn signaling_payload_is_camel_case_and_validated() {
         candidates: vec!["1 1 udp 2130706431 127.0.0.1 5000 typ host".into()],
         cert_sha256: "ab".repeat(32),
         max_message_bytes: 65_536,
+        qmux: None,
     };
     let json = serde_json::to_value(IceQuicOffer(params.clone())).unwrap();
     let mut keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
@@ -482,7 +537,9 @@ async fn close_is_observed_by_peer() {
     wait_state(&mut b_state, IceQuicState::Disconnected).await;
     assert!(matches!(
         b.close_reason(),
-        Some(quinn::ConnectionError::ApplicationClosed(_))
+        Some(CloseReason::Quic(
+            quinn::ConnectionError::ApplicationClosed(_)
+        ))
     ));
     assert!(step("receiver end", rx.recv()).await.is_none());
     assert!(b

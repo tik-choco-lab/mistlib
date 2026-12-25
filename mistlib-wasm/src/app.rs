@@ -1,16 +1,20 @@
 mod events;
+mod identity;
 mod media;
 mod state;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use crate::layers::wasm_l0::WasmL0;
+use crate::transport::direct_links::DirectLinks;
+use crate::transport::peer_relay::RelayedTransport;
 use crate::transport::webrtc::WasmWebRtcTransport;
 use bytes::Bytes;
 use mistlib_core::config::Config;
 use mistlib_core::engine::{EngineState, MistEngine, RunningContext};
 use mistlib_core::layers::L0Engine;
 use mistlib_core::signaling::MessageContent;
+use mistlib_core::transport::peer_route::{peer_routes, PeerRoute};
 use mistlib_core::transport::Transport;
 use mistlib_core::types::DeliveryMethod;
 use mistlib_core::types::NodeId;
@@ -27,6 +31,7 @@ pub use events::{
 pub(crate) use events::{
     handle_direct_peer_disconnected, reset_storage_room, reset_storage_senders,
 };
+pub use identity::{clear_node_identity, node_id_for_public_key, set_node_identity};
 pub use media::{
     emit_media_track_event, get_local_track, publish_local_track, register_local_track,
     register_media_event_callback, remove_local_track, set_local_track_audience,
@@ -102,13 +107,41 @@ pub(crate) fn all_storage_session_transports() -> Vec<(String, Arc<dyn Transport
     })
 }
 
-fn all_session_relays() -> Vec<Arc<crate::transport::peer_relay::RelayedTransport>> {
+type SessionLinks = (
+    String,
+    Arc<WasmWebRtcTransport>,
+    Option<Arc<RelayedTransport>>,
+);
+
+fn all_session_links() -> Vec<SessionLinks> {
     SESSIONS.with(|s| {
         s.borrow()
             .iter_in_join_order()
-            .filter_map(|(_, sess)| sess.relayed.clone())
+            .map(|(room, sess)| (room.to_string(), sess.webrtc.clone(), sess.relayed.clone()))
             .collect()
     })
+}
+
+/// How each peer of one room is reached, for diagnostics. Without the relay
+/// transport a session has no local link either.
+fn session_peer_routes(
+    room: &str,
+    webrtc: Arc<WasmWebRtcTransport>,
+    relayed: Option<&RelayedTransport>,
+) -> Vec<PeerRoute> {
+    match relayed {
+        Some(relayed) => {
+            let circuits = relayed.relay().routes();
+            peer_routes(room, circuits, relayed.links().direct_links())
+        }
+        None => {
+            let links = DirectLinks {
+                webrtc,
+                local: None,
+            };
+            peer_routes(room, Vec::new(), links.direct_links())
+        }
+    }
 }
 
 pub(crate) fn all_session_webrtc_transports() -> Vec<Arc<WasmWebRtcTransport>> {
@@ -202,6 +235,7 @@ fn config_from_json(data: &str) -> Option<Config> {
     }
 
     config.validate_nd_rooms().ok()?;
+    config.local_link.validate().ok()?;
     config.validate_signaling().then_some(config)
 }
 
@@ -628,11 +662,24 @@ pub fn get_stats() -> String {
             .collect()
     });
     let mut peer_relay = mistlib_core::transport::peer_relay::PeerRelayStats::default();
-    for relayed in all_session_relays() {
+    let mut local_links = Vec::new();
+    let mut routes = Vec::new();
+    for (room, webrtc, relayed) in all_session_links() {
+        routes.extend(session_peer_routes(&room, webrtc, relayed.as_deref()));
+        let Some(relayed) = relayed else { continue };
+        if let Some(local) = &relayed.links().local {
+            local_links.extend(
+                local
+                    .node()
+                    .map(|node| serde_json::json!({"room": local.room_id(), "id": node.0})),
+            );
+        }
         peer_relay.merge(relayed.relay().stats());
     }
     let stats = serde_json::json!({
         "peerRelay": peer_relay,
+        "localLinks": local_links,
+        "peerRoutes": routes,
         "protocol": mistlib_core::protocol::diagnostics(&[], incompatible),
         "messageCount": snapshot.message_count,
         "sendBits": snapshot.send_bits,

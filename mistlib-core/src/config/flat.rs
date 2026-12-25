@@ -19,6 +19,12 @@ pub(super) struct FlatConfig {
     webrtc_defer_connection_watchdog_until_negotiated: Option<bool>,
     webrtc_buffer_early_ice_candidates: Option<bool>,
     webrtc_ice_quic: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    webrtc_qmux: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    webrtc_qmux_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    webrtc_qmux_addresses: Option<Vec<std::net::SocketAddr>>,
     webrtc_sctp_congestion: Option<SctpCongestion>,
     max_connection_count: Option<u32>,
     connection_balancer_interval_seconds: Option<f32>,
@@ -45,6 +51,7 @@ pub(super) struct FlatConfig {
     connection_mode: Option<String>,
     node_list_exchange_mode: Option<String>,
     peer_relay: Option<super::PeerRelayConfig>,
+    local_link: Option<super::LocalLinkConfig>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -65,6 +72,11 @@ impl FlatConfig {
             ),
             webrtc_buffer_early_ice_candidates: Some(c.webrtc.buffer_early_ice_candidates),
             webrtc_ice_quic: Some(c.webrtc.ice_quic),
+            // Omitted at their defaults: versions before QMux reject the names.
+            webrtc_qmux: c.webrtc.qmux.then_some(true),
+            webrtc_qmux_port: (c.webrtc.qmux_port != 0).then_some(c.webrtc.qmux_port),
+            webrtc_qmux_addresses: (!c.webrtc.qmux_addresses.is_empty())
+                .then(|| c.webrtc.qmux_addresses.clone()),
             webrtc_sctp_congestion: Some(c.webrtc.sctp_congestion),
             max_connection_count: Some(c.limits.max_connection_count),
             connection_balancer_interval_seconds: Some(c.intervals.connection_balancer),
@@ -91,6 +103,7 @@ impl FlatConfig {
             connection_mode: Some(c.dnve.connection_mode.as_str().to_owned()),
             node_list_exchange_mode: Some(c.dnve.node_list_exchange_mode.as_str().to_owned()),
             peer_relay: Some(c.peer_relay.clone()),
+            local_link: Some(c.local_link.clone()),
             nd_rooms: (!c.nd_rooms.is_empty()).then(|| c.nd_rooms.clone()),
         }
     }
@@ -121,6 +134,15 @@ impl FlatConfig {
         }
         if let Some(v) = self.webrtc_ice_quic {
             c.webrtc.ice_quic = v;
+        }
+        if let Some(v) = self.webrtc_qmux {
+            c.webrtc.qmux = v;
+        }
+        if let Some(v) = self.webrtc_qmux_port {
+            c.webrtc.qmux_port = v;
+        }
+        if let Some(v) = self.webrtc_qmux_addresses {
+            c.webrtc.qmux_addresses = v;
         }
         if let Some(v) = self.webrtc_sctp_congestion {
             c.webrtc.sctp_congestion = v;
@@ -220,6 +242,10 @@ impl FlatConfig {
         if let Some(v) = self.peer_relay {
             v.validate()?;
             c.peer_relay = v;
+        }
+        if let Some(v) = self.local_link {
+            v.validate()?;
+            c.local_link = v;
         }
         if let Some(rooms) = self.nd_rooms {
             c.nd_rooms = rooms;

@@ -105,6 +105,20 @@ const waitEvents = (client, peer, expected, timeout = CONNECT_MS) => until(() =>
   .then(events => assert.deepEqual(events, expected, `${client.name} events for ${peer.node}`));
 const relayStats = async client => (await client.command({ op: 'stats' })).peerRelay;
 const viaOf = async (client, peer) => (await relayStats(client)).relayedPeers.find(entry => entry.id === peer.node)?.via;
+// Rows of `peerRoutes` for one peer, without the room.
+const routesOf = async (client, peer) => (await client.command({ op: 'stats' })).peerRoutes
+  .filter(row => row.id === peer.node);
+async function checkRelayed(room, client, peer, via) {
+  const rows = await routesOf(client, peer);
+  assert.equal(rows.length, 1, `${client.name}: one route to ${peer.node}`);
+  const { directState, ...row } = rows[0];
+  assert.deepEqual(row, { room, id: peer.node, state: 'connected', path: 'peerRelay', via });
+  assert.notEqual(directState, 'connected');
+}
+async function checkDirect(room, client, peer) {
+  assert.deepEqual(await routesOf(client, peer),
+    [{ room, id: peer.node, state: 'connected', path: 'webrtc', directState: 'connected' }]);
+}
 const ndPoint = last => [1, 2, 3, 4, 5, 6, last];
 
 // Change only axis seven and require both browsers to observe the same
@@ -222,6 +236,9 @@ try {
       const connectionMs = Math.round(performance.now() - started);
       const used = await relayOf();
       assert.equal(await viaOf(z, a), used.node, 'both ends use one circuit');
+      await checkRelayed(room, a, z, used.node);
+      await checkRelayed(room, z, a, used.node);
+      for (const client of [a, z]) await checkDirect(room, client, used);
       await exchange(room, a, z, 'fallback', { count: 200 });
       const stats = await until(() => relayStats(used), value => value.servedCircuits === 1 && value.forwardedBytes > 0,
         10000, 'relay stats');
@@ -293,8 +310,24 @@ try {
       }
       const expected = ['connected', 'disconnected', 'connected'];
       for (const [client, peer] of [[a, z], [z, a]]) assert.deepEqual(await peerEvents(client, peer), expected);
+      await checkDirect(room, a, z);
+      await checkDirect(room, z, a);
       const direct = { rtt: await roundTrips(room, a, z), storage: await storageTransfer(a, z, 0x26a50002) };
       return { upgradeMs, messages: sends.length, direct };
+    });
+    // The same pair in a second room without a relay: each room has its own row.
+    if (!args.nd) await phase('same-peer-in-two-rooms', async () => {
+      const second = `${room}-second`;
+      for (const client of [a, z]) await client.command({ op: 'join', room: second });
+      for (const client of [a, z]) await client.command({ op: 'position', room: second, position: [1, 0, 0] });
+      for (const [client, peer] of [[a, z], [z, a]]) {
+        const rows = await until(() => routesOf(client, peer),
+          got => got.length === 2 && got.every(row => row.state === 'connected'), CONNECT_MS, 'both rooms connected');
+        assert.deepEqual(rows.map(row => [row.room, row.path]).sort(), [[room, 'webrtc'], [second, 'webrtc']]);
+      }
+      for (const client of [a, z]) await client.command({ op: 'leave', room: second });
+      await until(() => routesOf(a, z), rows => rows.length === 1, CONNECT_MS, 'the left room is gone');
+      await checkDirect(room, a, z);
     });
     if (args.nd) await phase('nd-direct-aoi', async () => checkNd(room, a, z, undefined));
     await phase('relayed-after-direct-lost', async () => {

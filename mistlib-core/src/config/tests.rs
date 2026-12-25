@@ -187,6 +187,41 @@ fn ice_quic_is_on_by_default_in_flat_and_full_config() {
 }
 
 #[test]
+fn qmux_is_opt_in_and_absent_from_a_default_export() {
+    let mut config = Config::new_default();
+    assert!(!config.webrtc.qmux);
+    assert!(!config.to_json_string().contains("Qmux"));
+
+    config
+        .update_from_json(
+            r#"{"webrtcQmux":true,"webrtcQmuxPort":443,"webrtcQmuxAddresses":["192.0.2.1:443","[2001:db8::1]:443"]}"#,
+        )
+        .unwrap();
+    let mut reloaded = Config::new_default();
+    reloaded.update_from_json(&config.to_json_string()).unwrap();
+    assert!(reloaded.webrtc.qmux);
+    assert_eq!(reloaded.webrtc.qmux_port, 443);
+    assert_eq!(reloaded.webrtc.qmux_addresses.len(), 2);
+
+    // Full Config JSON written before QMux existed.
+    let mut full: serde_json::Value = serde_json::to_value(Config::new_default()).unwrap();
+    for key in ["qmux", "qmuxPort", "qmuxAddresses"] {
+        assert!(full["webrtc"]
+            .as_object_mut()
+            .unwrap()
+            .remove(key)
+            .is_some());
+    }
+    let mut config = Config::new_default();
+    config.update_from_json(&full.to_string()).unwrap();
+    assert!(!config.webrtc.qmux);
+
+    assert!(Config::new_default()
+        .update_from_json(r#"{"webrtcQmuxAddresses":["not-an-address"]}"#)
+        .is_err());
+}
+
+#[test]
 fn webrtc_sctp_congestion_defaults_to_reno_and_parses_both_forms() {
     use super::SctpCongestion;
     let mut config = Config::new_default();

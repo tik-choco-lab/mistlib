@@ -15,7 +15,7 @@ English · [日本語](README.ja.md) · [简体中文](README.zh.md)
 
 MistLib is a Rust library for building P2P applications with messaging, shared storage, and media. It ships as WebAssembly for browsers and as a native library for engines and desktop apps. Peers discover each other through Nostr relays without a dedicated signaling server.
 
-This README covers **mistlib v0.8.0-beta.9**.
+This README covers **mistlib v0.8.0-beta.10**.
 
 ## Quick start
 
@@ -64,7 +64,7 @@ Save this as `index.html` and serve it as in the [five-minute tutorial](#five-mi
 import init, {
   init_with_config, join_room_async, register_event_callback,
   send_message_in_room, Delivery, MistEvent,
-} from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.9/mistlib_wasm.js";
+} from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.10/mistlib_wasm.js";
 
 const id = prompt("Your player ID")?.trim();
 const inviteCode = prompt("Shared invite code")?.trim();
@@ -132,7 +132,7 @@ try {
   const {
     default: init, init_with_config, join_room_async, send_message_in_room,
     register_event_callback, MistEvent, Delivery,
-  } = await import("https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.9/mistlib_wasm.js");
+  } = await import("https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.10/mistlib_wasm.js");
   await init();
   const ready = init_with_config(nodeId, JSON.stringify({
     signaling: { mode: "nostr", nostr: { inviteSalt: "mistlib-quickstart", inviteCode } },
@@ -168,7 +168,7 @@ try {
 Install the exact version used in the examples. The npm dist-tags track their respective channels.
 
 ```sh
-npm install --save-exact @tik-choco/mistlib@0.8.0-beta.9  # the version this README describes
+npm install --save-exact @tik-choco/mistlib@0.8.0-beta.10  # the version this README describes
 npm install @tik-choco/mistlib@beta                       # latest beta
 npm install @tik-choco/mistlib                            # latest stable (latest)
 ```
@@ -176,11 +176,11 @@ npm install @tik-choco/mistlib                            # latest stable (lates
 You can import the same pinned version directly from a CDN.
 
 ```js
-import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.9/mistlib_wasm.js";
+import init, { init_with_config } from "https://cdn.jsdelivr.net/npm/@tik-choco/mistlib@0.8.0-beta.10/mistlib_wasm.js";
 ```
 
 For engines and desktop apps, download the native build of the same version from the
-[release for this version](https://github.com/tik-choco-lab/mistlib/releases/tag/v0.8.0-beta.9).
+[release for this version](https://github.com/tik-choco-lab/mistlib/releases/tag/v0.8.0-beta.10).
 Open prereleases by tag because `releases/latest` lists stable releases only.
 
 | Platform | Asset | Library |
@@ -299,7 +299,9 @@ merges their views. Use the `*_in_room` functions to scope a call to one room.
 | `send_message_in_room(room_id: string, target_id: string, data: Uint8Array, method: number): void` | Send through one room. Throws if it is not joined |
 | `get_neighbors(): string` / `get_all_nodes(): string` | Current view as JSON |
 | `get_neighbors_in_room(room_id: string): string` / `get_all_nodes_in_room(room_id: string): string` | One room's view as JSON. Throws if the room is missing |
-| `register_event_callback(callback: Function): void` | `callback(eventType, fromId, payload, roomId)` for peer, area-of-interest and room events |
+| `set_node_identity(publicKey: Uint8Array, sign: Function): string` / `clear_node_identity(): void` | Before joining, set the Ed25519 key behind the node ID it returns. `sign(message)` returns the signature or a `Promise` of it. Other members cannot use that ID, and peers receive your direct messages with `senderAuth` = `1` |
+| `node_id_for_public_key(publicKey: Uint8Array): string` | The node ID that belongs to an Ed25519 public key |
+| `register_event_callback(callback: Function): void` | `callback(eventType, fromId, payload, roomId, via, senderAuth)` for peer, area-of-interest and room events. Do not authorize anything with `fromId` unless `senderAuth` is `1` |
 | `storage_add(name: string, data: Uint8Array): Promise<string>` | Store a blob and resolve to its content ID (CID) |
 | `storage_get(root_cid: string): Promise<Uint8Array>` | Fetch a blob by CID |
 | `get_version(): string` / `get_build_info(): string` | Release version, and JSON describing the loaded build |
@@ -342,11 +344,16 @@ Use `leave_room_id` to leave one room and `leave_all_rooms` to leave them all.
 `get_build_info()` returns a JSON string containing `version`, `commit`, `dirty`, `profile`, and
 `target`. It identifies the source commit and whether tracked local changes were present.
 
-**Delivery modes** — `Delivery.Reliable` (`0`) arrives in order; `Delivery.UnreliableOrdered`
+**Delivery modes** — These describe retransmission and ordering while a connection stays up.
+`Delivery.Reliable` (`0`) retransmits lost data and keeps order; `Delivery.UnreliableOrdered`
 (`1`) may drop but never reorders; `Delivery.Unreliable` (`2`) may drop or reorder, for the
-lowest latency. Event ids come from the `MistEvent` enum the same way.
+lowest latency. `Delivery.ReliableUnordered` (`3`) retransmits lost data without an ordering
+guarantee; it falls back to reliable ordered when the optional channel is unavailable.
+Event ids come from the `MistEvent` enum the same way.
 
-`Delivery.ReliableUnordered` (`3`) is fully reliable without an ordering guarantee; it falls back to reliable ordered when the optional channel is unavailable.
+No mode guarantees delivery across a disconnect or reconnect, or tells you that the receiving app
+has processed a message. If your app needs that, design message IDs, acknowledgments, resends, and
+deduplication at the application layer.
 
 ## Configuration
 
@@ -358,7 +365,7 @@ to see every key and what it is set to.
 | --- | --- | --- |
 | `signaling.mode` | `"nostr_auto"` | `"nostr_auto"` tries loopback relays first and falls back to other relays if none connects. `"nostr"` connects to all relays. `"websocket"` uses WebSocket signaling |
 | `signaling.nostr.relays` | *(empty)* | Relays used for peer discovery. Left empty, mistlib fetches a relay list over the network at startup — set this to keep discovery under your control |
-| `signaling.nostr.inviteSalt` / `inviteCode` | placeholders | Shared secret scoping discovery to your app |
+| `signaling.nostr.inviteSalt` / `inviteCode` | placeholders | Shared secret scoping discovery to your app. The placeholders are public, so with them mistlib connects only to loopback relays. Set your own values, with a long random `inviteCode` |
 | `aoiRange` | `10.0` | Radius, in world units, that counts as near |
 | `maxConnectionCount` | `30` | Upper bound on simultaneous peer connections |
 | `hopCount` | `2` | Maximum relay hops for a message |
@@ -371,7 +378,7 @@ to see every key and what it is set to.
 The default `iceServers` list has three public STUN servers and no TURN server. STUN helps peers establish direct connections. A TURN server relays traffic when a mobile network, carrier-grade NAT (CGNAT), or firewall prevents a direct connection.
 
 1. Confirm that both peers joined the same room with the same invite code. Try the same peers on a network where they can connect. If that works but a peer keeps waiting on tethering or a corporate network, try TURN.
-2. On both peers, add the example’s `iceServers` array to the JSON passed to `init_with_config`. This replaces the default list, so include any STUN servers you want to keep. Replace the TURN URL, `username`, and `credential` with values from a TURN server both peers can reach. If UDP is blocked, browser peers can use a TCP TURN endpoint such as `turn:turn.example.com:3478?transport=tcp` if the server offers it. Native peers currently require UDP to reach TURN, and TCP or `turns:` URLs give them no relay. See [TURN from native peers](CONNECTIVITY.md#turn-from-native-peers).
+2. On both peers, add the example’s `iceServers` array to the JSON passed to `init_with_config`. This replaces the default list, so include any STUN servers you want to keep. Replace the TURN URL, `username`, and `credential` with values from a TURN server both peers can reach. If UDP is blocked, use a TCP or TLS endpoint that the server offers, such as `turns:turn.example.com:443`. On a network that requires a proxy, also set `HTTPS_PROXY` for native peers. Native peers need 0.8.0-beta.10 or later for both. See [Networks that block UDP or require a proxy](CONNECTIVITY.md#networks-that-block-udp-or-require-a-proxy).
 3. Restart both peers, rejoin the room, and check that a message sent by one peer arrives at the other.
 
 ```json

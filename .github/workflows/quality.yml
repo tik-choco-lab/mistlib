@@ -297,6 +297,10 @@ jobs:
         if: matrix.browser == 'chromium'
         shell: bash
         run: node qa/peer_relay.mjs --native work/native/libmistlib.so --package dist/tik-choco-mistlib-*.tgz --browser chromium --out qa/results/peer-relay/chromium.json
+      - name: Local link (browser without WebRTC - native - native - browser)
+        if: matrix.browser == 'chromium'
+        shell: bash
+        run: node qa/local_link.mjs --native work/native/libmistlib.so --package dist/tik-choco-mistlib-*.tgz --browser chromium --out qa/results/local-link/chromium.json
       - uses: actions/upload-artifact@v7
         if: always()
         with:

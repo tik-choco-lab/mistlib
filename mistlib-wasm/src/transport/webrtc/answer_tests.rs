@@ -550,3 +550,23 @@ async fn assert_sender_limits(sender: &RtcRtpSender, bitrate: Option<f64>, frame
     }
     panic!("sender encoding limits were {actual:?}, expected {expected:?}");
 }
+
+/// Builds that predate node key proofs pass the attribute on to the browser.
+#[wasm_bindgen_test(async)]
+async fn browsers_ignore_the_node_proof_attribute() {
+    let offerer = RtcPeerConnection::new().unwrap();
+    offerer.create_data_channel("reliable");
+    let offer = JsFuture::from(offerer.create_offer()).await.unwrap();
+    let sdp = Reflect::get(&offer, &JsValue::from_str("sdp"))
+        .unwrap()
+        .as_string()
+        .unwrap();
+    let init = RtcSessionDescriptionInit::new(RtcSdpType::Offer);
+    init.set_sdp(&format!("{sdp}a=mist-node-proof:{}\r\n", "0".repeat(192)));
+    let answerer = RtcPeerConnection::new().unwrap();
+    JsFuture::from(answerer.set_remote_description(&init))
+        .await
+        .unwrap();
+    offerer.close();
+    answerer.close();
+}

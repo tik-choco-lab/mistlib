@@ -8,6 +8,7 @@ use super::invite::{
 use super::util::now_unix_seconds;
 use crate::config::NostrSignalingConfig;
 use crate::error::{MistError, Result};
+use crate::node_identity::signaling_key_statement;
 use crate::signaling::capabilities::sanitize_transports;
 use crate::signaling::SignalingData;
 use crate::types::NodeId;
@@ -303,6 +304,22 @@ pub fn build_discovery_announcement<C: NostrCrypto>(
     Ok(event)
 }
 
+/// `joined_at` (Unix milliseconds) decides which signaling key owns a node id.
+/// A value from the future could not be superseded by the real owner until that
+/// time, so it gets the same clock tolerance as `created_at`.
+fn validate_joined_at(config: &NostrCodecConfig, joined_at: Option<u64>) -> Result<()> {
+    let latest = now_unix_seconds()
+        .saturating_add(config.max_clock_skew_seconds)
+        .saturating_add(1)
+        .saturating_mul(1000);
+    if joined_at.is_some_and(|joined| joined >= latest) {
+        return Err(MistError::Signaling(
+            "Nostr joined_at is in the future".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn decode_discovery_event<C: NostrCrypto>(
     config: &NostrCodecConfig,
     crypto: &C,
@@ -316,6 +333,7 @@ pub fn decode_discovery_event<C: NostrCrypto>(
     let joined_at = event
         .tag_value(TAG_JOINED_AT)
         .and_then(|value| value.parse::<u64>().ok());
+    validate_joined_at(config, joined_at)?;
     let transports = event
         .tags
         .iter()
@@ -412,8 +430,13 @@ pub fn build_message_event_with_protocol<C: NostrCrypto>(
         }
         _ => None,
     };
-    let plaintext =
-        encode_message_envelope_with_joined_at(data, sequence, sender_joined_at, discovery)?;
+    let plaintext = encode_message_envelope_with_joined_at(
+        data,
+        sequence,
+        sender_joined_at,
+        discovery,
+        identity.node_proof(),
+    )?;
     let content = crypto.encrypt(identity, receiver_pubkey, &plaintext)?;
     let expires_at = config.expires_at();
     let message_scope = config.current_room_scope(&data.room_id);
@@ -507,6 +530,7 @@ pub fn decode_message_event_with_discovery<C: NostrCrypto>(
     }
     let plaintext = crypto.decrypt(identity, &event.pubkey, &event.content)?;
     let decoded = decode_message_envelope(&plaintext)?;
+    validate_joined_at(config, decoded.sender_joined_at)?;
     if decoded.data.room_id != room_id {
         return Err(MistError::Signaling(
             "decrypted Nostr message room mismatch".to_string(),
@@ -515,6 +539,19 @@ pub fn decode_message_event_with_discovery<C: NostrCrypto>(
     if decoded.data.receiver_id != *local_node_id && !decoded.data.receiver_id.is_broadcast() {
         return Err(MistError::Signaling(
             "decrypted Nostr message receiver mismatch".to_string(),
+        ));
+    }
+    // Before anything binds the node id to this pubkey: whoever claims a
+    // key-bound id must show that its key vouches for the pubkey.
+    let sender = &decoded.data.sender_id;
+    if sender.is_key_bound()
+        && !decoded
+            .node_proof
+            .as_ref()
+            .is_some_and(|p| p.proves(sender, &signaling_key_statement(sender, &event.pubkey)))
+    {
+        return Err(MistError::Signaling(
+            "Nostr message sender has no valid proof for its key-bound node id".to_string(),
         ));
     }
     if let Some(discovery) = &decoded.discovery {

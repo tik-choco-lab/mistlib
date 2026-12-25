@@ -11,7 +11,7 @@ use super::{config, data, recv_available};
 use mistlib_core::signaling::nostr::{
     build_message_event_with_sequence_and_joined_at, NostrCrypto,
 };
-use mistlib_core::signaling::{MessageContent, SignalingType};
+use mistlib_core::signaling::{MessageContent, Signaler, SignalingType};
 use mistlib_core::types::NodeId;
 use tokio::sync::mpsc;
 
@@ -532,4 +532,128 @@ async fn recv_available_relay(rx: &mut mpsc::Receiver<String>) -> Option<String>
     tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
         .await
         .unwrap_or(None)
+}
+
+struct DummySigner(ed25519_dalek::SigningKey);
+
+#[async_trait::async_trait]
+impl mistlib_core::node_identity::NodeSigner for DummySigner {
+    async fn sign(&self, message: &[u8]) -> mistlib_core::Result<[u8; 64]> {
+        use ed25519_dalek::Signer;
+        Ok(self.0.sign(message).to_bytes())
+    }
+}
+
+/// A key-bound node ID moves to a new pubkey only for the holder of its key. A
+/// larger `joined_at` under another key takes over neither a live binding nor
+/// an ID nobody has announced yet.
+#[tokio::test]
+async fn joined_at_cannot_take_a_key_bound_node_id_from_its_key() {
+    use mistlib_core::node_identity::NodeIdentity;
+    use std::sync::Arc;
+
+    let identity = |seed| {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let public_key = key.verifying_key().to_bytes();
+        Arc::new(NodeIdentity::new(&public_key, Arc::new(DummySigner(key))).unwrap())
+    };
+    let (bob_key, thief_key) = (identity(1), identity(2));
+    let bob_id = bob_key.node_id();
+    let alice_id = NodeId("alice".to_string());
+    let room_id = "room-key-bound";
+    let session = |key: Option<Arc<NodeIdentity>>| {
+        let (id, codec) = (bob_id.clone(), config());
+        async move {
+            let signaler = NostrSignaler::new(id, codec).with_node_identity(key);
+            signaler.vouch_for_identity().await.unwrap();
+            signaler
+        }
+    };
+    let alice = NostrSignaler::new(alice_id.clone(), config());
+    alice.set_room_id(room_id).await.unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    let alice_pubkey = alice.current_identity().await.public_key;
+    let send = |from: NostrSignaler, kind: SignalingType, epoch: u64| {
+        let message = data(&bob_id, &alice_id, room_id, kind);
+        let (alice, alice_pubkey, tx) = (alice.clone(), alice_pubkey.clone(), tx.clone());
+        async move {
+            let event = build_message_event_with_sequence_and_joined_at(
+                &from.codec_config,
+                &from.crypto,
+                &from.current_identity().await,
+                &alice_pubkey,
+                &message,
+                1,
+                Some(epoch),
+            )
+            .unwrap();
+            alice.process_event(event, tx).await
+        }
+    };
+    let bound = || async { alice.discovery_table.lock().await.pubkey_for_node(&bob_id) };
+
+    // Before Bob has shown up.
+    let thief = session(None).await;
+    assert!(send(thief, SignalingType::Request, OLD_EPOCH)
+        .await
+        .is_err());
+    assert_eq!(bound().await, None);
+
+    let bob = session(Some(bob_key.clone())).await;
+    let bob_pubkey = bob.current_identity().await.public_key;
+    send(bob, SignalingType::Request, OLD_EPOCH).await.unwrap();
+    assert_eq!(bound().await, Some(bob_pubkey.clone()));
+    assert!(rx.recv().await.is_some());
+
+    for key in [None, Some(thief_key)] {
+        for kind in [SignalingType::Request, SignalingType::Offer] {
+            let thief = session(key.clone()).await;
+            assert!(send(thief, kind, OLD_EPOCH + 1_000).await.is_err());
+            assert_eq!(bound().await, Some(bob_pubkey.clone()));
+        }
+    }
+    assert!(recv_available(&mut rx).await.is_none());
+
+    // Bob reloads: a new pubkey, the same key.
+    let reloaded = session(Some(bob_key)).await;
+    let new_pubkey = reloaded.current_identity().await.public_key;
+    assert_ne!(new_pubkey, bob_pubkey);
+    send(reloaded, SignalingType::Offer, OLD_EPOCH + 1)
+        .await
+        .unwrap();
+    assert_eq!(bound().await, Some(new_pubkey));
+    let kinds = [rx.recv().await.unwrap(), rx.recv().await.unwrap()].map(|message| match message {
+        MessageContent::Data(data) => data.signaling_type,
+        other => panic!("unexpected message content: {other:?}"),
+    });
+    assert_eq!(kinds, [SignalingType::Rejoin, SignalingType::Offer]);
+}
+
+/// Resetting the session changes the signaling key, which the node key must
+/// vouch for again.
+#[tokio::test]
+async fn a_rotated_signaling_key_is_vouched_for_again() {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+    let public_key = key.verifying_key().to_bytes();
+    let identity = std::sync::Arc::new(
+        mistlib_core::node_identity::NodeIdentity::new(
+            &public_key,
+            std::sync::Arc::new(DummySigner(key)),
+        )
+        .unwrap(),
+    );
+    let node = identity.node_id();
+    let signaler = NostrSignaler::new(node.clone(), config()).with_node_identity(Some(identity));
+    signaler.set_room_id("room").await.unwrap();
+    signaler.vouch_for_identity().await.unwrap();
+    let before = signaler.current_identity().await;
+    // Without a relay the reset fails after the rotation, which is what matters.
+    let _ = signaler.reset_session().await;
+    let after = signaler.current_identity().await;
+    assert_ne!(before.public_key, after.public_key);
+    for identity in [before, after] {
+        let statement =
+            mistlib_core::node_identity::signaling_key_statement(&node, &identity.public_key);
+        assert!(identity.node_proof().unwrap().proves(&node, &statement));
+    }
 }

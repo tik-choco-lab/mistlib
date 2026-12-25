@@ -1,7 +1,9 @@
 use super::WasmNostrSignaler;
 use futures::future::{select, Either};
 use gloo_timers::future::TimeoutFuture;
-use mistlib_core::signaling::nostr::{normalize_relays, resolve_relay_sources, split_local_relays};
+use mistlib_core::signaling::nostr::{
+    normalize_relays, relays_for_placeholder_invite, resolve_relay_sources, split_local_relays,
+};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -27,7 +29,15 @@ impl WasmNostrSignaler {
             }
             relays = resolved.relays;
         }
-        normalize_relays(relays).map_err(|err| JsValue::from_str(&err.to_string()))
+        normalize_relays(relays)
+            .and_then(|relays| {
+                if self.local_relays_only {
+                    relays_for_placeholder_invite(relays)
+                } else {
+                    Ok(relays)
+                }
+            })
+            .map_err(|err| JsValue::from_str(&err.to_string()))
     }
 }
 
