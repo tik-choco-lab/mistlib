@@ -75,7 +75,7 @@ impl TransportSource for FixedTransportSource {
 pub struct ResolverTimings {
     /// Initial QUERY idle window; doubles per round, reset by registry progress.
     pub discovery_timeout: Duration,
-    /// Recheck reachability after inactivity; also bounds reconnect recovery.
+    /// Recheck reachability and alternative providers after inactivity.
     pub idle_timeout: Duration,
     /// Fixed upper bound for each attempt or discovery, including sending and liveness checks.
     pub attempt_cap: Duration,
@@ -355,8 +355,7 @@ impl NetworkPeerResolver {
         let progress_snapshot = progress.clone();
         let reset_snapshot = resets.clone();
         // One cap covers initial route recovery, reset recovery, replays and idle waits.
-        // The data receiver stays alive across generations; sender_reset clears
-        // assemblies because reconnects may negotiate different chunk layouts.
+        // Keep the receiver and compatible CID chunks across path generations.
         let data = data.fuse();
         let attempt = async {
             let mut rerequests = 0;
@@ -442,8 +441,7 @@ impl NetworkPeerResolver {
                     info!("PeerResolver: re-request bound reached for {} from {}", cid, target.0);
                     return false;
                 }
-                // Repeated resets while disconnected coalesce into one recovery
-                // window. Neither progress nor resets can extend this idle budget.
+                // Coalesce resets while disconnected without restarting the timers.
                 let recovery = async {
                     loop {
                         // Coalesce known resets before checking the route. A reset
@@ -455,7 +453,20 @@ impl NetworkPeerResolver {
                         self.runtime.sleep(RECONNECT_POLL_INTERVAL).await;
                     }
                 }.fuse();
-                let idle = self.runtime.sleep(self.timings.idle_timeout).fuse();
+                // A lone relay can be on cooldown longer than grace plus one
+                // idle window. Preserve a partial block until the original cap,
+                // but still fail over at idle when another provider is known.
+                let idle = async {
+                    loop {
+                        self.runtime.sleep(self.timings.idle_timeout).await;
+                        if !reset_observed || self.timings.idle_timeout.is_zero()
+                            || !self.registry.can_resume(cid, target, attempt_id)
+                            || self.registry.get_peers(cid).iter().any(|peer| peer != target)
+                        {
+                            break;
+                        }
+                    }
+                }.fuse();
                 futures_util::pin_mut!(recovery, idle);
                 select_biased! {
                     _ = idle => {
@@ -1234,6 +1245,70 @@ mod tests {
         let start = Instant::now();
         assert_eq!(resolver.attempt(TEST_CID, &remote).await, Some(vec![7, 8]));
         assert_eq!(start.elapsed(), 2 * IDLE_TIMEOUT + Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_outage_resumes_same_cid_before_and_after_grace() {
+        use crate::storage::cid::{compute_cid, MULTICODEC_RAW};
+        use crate::transport::peer_relay::PeerRelayTimings;
+
+        let timings = PeerRelayTimings::from_config(&Default::default());
+        let grace = timings.grace;
+        assert_eq!(grace, Duration::from_secs(10));
+        for outage in [
+            grace - Duration::from_millis(1),
+            grace + Duration::from_millis(1),
+            timings.relay_cooldown + Duration::from_secs(1),
+        ] {
+            let registry = WantRegistry::new();
+            let payload = b"abcdefghijkl";
+            let cid = compute_cid(payload, MULTICODEC_RAW);
+            let remote = peer("remote");
+            registry.register_peer(&cid, remote.clone());
+            let transport = Arc::new(FakeTransport::new(
+                &registry,
+                vec![("remote", Response::Silent)],
+            ));
+            let resolver = resolver(&registry, transport.clone());
+            let transfer = async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let chunk = |i: u16| {
+                    let start = i as usize * 3;
+                    registry.fulfill_chunk_from(
+                        &cid,
+                        &remote,
+                        i,
+                        4,
+                        payload[start..start + 3].to_vec(),
+                    );
+                };
+                chunk(0);
+                chunk(1);
+                if outage > grace {
+                    tokio::time::sleep(grace).await;
+                    transport.set_connection_state(&remote, ConnectionState::Disconnected);
+                    registry.sender_reset(&remote, "");
+                    tokio::time::sleep(outage - grace).await;
+                    transport.set_connection_state(&remote, ConnectionState::Connected);
+                    tokio::time::sleep(2 * RECONNECT_POLL_INTERVAL).await;
+                } else {
+                    tokio::time::sleep(outage).await;
+                }
+                // Index zero is never resent. One duplicate and an out-of-order
+                // suffix must complete exactly the original block.
+                for i in [1, 3, 3, 2] {
+                    chunk(i);
+                }
+            };
+            let (block, ()) = tokio::join!(resolver.resolve_block(&cid), transfer);
+            assert_eq!(block.as_deref(), Some(payload.as_slice()));
+            let sends = transport.sends.lock().unwrap();
+            assert_eq!(sends.len(), if outage > grace { 2 } else { 1 });
+            assert!(sends
+                .iter()
+                .all(|(node, key, _)| node == &remote && key == &cid));
+            assert!(registry.outstanding_senders().is_empty());
+        }
     }
 
     #[tokio::test(start_paused = true)]

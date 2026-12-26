@@ -354,6 +354,90 @@ async fn failover_to_second_relay_keeps_burst_in_order() {
 }
 
 #[tokio::test]
+async fn direct_recovery_during_grace_replays_unacked_chunks_before_queued_data() {
+    use crate::storage::cid::{compute_cid, MULTICODEC_RAW};
+    use crate::storage::protocol::{
+        build_have_chunk_message, parse_have_chunk_message, WantRegistry,
+    };
+
+    let world = ready(&["r"]).await;
+    let block = b"abcdefghi";
+    let cid = compute_cid(block, MULTICODEC_RAW);
+    let registry = WantRegistry::new();
+    let mut want = registry.register_attempt(&cid, id("a"));
+    registry.track_path(want.id, "main");
+    let chunk = |i: u16| {
+        let start = i as usize * 3;
+        Bytes::from(build_have_chunk_message(
+            &cid,
+            i,
+            3,
+            &block[start..start + 3],
+        ))
+    };
+    // Lose the ACK of chunk zero. Chunk one never reaches the receiver.
+    *world.net.tamper.lock().unwrap() = Some(Box::new(|from, to, data| {
+        if from.0 == "b" && to.0 == "r" && matches!(wire::decode(&data), Some(Frame::Data { .. })) {
+            return None;
+        }
+        Some(data)
+    }));
+    world.send("a", "b", chunk(0)).await;
+    assert!(wait_until(2000, || world.relayed("b", "a") == [chunk(0)]).await);
+    let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = dropped.clone();
+    *world.net.tamper.lock().unwrap() = Some(Box::new(move |from, _, data| {
+        if matches!(wire::decode(&data), Some(Frame::Data { .. })) {
+            if from.0 == "a" {
+                observed.store(true, Ordering::Relaxed);
+            }
+            return None;
+        }
+        Some(data)
+    }));
+    let receipt = world
+        .relay("a")
+        .try_reserve(&id("b"), chunk(1).len())
+        .unwrap()
+        .commit(chunk(1), DeliveryMethod::ReliableOrdered)
+        .unwrap();
+    assert!(wait_until(1000, || dropped.load(Ordering::Relaxed)).await);
+    world.link("a", "r", ConnectionState::Disconnected);
+    world.link("b", "r", ConnectionState::Disconnected);
+    assert!(
+        wait_until(1000, || world
+            .relay("a")
+            .routes()
+            .iter()
+            .any(|r| r.via.is_none()))
+        .await
+    );
+    world.send("a", "b", chunk(2)).await;
+    *world.net.tamper.lock().unwrap() = None;
+    world.link("a", "b", ConnectionState::Connected);
+    assert!(!world.relay("a").note_direct_connected(&id("b")));
+    assert!(!world.relay("b").note_direct_connected(&id("a")));
+    tokio::time::timeout(Duration::from_secs(1), receipt)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(wait_until(1000, || world.delivered("b", "a", Some(false)).len() >= 3).await);
+    assert_eq!(
+        world.delivered("b", "a", Some(false)),
+        [chunk(0), chunk(1), chunk(2)]
+    );
+    for frame in world.delivered("b", "a", None) {
+        let (key, index, total, data) = parse_have_chunk_message(&frame).unwrap();
+        registry.fulfill_chunk_in("main", &key, &id("a"), index, total, data);
+    }
+    assert_eq!(want.progress.borrow().received, 4);
+    assert_eq!(want.progress.borrow().accepted, 3);
+    assert_eq!(want.data.try_recv().unwrap(), block);
+    assert_eq!(world.events("a"), ["up:b"]);
+}
+
+#[tokio::test]
 async fn peer_down_after_grace_without_another_relay() {
     let world = ready(&["r"]).await;
     let lost = Instant::now();

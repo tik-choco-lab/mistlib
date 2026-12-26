@@ -162,6 +162,15 @@ impl PeerLink {
         }
     }
 
+    // The circuit may already be gone when the direct link comes up.
+    // No more relay ACKs can arrive, so drain the old window before the queue.
+    fn resume_direct(&mut self, peer: &NodeId, fx: &mut Vec<Effect>) {
+        if self.grace.take().is_some() {
+            self.stream.unacked_to_direct();
+            self.stream.kick(peer, fx);
+        }
+    }
+
     fn activate(&mut self, peer: &NodeId, ctx: &Ctx, circuit: Circuit, fx: &mut Vec<Effect>) {
         if let Some(old) = self.circuit.replace(circuit) {
             fx.push(Effect::Send(
@@ -329,6 +338,7 @@ impl PeerLink {
                     self.stream.kick(peer, fx);
                 }
             } else {
+                self.resume_direct(peer, fx);
                 self.announced = false;
             }
         } else {
@@ -531,7 +541,7 @@ pub(super) fn note_direct_connected(
         ));
     }
     link.pending_in.clear();
-    link.grace = None;
+    link.resume_direct(peer, fx);
     if link.circuit.is_some() {
         link.drain_since = Some(ctx.now);
     }

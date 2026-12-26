@@ -456,6 +456,11 @@ impl Stream {
             }
         }
         if direct {
+            // The pump can observe the new direct state before the host's
+            // connection callback. Keep the old window ahead of queued data.
+            if circuit.is_none() {
+                self.unacked_to_direct();
+            }
             let o = match self.to_direct.pop_front() {
                 Some(o) => o,
                 None => {

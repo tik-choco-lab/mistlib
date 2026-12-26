@@ -55,6 +55,46 @@ struct ChunkAssembly {
     received_chunks: u16,
     bytes: usize,
     chunks: Vec<Option<Vec<u8>>>,
+    resume: Option<Resume>,
+}
+
+// Only canonical CIDs let us verify a block assembled across path generations.
+struct Resume {
+    codec: u64,
+    previous: Vec<bool>,
+    first: bool,
+}
+
+impl ChunkAssembly {
+    fn discard_previous(&mut self) {
+        if let Some(resume) = self.resume.take() {
+            for (part, previous) in self.chunks.iter_mut().zip(resume.previous) {
+                if previous {
+                    self.bytes -= part.take().unwrap().len();
+                    self.received_chunks -= 1;
+                }
+            }
+        }
+    }
+
+    fn prepare_replay(&mut self, index: usize, total: u16, data: &[u8]) {
+        let Some(resume) = &mut self.resume else {
+            return;
+        };
+        // Only the first response after a confirmed reset can renegotiate
+        // the count. A changed width can also leave the count unchanged.
+        if std::mem::take(&mut resume.first) && self.total_chunks != total {
+            self.discard_previous();
+            self.total_chunks = total;
+            self.chunks.resize_with(total as usize, || None);
+        } else if self.total_chunks == total && resume.previous[index] {
+            if self.chunks[index].as_deref() == Some(data) {
+                resume.previous[index] = false;
+            } else {
+                self.discard_previous();
+            }
+        }
+    }
 }
 
 struct WantState {
@@ -348,6 +388,20 @@ impl WantRegistry {
         state.prune();
     }
 
+    pub(super) fn can_resume(&self, cid: &str, sender: &NodeId, attempt: u64) -> bool {
+        let state = self.state.lock().unwrap();
+        let Some(want) = state
+            .pending
+            .get(cid)
+            .and_then(|wants| wants.iter().find(|w| w.id == attempt))
+        else {
+            return false;
+        };
+        state.assemblies.iter().any(|((key, peer, room), entry)| {
+            key == cid && peer == sender && want.paths.contains(room) && entry.resume.is_some()
+        })
+    }
+
     pub fn attempt_paths(&self, attempt: u64) -> Vec<String> {
         let state = self.state.lock().unwrap();
         let mut paths: Vec<_> = state
@@ -486,8 +540,9 @@ impl WantRegistry {
             return;
         }
         let key = (cid.to_string(), sender.clone(), room.to_string());
-        if let Some(entry) = state.assemblies.get(&key) {
-            // Never reset an assembly in response to contradictory metadata.
+        if let Some(entry) = state.assemblies.get_mut(&key) {
+            entry.prepare_replay(chunk_index as usize, chunk_total, &data);
+            // Contradictory metadata within a generation cannot reset it.
             if entry.total_chunks != chunk_total {
                 tracing::debug!(%cid, peer = %sender.0, %room, chunk_index, expected_total = entry.total_chunks, chunk_total, reason = "contradictory total", "Storage: chunk rejected");
                 self.counters.rejected();
@@ -532,6 +587,7 @@ impl WantRegistry {
             .or_insert_with(|| ChunkAssembly {
                 total_chunks: chunk_total,
                 received_chunks: 0,
+                resume: None,
                 bytes: 0,
                 chunks: (0..chunk_total).map(|_| None).collect(),
             });
@@ -546,12 +602,20 @@ impl WantRegistry {
         tracing::debug!(%cid, peer = %sender.0, %room, chunk_index, assembly_received, total = chunk_total, bytes, complete, ?counters, "Storage: chunk accepted");
         state.advance_progress(sender);
         if complete {
-            self.counters.completed();
             let entry = state.assemblies.get_mut(&key).unwrap();
             let mut full = Vec::with_capacity(entry.bytes);
-            for part in &mut entry.chunks {
-                full.extend_from_slice(&part.take().unwrap());
+            for part in &entry.chunks {
+                full.extend_from_slice(part.as_ref().unwrap());
             }
+            // A replay can arrive out of order. Never deliver a mixture of
+            // layouts. Keep the new pieces so the full replay can finish.
+            if entry.resume.as_ref().is_some_and(|resume| {
+                resume.previous.contains(&true) && !super::verify_cid(cid, &full, resume.codec)
+            }) {
+                entry.discard_previous();
+                return;
+            }
+            self.counters.completed();
             state.assemblies.remove(&key);
             state.fulfill(cid, sender, room, full);
         }
@@ -611,7 +675,7 @@ impl WantRegistry {
     }
 
     /// Confirmed path teardown, never temporary ICE suspicion. Keep registrations
-    /// for replay, and clear only that room's assemblies (layouts may change).
+    /// and verifiable partial blocks for replay within the live attempt.
     pub fn sender_reset(&self, sender: &NodeId, room: &str) {
         self.reset_path(Some(sender), room);
     }
@@ -643,8 +707,21 @@ impl WantRegistry {
             }
         }
         let before = state.assemblies.len();
-        state.assemblies.retain(|(_, source, path), _| {
-            path != room || sender.is_some_and(|sender| source != sender)
+        state.assemblies.retain(|(cid, source, path), entry| {
+            if path != room || sender.is_some_and(|sender| source != sender) {
+                return true;
+            }
+            // A whole room teardown ends the session. A peer reconnect
+            // keeps the same (CID, sender, room) and existing memory limits.
+            let Some(codec) = sender.and_then(|_| super::cid::cid_codec(cid)) else {
+                return false;
+            };
+            entry.resume = Some(Resume {
+                codec,
+                previous: entry.chunks.iter().map(Option::is_some).collect(),
+                first: true,
+            });
+            true
         });
         let mut affected = 0;
         for want in state.pending.values().flatten() {
@@ -1282,6 +1359,39 @@ mod tests {
 
     fn peer(name: &str) -> NodeId {
         NodeId(name.to_string())
+    }
+
+    #[test]
+    fn resumed_cid_with_same_chunk_count_and_new_width_never_delivers_mixed_bytes() {
+        let registry = WantRegistry::new();
+        let sender = peer("remote");
+        let block = b"abcdefghijk";
+        let cid = crate::storage::compute_cid(block, crate::storage::cid::MULTICODEC_RAW);
+        let mut want = registry.register_attempt(&cid, sender.clone());
+        registry.track_path(want.id, "main");
+        let chunk = |index, data: &[u8]| {
+            registry.fulfill_chunk_in("main", &cid, &sender, index, 3, data.to_vec());
+        };
+        chunk(0, b"abcd");
+        chunk(2, b"ijk");
+        registry.sender_reset(&sender, "main");
+        chunk(1, b"efgh");
+        assert_eq!(want.data.try_recv().unwrap(), block);
+
+        let mut next = registry.register_attempt(&cid, sender.clone());
+        registry.track_path(next.id, "main");
+        chunk(0, b"abcd");
+        chunk(2, b"ijk");
+        registry.sender_reset(&sender, "main");
+        chunk(1, b"fghij");
+        assert_eq!(
+            next.data.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+        chunk(0, b"abcde");
+        chunk(2, b"k");
+        assert_eq!(next.data.try_recv().unwrap(), block);
+        assert!(registry.state.lock().unwrap().assemblies.is_empty());
     }
 
     #[test]
