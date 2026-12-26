@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(crate) mod ping;
+pub mod route_rate;
 
 /// One receive counter baseline per transport generation. Report IDs distinguish
 /// a selected-pair change from traffic; a counter decrease starts a new baseline.
