@@ -299,9 +299,22 @@ C ABI の全体は [ネイティブの公開関数](mistlib-native/src/ffi.rs) �
 | `set_node_identity(publicKey: Uint8Array, sign: Function): string` / `clear_node_identity(): void` | 参加前に呼び、返り値のノード ID に対応する Ed25519 の鍵を設定する。`sign(message)` は署名かその `Promise` を返す。ほかの参加者はこの ID を名乗れず、直接届いたメッセージは相手側で `senderAuth` が `1` になる |
 | `node_id_for_public_key(publicKey: Uint8Array): string` | Ed25519 の公開鍵に対応するノード ID を返す |
 | `register_event_callback(callback: Function): void` | ピア・AOI・ルームのイベントを `callback(eventType, fromId, payload, roomId, via, senderAuth)` で受け取る。`senderAuth` が `1` でない限り、`fromId` を許可の根拠に使わない |
-| `storage_add(name: string, data: Uint8Array): Promise<string>` | blob を保存し、コンテンツ ID（CID）で resolve する |
+| `storage_add(name: string, data: Uint8Array): Promise<string>` | 呼び出し時に `data` をコピーして保存し、コンテンツ ID（CID）で resolve する |
+| `storage_add_owned(name: string, data: Uint8Array): Promise<string>` | 呼び出し時のコピーをせず、`data` の背後にあるバッファの所有権を受け取って保存する。下の注意を参照 |
+| `storage_add_pinned_owned(name: string, data: Uint8Array): Promise<string>` | `storage_add_owned` と同じ。保存と同時に pin し、自動削除の対象から外す |
 | `storage_get(root_cid: string): Promise<Uint8Array>` | CID で blob を取得する |
 | `get_version(): string` / `get_build_info(): string` | リリース版と、ロードしたビルドを表す JSON |
+
+通常は `storage_add` を使う。戻る前に `data` をコピーするので、バッファはすぐに再利用できる。
+`_owned` 形式は、大きなデータでこの全体コピーを省くためのもの（Wasm メモリへのコピーは残る）。
+同じバッファをほかで使っていないか確かめずに置き換えないこと。
+
+- 受理時に、`data` が一部だけの view でも、背後の `ArrayBuffer` **全体**を同期的に切り離す。
+  同じバッファを参照する view はすべて使えなくなるが、保存されるのは `data` の範囲だけ。
+- 受理後は、書き込みが失敗しても所有権は戻らない。再試行するには、元データを読み直すか、
+  自分でコピーを残しておく。
+- バッファを転送できない場合（`SharedArrayBuffer`、切り離し済みのバッファ、転送に非対応の環境など）は、
+  Promise が reject される。コピーにはフォールバックしない。
 
 WASM で非推奨だが、この版でも動くもの:
 

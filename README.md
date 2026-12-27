@@ -302,9 +302,22 @@ merges their views. Use the `*_in_room` functions to scope a call to one room.
 | `set_node_identity(publicKey: Uint8Array, sign: Function): string` / `clear_node_identity(): void` | Before joining, set the Ed25519 key behind the node ID it returns. `sign(message)` returns the signature or a `Promise` of it. Other members cannot use that ID, and peers receive your direct messages with `senderAuth` = `1` |
 | `node_id_for_public_key(publicKey: Uint8Array): string` | The node ID that belongs to an Ed25519 public key |
 | `register_event_callback(callback: Function): void` | `callback(eventType, fromId, payload, roomId, via, senderAuth)` for peer, area-of-interest and room events. Do not authorize anything with `fromId` unless `senderAuth` is `1` |
-| `storage_add(name: string, data: Uint8Array): Promise<string>` | Store a blob and resolve to its content ID (CID) |
+| `storage_add(name: string, data: Uint8Array): Promise<string>` | Copy `data` at call time, store it, and resolve to its content ID (CID) |
+| `storage_add_owned(name: string, data: Uint8Array): Promise<string>` | Store `data` by taking ownership of its buffer instead of copying it at call time. See the note below |
+| `storage_add_pinned_owned(name: string, data: Uint8Array): Promise<string>` | `storage_add_owned`, pinning the blob against eviction as part of the add |
 | `storage_get(root_cid: string): Promise<Uint8Array>` | Fetch a blob by CID |
 | `get_version(): string` / `get_build_info(): string` | Release version, and JSON describing the loaded build |
+
+Use `storage_add` by default: it copies `data` before returning, so you can reuse the buffer
+immediately. For large data, the `_owned` forms avoid that extra full copy (data is still copied
+into Wasm memory). Do not swap them in without checking who else uses the buffer:
+
+- On acceptance, they synchronously detach the **entire** backing `ArrayBuffer`, even when `data`
+  is a partial view. Every view of that buffer becomes unusable, but only the bytes in `data` are stored.
+- Once accepted, ownership is not returned, even if the write later fails. To retry, read the
+  source again or keep your own copy.
+- If the buffer cannot be transferred (for example, a `SharedArrayBuffer`, an already detached
+  buffer, or a runtime without transfer support), the Promise rejects. They never fall back to copying.
 
 #### Deprecated WASM forms
 

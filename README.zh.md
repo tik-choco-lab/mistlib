@@ -295,9 +295,21 @@ send_message("", new TextEncoder().encode("hello"), Delivery.Reliable); // "" �
 | `set_node_identity(publicKey: Uint8Array, sign: Function): string` / `clear_node_identity(): void` | 在加入房间前调用，设置返回的节点 ID 所对应的 Ed25519 密钥。`sign(message)` 返回签名或其 `Promise`。其他成员无法冒用该 ID，对方直接收到的消息中 `senderAuth` 为 `1` |
 | `node_id_for_public_key(publicKey: Uint8Array): string` | 返回与 Ed25519 公钥对应的节点 ID |
 | `register_event_callback(callback: Function): void` | 以 `callback(eventType, fromId, payload, roomId, via, senderAuth)` 接收节点、兴趣区域与房间事件。除非 `senderAuth` 为 `1`，否则不要把 `fromId` 用作授权依据 |
-| `storage_add(name: string, data: Uint8Array): Promise<string>` | 保存数据块，resolve 为其内容 ID（CID） |
+| `storage_add(name: string, data: Uint8Array): Promise<string>` | 调用时复制 `data` 并保存，resolve 为其内容 ID（CID） |
+| `storage_add_owned(name: string, data: Uint8Array): Promise<string>` | 调用时不复制，而是取得 `data` 底层缓冲区的所有权并保存。参见下方说明 |
+| `storage_add_pinned_owned(name: string, data: Uint8Array): Promise<string>` | 与 `storage_add_owned` 相同，并在保存的同时固定（pin）数据块，使其不会被自动淘汰 |
 | `storage_get(root_cid: string): Promise<Uint8Array>` | 按 CID 获取数据块 |
 | `get_version(): string` / `get_build_info(): string` | 发布版本，以及描述已加载构建的 JSON |
+
+默认请使用 `storage_add`：它在返回前复制 `data`，因此缓冲区可以立即重用。
+`_owned` 形式用于在处理大数据时省去这次完整复制（仍需将数据复制到 Wasm 内存）。
+在确认没有其他代码使用同一缓冲区之前，不要直接替换：
+
+- 接受输入时，即使 `data` 只是部分视图，也会同步分离底层的**整个** `ArrayBuffer`。
+  该缓冲区的所有视图都将不可用，但只保存 `data` 范围内的字节。
+- 一旦接受，即使之后写入失败，所有权也不会归还。如需重试，请重新读取源数据或自行保留副本。
+- 如果缓冲区无法转移（例如 `SharedArrayBuffer`、已分离的缓冲区或不支持转移的运行环境），
+  Promise 会被 reject，绝不会回退为复制。
 
 WASM 中已弃用、但在本版本中仍可使用的函数：
 
