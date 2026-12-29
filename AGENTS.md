@@ -8,6 +8,8 @@ project, read [llms.txt](llms.txt) and the [agent skill](skills/mistlib/SKILL.md
 - Versions and which packages talk to each other: [COMPATIBILITY.md](COMPATIBILITY.md). It wins
   when another document disagrees.
 - What was measured, and how to rerun it: [CONNECTIVITY.md](CONNECTIVITY.md).
+- Whether apps may adopt a shared media API, and the conditions for it:
+  [MEDIA_ACCEPTANCE.md](MEDIA_ACCEPTANCE.md).
 - API, configuration and build: [README.md](README.md). `README.ja.md` and `README.zh.md` are
   translations with the same headings, code blocks and links.
 - Agent-facing summaries: [llms.txt](llms.txt) and [skills/mistlib](skills/mistlib/SKILL.md).
