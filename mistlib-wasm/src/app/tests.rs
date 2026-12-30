@@ -389,6 +389,92 @@ mod join_state_tests {
         }
     }
 
+    /// The stats JSON must stay readable as `EngineStats`: a missing field used
+    /// to turn every value of `WasmL0::get_stats` into zero.
+    #[wasm_bindgen_test]
+    async fn stats_json_reads_back_as_engine_stats_with_its_values() {
+        use mistlib_core::stats::{EngineStats, STATS};
+        use mistlib_core::storage::telemetry::STORAGE_COUNTERS;
+
+        let room = "stats-read-back";
+        let peer = NodeId("stats-peer".into());
+        let session = make_dummy_session(NodeId("stats-local".into()));
+        // Creates a real RTCPeerConnection; the signaler drops the offer.
+        session.webrtc.connect(&peer).await.unwrap();
+        session
+            .webrtc
+            .pending_candidates
+            .write()
+            .unwrap()
+            .push(peer.clone(), "candidate".into());
+        insert_session(room.into(), session);
+
+        let record = || {
+            STATS.snapshot_and_reset();
+            STATS.add_send(100);
+            STATS.add_receive(50);
+            STATS.add_world_send(30);
+            STATS.add_world_receive(20);
+            STATS.add_relay_send(10);
+            STATS.add_relay_receive(5);
+            STATS.add_dropped_receive_event();
+            STATS.add_dropped_ffi_event();
+            STATS.add_dropped_ffi_event();
+            STATS.set_rtt(peer.clone(), 42.0);
+        };
+        let check = |stats: EngineStats| {
+            assert_eq!((stats.message_count, stats.send_bits), (1, 800));
+            assert_eq!(stats.receive_bits, 400);
+            assert_eq!((stats.world_message_count, stats.world_send_bits), (1, 240));
+            assert_eq!(stats.world_receive_bits, 160);
+            assert_eq!((stats.relay_message_count, stats.relay_send_bits), (1, 80));
+            assert_eq!(stats.relay_receive_bits, 40);
+            assert_eq!(stats.dropped_receive_events, 1);
+            assert_eq!(stats.dropped_ffi_events, 2);
+            assert_eq!(stats.rtt_millis.get(&peer.0), Some(&42.0));
+            assert_eq!(stats.diag_peers, 1);
+            assert_eq!(stats.diag_connection_states, 1);
+            assert_eq!(stats.diag_pending_candidates, 1);
+            assert_eq!(stats.nodes.len(), 1);
+            assert_eq!(stats.nodes[0].id, peer.0);
+            assert_eq!(stats.nodes[0].connection_state, "connecting");
+        };
+
+        record();
+        check(crate::layers::wasm_l0::WasmL0.get_stats().await);
+
+        record();
+        let json = get_stats();
+        check(serde_json::from_str(&json).unwrap());
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["memoryMb"], 0.0);
+        assert_eq!(value["memoryAvailable"], false);
+        let transport = &value["nodes"][0]["transport"];
+        for key in [
+            "reliableBufferedAmount",
+            "reliableUnorderedBufferedAmount",
+            "effectiveBulkBudgetBytes",
+            "bulkChannel",
+            "bulkQueuedBytes",
+        ] {
+            assert!(transport.get(key).is_some(), "transport.{key} is missing");
+        }
+        assert_eq!(
+            value["storage"],
+            serde_json::json!(STORAGE_COUNTERS.snapshot())
+        );
+        assert_eq!(value["peerRoutes"][0]["id"], peer.0);
+        for key in ["peerRelay", "protocol"] {
+            assert!(value[key].is_object(), "{key} is missing");
+        }
+        assert!(value["localLinks"].is_array());
+
+        let session = remove_session(room).unwrap();
+        session.webrtc.disconnect(&peer).await.unwrap();
+        STATS.remove_rtt(&peer);
+        STATS.snapshot_and_reset();
+    }
+
     #[wasm_bindgen_test]
     fn session_engine_callbacks_can_remove_their_session() {
         let room = "w18-registry-reentry";

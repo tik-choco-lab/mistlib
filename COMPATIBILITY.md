@@ -56,7 +56,8 @@ CDN files and the Wasm bundle.
 | Announcing the library version and wire generation in discovery, and refusing an incompatible peer with a reason in `get_stats()` | Yes | Yes |
 | Rooms with a chosen number of coordinates (`ndRooms`, experimental, off unless configured) | Yes, `update_position_nd_in_room` | Yes, `update_position_nd_in_room` |
 | `peerRoutes` in `get_stats()`: per room and peer, whether it is reachable (`state`) and what carries it (`path`: `webrtc`, `iceQuic`, `qmux`, `localLink` or `peerRelay`). `nodes` is unchanged | Yes | Yes. `iceQuic` and `qmux` never appear |
-| `memoryAvailable` in `get_stats()`, which tells a measured `memoryMb` from one that is not available | Yes. `true` on Linux, `false` on Windows and macOS | **No.** The field is absent |
+| `memoryAvailable` in `get_stats()`, which tells a measured `memoryMb` from one that is not available | Yes. `true` on Linux, `false` on Windows and macOS | Yes. Always `false`: browsers do not report it, and `memoryMb` is `0` |
+| `get_stats()` in Wasm also has the native fields `memoryMb`, `droppedReceiveEvents`, `droppedFfiEvents`, `diagPeers`, `diagConnectionStates`, `diagPendingCandidates` and `nodes[].connectionState` | Unchanged | Yes. They are absent in 0.8.0-beta.7 |
 
 A damaged block is one whose bytes do not match its content ID (CID). It is never returned as
 content. The engine fetches it from a peer that has it and replaces the local copy; if no peer can

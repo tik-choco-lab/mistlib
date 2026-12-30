@@ -14,6 +14,7 @@ use mistlib_core::config::Config;
 use mistlib_core::engine::{EngineState, MistEngine, RunningContext};
 use mistlib_core::layers::L0Engine;
 use mistlib_core::signaling::MessageContent;
+use mistlib_core::stats::{EngineStats, NodeStats};
 use mistlib_core::transport::peer_route::{peer_routes, PeerRoute};
 use mistlib_core::transport::Transport;
 use mistlib_core::types::DeliveryMethod;
@@ -625,6 +626,8 @@ pub fn get_config() -> String {
     base_config().to_json_string()
 }
 
+/// `EngineStats` plus the fields only the JSON carries. Built from the struct so
+/// that `WasmL0::get_stats` can always read it back.
 pub fn get_stats() -> String {
     let snapshot = mistlib_core::stats::STATS.snapshot_and_reset();
     let rtt_millis: std::collections::HashMap<String, f32> = snapshot
@@ -634,7 +637,9 @@ pub fn get_stats() -> String {
         .collect();
 
     let mut incompatible = Vec::new();
-    let nodes: Vec<_> = SESSIONS.with(|sessions| {
+    let (mut diag_peers, mut diag_connection_states, mut diag_pending_candidates) = (0, 0, 0);
+    // One row per room and WebRTC peer, with its `transport` diagnostics.
+    let (nodes, transports): (Vec<_>, Vec<_>) = SESSIONS.with(|sessions| {
         sessions
             .borrow()
             .iter_in_join_order()
@@ -643,11 +648,12 @@ pub fn get_stats() -> String {
                     incompatible.extend(protocols.incompatible_peers(room));
                 }
                 let queues = session.engine.bulk_queue_stats();
-                session
-                    .webrtc
-                    .peers
-                    .read()
-                    .unwrap()
+                let webrtc = &session.webrtc;
+                let peers = webrtc.peers.read().unwrap();
+                diag_peers += peers.len();
+                diag_connection_states += webrtc.connection_states.read().unwrap().len();
+                diag_pending_candidates += webrtc.pending_candidates.read().unwrap().node_count();
+                peers
                     .iter()
                     .map(|(id, peer)| {
                         let mut transport = peer.storage_transport_stats();
@@ -655,11 +661,21 @@ pub fn get_stats() -> String {
                             transport["bulkQueuedBytes"] = serde_json::json!(bytes);
                             transport["effectiveBulkBudgetBytes"] = serde_json::json!(budget);
                         }
-                        serde_json::json!({"id": id.0, "transport": transport})
+                        // A local link or relay in use counts as connected.
+                        let state = match &session.relayed {
+                            Some(relayed) => relayed.get_connection_state(id),
+                            None => webrtc.get_connection_state(id),
+                        };
+                        let node = NodeStats {
+                            id: id.0.clone(),
+                            connection_state: state.to_string(),
+                            sctp_stats: None,
+                        };
+                        (node, transport)
                     })
                     .collect::<Vec<_>>()
             })
-            .collect()
+            .unzip()
     });
     let mut peer_relay = mistlib_core::transport::peer_relay::PeerRelayStats::default();
     let mut local_links = Vec::new();
@@ -676,23 +692,44 @@ pub fn get_stats() -> String {
         }
         peer_relay.merge(relayed.relay().stats());
     }
-    let stats = serde_json::json!({
-        "peerRelay": peer_relay,
-        "localLinks": local_links,
-        "peerRoutes": routes,
-        "protocol": mistlib_core::protocol::diagnostics(&[], incompatible),
-        "messageCount": snapshot.message_count,
-        "sendBits": snapshot.send_bits,
-        "receiveBits": snapshot.receive_bits,
-        "rttMillis": rtt_millis,
-        "worldSendBits": snapshot.world_send_bits,
-        "worldReceiveBits": snapshot.world_receive_bits,
-        "worldMessageCount": snapshot.world_message_count,
-        "relaySendBits": snapshot.relay_send_bits,
-        "relayReceiveBits": snapshot.relay_receive_bits,
-        "relayMessageCount": snapshot.relay_message_count,
-        "storage": mistlib_core::storage::telemetry::STORAGE_COUNTERS.snapshot(),
-        "nodes": nodes
-    });
-    serde_json::to_string(&stats).unwrap_or_else(|_| "{}".to_string())
+    let stats = EngineStats {
+        message_count: snapshot.message_count,
+        send_bits: snapshot.send_bits,
+        receive_bits: snapshot.receive_bits,
+        rtt_millis,
+        // Browsers do not report resident memory; see `memoryAvailable` below.
+        memory_mb: 0.0,
+        world_send_bits: snapshot.world_send_bits,
+        world_receive_bits: snapshot.world_receive_bits,
+        world_message_count: snapshot.world_message_count,
+        relay_send_bits: snapshot.relay_send_bits,
+        relay_receive_bits: snapshot.relay_receive_bits,
+        relay_message_count: snapshot.relay_message_count,
+        dropped_receive_events: snapshot.dropped_receive_events,
+        dropped_ffi_events: snapshot.dropped_ffi_events,
+        nodes,
+        diag_peers,
+        diag_connection_states,
+        diag_pending_candidates,
+    };
+    let mut value = match serde_json::to_value(&stats) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::error!(%error, "stats not serialized");
+            return "{}".to_string();
+        }
+    };
+    if let Some(nodes) = value["nodes"].as_array_mut() {
+        for (node, transport) in nodes.iter_mut().zip(transports) {
+            node["transport"] = transport;
+        }
+    }
+    value["memoryAvailable"] = false.into();
+    value["peerRelay"] = serde_json::json!(peer_relay);
+    value["localLinks"] = local_links.into();
+    value["peerRoutes"] = serde_json::json!(routes);
+    value["protocol"] = serde_json::json!(mistlib_core::protocol::diagnostics(&[], incompatible));
+    value["storage"] =
+        serde_json::json!(mistlib_core::storage::telemetry::STORAGE_COUNTERS.snapshot());
+    value.to_string()
 }

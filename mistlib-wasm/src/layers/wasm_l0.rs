@@ -106,24 +106,27 @@ impl L0Engine for WasmL0 {
 
     async fn get_stats(&self) -> EngineStats {
         let stats_str = crate::app::get_stats();
-        serde_json::from_str(&stats_str).unwrap_or_else(|_| EngineStats {
-            message_count: 0,
-            send_bits: 0,
-            receive_bits: 0,
-            rtt_millis: std::collections::HashMap::new(),
-            memory_mb: 0.0,
-            world_send_bits: 0,
-            world_receive_bits: 0,
-            world_message_count: 0,
-            relay_send_bits: 0,
-            relay_receive_bits: 0,
-            relay_message_count: 0,
-            dropped_receive_events: 0,
-            dropped_ffi_events: 0,
-            nodes: vec![],
-            diag_peers: 0,
-            diag_connection_states: 0,
-            diag_pending_candidates: 0,
+        serde_json::from_str(&stats_str).unwrap_or_else(|error| {
+            tracing::error!(%error, "stats not readable as EngineStats");
+            EngineStats {
+                message_count: 0,
+                send_bits: 0,
+                receive_bits: 0,
+                rtt_millis: std::collections::HashMap::new(),
+                memory_mb: 0.0,
+                world_send_bits: 0,
+                world_receive_bits: 0,
+                world_message_count: 0,
+                relay_send_bits: 0,
+                relay_receive_bits: 0,
+                relay_message_count: 0,
+                dropped_receive_events: 0,
+                dropped_ffi_events: 0,
+                nodes: vec![],
+                diag_peers: 0,
+                diag_connection_states: 0,
+                diag_pending_candidates: 0,
+            }
         })
     }
 
